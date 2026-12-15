@@ -1,0 +1,1002 @@
+"""MCP Server exposing autonomous customer service session tools."""
+
+import json
+from typing import Any, Literal
+
+import httpx
+from loguru import logger
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from service_seeker.channels.email.driver import EmailChannelDriver
+from service_seeker.channels.email.mailbox_monitor import MailboxMonitor
+from service_seeker.channels.portal.driver import PortalChannelDriver
+from service_seeker.channels.sms_driver import SmsChannelDriver
+from service_seeker.channels.voice.driver import VoiceChannelDriver
+from service_seeker.channels.webchat.driver import WebchatChannelDriver
+from service_seeker.channels.webform.driver import WebformChannelDriver
+from service_seeker.config import Settings, get_settings
+from service_seeker.core.calendar import CalendarNotConfiguredError, GoogleCalendarClient
+from service_seeker.core.case_store import CaseNotFoundError, CaseStatus, CaseStore
+from service_seeker.core.mission import (
+    Mission,
+    MissionCandidate,
+    MissionNotFoundError,
+    MissionRunner,
+    MissionStore,
+)
+from service_seeker.core.models import TERMINAL_STATES, CaseBrief, ChannelType, SessionStatus
+from service_seeker.core.notifier import UserNotifier
+from service_seeker.core.safety import (
+    SafetyError,
+    validate_attachment_paths,
+    validate_voice_target,
+)
+from service_seeker.core.scheduler import SessionScheduler, parse_scheduled_time
+from service_seeker.core.session_manager import (
+    SessionManager,
+    SessionNotFoundError,
+    UnsupportedChannelError,
+)
+
+
+def _extract_remote_tool_result(result: Any) -> Any:
+    """Extract JSON payload or raise ToolError from a remote MCP CallToolResult."""
+    is_error = bool(getattr(result, "isError", False) or getattr(result, "is_error", False))
+    content = getattr(result, "content", None) or []
+    first_text = getattr(content[0], "text", "") if content else ""
+
+    if is_error:
+        raise ToolError(first_text or "Remote MCP tool call failed")
+
+    structured = getattr(result, "structuredContent", None)
+    if structured is None:
+        structured = getattr(result, "structured_content", None)
+    if structured is not None:
+        if (
+            isinstance(structured, dict)
+            and set(structured.keys()) == {"result"}
+            and isinstance(structured["result"], list)
+        ):
+            return structured["result"]
+        return structured
+
+    if first_text:
+        try:
+            return json.loads(first_text)
+        except json.JSONDecodeError:
+            return {"text": first_text}
+    return {}
+
+
+class RemoteMcpForwarder:
+    """Stateless Streamable HTTP client for forwarding selected MCP tool calls to a remote HTTP MCP server."""
+
+    def __init__(
+        self,
+        remote_url: str,
+        bearer_token: str = "",
+        timeout: float = 120.0,
+    ) -> None:
+        self._remote_url = remote_url
+        self._bearer_token = bearer_token
+        self._timeout = timeout
+
+    async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        """Invoke a single MCP tool on the remote Streamable HTTP MCP server."""
+        headers = {"Authorization": f"Bearer {self._bearer_token}"} if self._bearer_token else {}
+        async with (
+            httpx.AsyncClient(headers=headers, timeout=self._timeout) as http_client,
+            streamable_http_client(self._remote_url, http_client=http_client) as (
+                remote_read,
+                remote_write,
+            ),
+            ClientSession(remote_read, remote_write) as client_session,
+        ):
+            await client_session.initialize()
+            result = await client_session.call_tool(tool_name, arguments)
+            return _extract_remote_tool_result(result)
+
+
+_SERVER_INSTRUCTIONS = (
+    "Service Seeker autonomously navigates customer service phone trees (IVR) and "
+    "website live chat widgets (webchat), waits in queues at zero token cost while "
+    "filtering hold music/queue comfort updates, and talks to human agents to achieve "
+    "a resolution goal. Typical workflow:\n"
+    "1. Call `start_service_session` with channel ('voice' or 'webchat'), target "
+    "(E.164 phone number or https:// URL), company_name, routing_goal, and resolution_goal.\n"
+    "2. Poll `get_session_status` with `since_version` and `wait_for_change_secs` to "
+    "receive long-polled updates on state changes, transcript turns, and actions.\n"
+    "3. If state becomes `needs_user_input`, inspect `pending_question` and reply via "
+    "`send_session_instruction` (or send DTMF / live guidance at any time).\n"
+    "4. Call `end_service_session` if you need to terminate the session early."
+)
+
+
+def _status_to_dict(
+    status: SessionStatus,
+    *,
+    version: int | None = None,
+    last_n_transcript_turns: int | None = None,
+) -> dict[str, Any]:
+    """Serialize a SessionStatus snapshot to a JSON-compatible dictionary."""
+    data = status.model_dump(mode="json")
+    if last_n_transcript_turns is not None:
+        if last_n_transcript_turns == 0:
+            data["transcript"] = []
+        elif last_n_transcript_turns > 0:
+            data["transcript"] = data["transcript"][-last_n_transcript_turns:]
+    if version is not None:
+        data["version"] = version
+    return data
+
+
+def create_mcp_server(
+    session_manager: SessionManager | None = None,
+    settings: Settings | None = None,
+    *,
+    enable_remote_forwarding: bool = False,
+    remote_forwarder: RemoteMcpForwarder | None = None,
+    scheduler: SessionScheduler | None = None,
+    notifier: UserNotifier | None = None,
+    mission_runner: MissionRunner | None = None,
+) -> MCPServer:
+    """Create and configure the `service-seeker` MCPServer with session & scheduler tools."""
+    resolved_settings = settings or get_settings()
+    resolved_notifier = notifier or UserNotifier(resolved_settings)
+    email_driver: EmailChannelDriver | None = None
+    if session_manager is None:
+        session_manager = SessionManager(settings=resolved_settings, notifier=resolved_notifier)
+        session_manager.register_driver(VoiceChannelDriver(settings=resolved_settings))
+        session_manager.register_driver(WebchatChannelDriver(settings=resolved_settings))
+        session_manager.register_driver(
+            PortalChannelDriver(settings=resolved_settings, notifier=resolved_notifier)
+        )
+        session_manager.register_driver(WebformChannelDriver(settings=resolved_settings))
+        session_manager.register_driver(SmsChannelDriver(settings=resolved_settings))
+        email_driver = EmailChannelDriver(settings=resolved_settings)
+        session_manager.register_driver(email_driver)
+        email_driver.restore_persisted_sessions(session_manager)
+    else:
+        if session_manager._notifier is None:
+            session_manager.set_notifier(resolved_notifier)
+        existing_email = session_manager._drivers.get(ChannelType.EMAIL)
+        if isinstance(existing_email, EmailChannelDriver):
+            email_driver = existing_email
+
+    resolved_scheduler = scheduler or SessionScheduler(
+        session_manager=session_manager,
+        settings=resolved_settings,
+        notifier=resolved_notifier,
+    )
+    resolved_scheduler.ensure_started()
+
+    resolved_mailbox_monitor: MailboxMonitor | None = None
+    if email_driver is not None:
+        resolved_mailbox_monitor = MailboxMonitor(
+            session_manager=session_manager,
+            email_driver=email_driver,
+            notifier=resolved_notifier,
+            scheduler=resolved_scheduler,
+            settings=resolved_settings,
+        )
+        resolved_mailbox_monitor.ensure_started()
+
+    resolved_forwarder = remote_forwarder
+    if (
+        resolved_forwarder is None
+        and enable_remote_forwarding
+        and resolved_settings.service_seeker_remote_mcp_url
+    ):
+        resolved_forwarder = RemoteMcpForwarder(
+            remote_url=resolved_settings.service_seeker_remote_mcp_url,
+            bearer_token=resolved_settings.mcp_bearer_token,
+        )
+
+    remote_sessions: set[str] = set()
+
+    mcp = MCPServer(
+        name="service-seeker",
+        title="Service Seeker",
+        instructions=_SERVER_INSTRUCTIONS,
+        version="0.1.0",
+    )
+
+    def _has_local_session(session_id: str) -> bool:
+        try:
+            session_manager.get_session(session_id)
+            return True
+        except SessionNotFoundError:
+            return False
+
+    @mcp.tool(
+        name="start_service_session",
+        description=(
+            "Start a new autonomous customer service session (outbound voice call, "
+            "webchat, messaging, or portal) toward a target company."
+        ),
+    )
+    async def start_service_session(
+        target: str,
+        company_name: str,
+        routing_goal: str,
+        resolution_goal: str,
+        channel: str = "voice",
+        caller_name: str = "",
+        context_facts: dict[str, str] | None = None,
+        attachments: list[str] | None = None,
+        allowed_decisions: list[str] | None = None,
+        must_ask_user_for: list[str] | None = None,
+        disclose_ai: bool = True,
+        max_hold_minutes: int | None = None,
+        carrier: Literal["auto", "twilio", "sip_bridge"] = "auto",
+        scheduled_for: str = "",
+        notify_mode: Literal["auto", "email", "sms", "both", "none"] = "auto",
+        case_id: str = "",
+        only_if_no_case_reply: bool = False,
+    ) -> dict[str, Any]:
+        """Validate the case brief, launch (or schedule) the channel session, and return details."""
+        resolved_scheduler.ensure_started()
+        resolved_max_hold = (
+            max_hold_minutes
+            if max_hold_minutes is not None
+            else resolved_settings.default_max_hold_minutes
+        )
+        if resolved_max_hold < 1:
+            raise ToolError("max_hold_minutes must be at least 1.")
+
+        try:
+            channel_enum = ChannelType(channel.strip().lower())
+        except ValueError as exc:
+            valid = ", ".join(c.value for c in ChannelType)
+            raise ToolError(f"Invalid channel {channel!r}. Expected one of: {valid}.") from exc
+
+        try:
+            validated_attachments = validate_attachment_paths(
+                attachments,
+                allowed_dirs=resolved_settings.attachment_allowed_dirs,
+                extra_blocked_paths=[
+                    resolved_settings.profile_path,
+                    resolved_settings.recordings_dir,
+                    resolved_settings.gcal_token_file,
+                ],
+            )
+        except SafetyError as exc:
+            raise ToolError(str(exc)) from exc
+
+        if scheduled_for.strip():
+            if only_if_no_case_reply and not case_id.strip():
+                raise ToolError(
+                    "only_if_no_case_reply=True requires a non-empty case_id so the scheduler "
+                    "knows which case timeline to check before firing."
+                )
+            try:
+                run_at = parse_scheduled_time(scheduled_for)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            brief = CaseBrief(
+                case_id=case_id.strip(),
+                channel=channel_enum,
+                target=target,
+                company_name=company_name,
+                caller_name=caller_name,
+                routing_goal=routing_goal,
+                resolution_goal=resolution_goal,
+                context_facts=dict(context_facts or {}),
+                attachments=validated_attachments,
+                allowed_decisions=list(allowed_decisions or []),
+                must_ask_user_for=list(must_ask_user_for or []),
+                disclose_ai=disclose_ai,
+                max_hold_minutes=resolved_max_hold,
+                carrier=carrier,
+                notify_mode=notify_mode,
+            )
+            try:
+                from service_seeker.core.models import utc_now
+
+                job = resolved_scheduler.schedule(
+                    brief=brief,
+                    scheduled_for=run_at,
+                    only_if_no_reply_since=utc_now()
+                    if (only_if_no_case_reply and brief.case_id)
+                    else None,
+                )
+            except (SafetyError, ValueError) as exc:
+                raise ToolError(str(exc)) from exc
+            return {
+                "job_id": job.job_id,
+                "case_id": job.brief.case_id,
+                "status": "scheduled",
+                "scheduled_for": job.scheduled_for.isoformat(),
+                "only_if_no_case_reply": bool(job.only_if_no_reply_since),
+                "company_name": job.brief.company_name,
+                "target": job.brief.target,
+                "channel": job.brief.channel.value,
+                "notify_mode": job.brief.notify_mode,
+            }
+
+        if resolved_forwarder is not None and channel_enum == ChannelType.VOICE:
+            try:
+                normalized_target = validate_voice_target(
+                    target,
+                    safe_mode=resolved_settings.safe_mode,
+                    allowed_numbers=resolved_settings.safe_mode_allowed_numbers,
+                )
+            except SafetyError as exc:
+                raise ToolError(str(exc)) from exc
+
+            has_local_sip = bool(resolved_settings.sip_username and resolved_settings.sip_password)
+            run_locally = (carrier == "sip_bridge" and has_local_sip) or (
+                carrier == "auto" and has_local_sip and normalized_target.startswith("+61")
+            )
+            if not run_locally:
+                forward_args: dict[str, Any] = {
+                    "target": normalized_target,
+                    "company_name": company_name,
+                    "routing_goal": routing_goal,
+                    "resolution_goal": resolution_goal,
+                    "channel": channel_enum.value,
+                    "caller_name": caller_name,
+                    "context_facts": dict(context_facts or {}),
+                    "allowed_decisions": list(allowed_decisions or []),
+                    "must_ask_user_for": list(must_ask_user_for or []),
+                    "disclose_ai": disclose_ai,
+                    "max_hold_minutes": resolved_max_hold,
+                    "carrier": carrier,
+                }
+                remote_res = await resolved_forwarder.call_tool(
+                    "start_service_session", forward_args
+                )
+                if isinstance(remote_res, dict) and remote_res.get("session_id"):
+                    remote_sessions.add(str(remote_res["session_id"]))
+                return dict(remote_res) if isinstance(remote_res, dict) else {"result": remote_res}
+
+        brief = CaseBrief(
+            case_id=case_id.strip(),
+            channel=channel_enum,
+            target=target,
+            company_name=company_name,
+            caller_name=caller_name,
+            routing_goal=routing_goal,
+            resolution_goal=resolution_goal,
+            context_facts=dict(context_facts or {}),
+            attachments=validated_attachments,
+            allowed_decisions=list(allowed_decisions or []),
+            must_ask_user_for=list(must_ask_user_for or []),
+            disclose_ai=disclose_ai,
+            max_hold_minutes=resolved_max_hold,
+            carrier=carrier,
+            notify_mode=notify_mode,
+        )
+
+        try:
+            session = await session_manager.create_and_start_session(brief)
+        except (SafetyError, UnsupportedChannelError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            raise ToolError(f"Failed to start session: {exc}") from exc
+
+        result: dict[str, Any] = {
+            "session_id": session.status.session_id,
+            "case_id": session.brief.case_id,
+            "state": session.status.state.value,
+            "target": session.status.target,
+            "company_name": session.status.company_name,
+            "provider_sid": session.status.provider_sid,
+            "carrier": session.driver_context.get("carrier", carrier),
+            "notify_mode": session.brief.notify_mode,
+            "version": session.version,
+        }
+        if session.driver_context.get("voice_queued"):
+            result["queued"] = True
+            result["queue_position"] = session.driver_context.get("voice_queue_position")
+        return result
+
+    @mcp.tool(
+        name="list_scheduled_sessions",
+        description="List pending, running, or completed scheduled service sessions.",
+    )
+    async def list_scheduled_sessions(include_completed: bool = True) -> dict[str, Any]:
+        """Return all persisted scheduled jobs managed by the MCP server."""
+        resolved_scheduler.ensure_started()
+        jobs = resolved_scheduler.list_jobs(include_completed=include_completed)
+        return {
+            "count": len(jobs),
+            "jobs": [
+                {
+                    "job_id": j.job_id,
+                    "status": j.status,
+                    "scheduled_for": j.scheduled_for.isoformat(),
+                    "company_name": j.brief.company_name,
+                    "target": j.brief.target,
+                    "channel": j.brief.channel.value,
+                    "notify_mode": j.brief.notify_mode,
+                    "session_id": j.session_id,
+                    "outcome_summary": j.outcome_summary,
+                    "error_message": j.error_message,
+                }
+                for j in jobs
+            ],
+        }
+
+    @mcp.tool(
+        name="cancel_scheduled_session",
+        description="Cancel a pending scheduled service session before it fires.",
+    )
+    async def cancel_scheduled_session(job_id: str) -> dict[str, Any]:
+        """Cancel a pending scheduled job by job_id."""
+        try:
+            job = resolved_scheduler.cancel(job_id)
+        except (KeyError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+        return {
+            "job_id": job.job_id,
+            "status": job.status,
+            "company_name": job.brief.company_name,
+        }
+
+    @mcp.tool(
+        name="get_session_status",
+        description=(
+            "Get the current status, queue hold metrics, actions, and recent transcript "
+            "turns for a session, optionally long-polling until an update arrives."
+        ),
+    )
+    async def get_session_status(
+        session_id: str,
+        wait_for_change_secs: float = 15.0,
+        since_version: int | None = None,
+        last_n_transcript_turns: int = 20,
+    ) -> dict[str, Any]:
+        """Return a SessionStatus snapshot (with monotonic `version`), optionally long-polling."""
+        wait_for_change_secs = max(0.0, min(float(wait_for_change_secs), 60.0))
+        try:
+            session = session_manager.get_session(session_id)
+        except SessionNotFoundError as exc:
+            if resolved_forwarder is not None:
+                args: dict[str, Any] = {
+                    "session_id": session_id,
+                    "wait_for_change_secs": wait_for_change_secs,
+                    "last_n_transcript_turns": last_n_transcript_turns,
+                }
+                if since_version is not None:
+                    args["since_version"] = since_version
+                remote_res = await resolved_forwarder.call_tool("get_session_status", args)
+                return dict(remote_res) if isinstance(remote_res, dict) else {"result": remote_res}
+            raise ToolError(str(exc)) from exc
+
+        if (
+            session.brief.channel == ChannelType.EMAIL
+            and session.status.state not in TERMINAL_STATES
+        ):
+            driver = session_manager._drivers.get(ChannelType.EMAIL)
+            if isinstance(driver, EmailChannelDriver):
+                try:
+                    await driver.poll_session(session)
+                except Exception as exc:
+                    logger.warning(f"[MCP] On-demand email poll failed: {exc}")
+
+        if wait_for_change_secs > 0 and session.status.state not in TERMINAL_STATES:
+            status_snapshot = await session.wait_for_update(
+                timeout=wait_for_change_secs,
+                since_version=since_version,
+            )
+        else:
+            status_snapshot = session.status.model_copy(deep=True)
+
+        return _status_to_dict(
+            status_snapshot,
+            version=session.version,
+            last_n_transcript_turns=last_n_transcript_turns,
+        )
+
+    @mcp.tool(
+        name="send_session_instruction",
+        description=(
+            "Inject a live developer instruction, answer a pending_question, send DTMF "
+            "digits immediately, or override the state of an active session."
+        ),
+    )
+    async def send_session_instruction(
+        session_id: str,
+        instruction: str = "",
+        press_dtmf: str | None = None,
+        force_state: str | None = None,
+        attachments: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Forward a live instruction, DTMF sequence, attachments, or state override to the channel driver."""
+        try:
+            validated_attachments = validate_attachment_paths(
+                attachments,
+                allowed_dirs=resolved_settings.attachment_allowed_dirs,
+                extra_blocked_paths=[
+                    resolved_settings.profile_path,
+                    resolved_settings.recordings_dir,
+                    resolved_settings.gcal_token_file,
+                ],
+            )
+        except SafetyError as exc:
+            raise ToolError(str(exc)) from exc
+
+        if not _has_local_session(session_id) and resolved_forwarder is not None:
+            args: dict[str, Any] = {
+                "session_id": session_id,
+                "instruction": instruction,
+            }
+            if press_dtmf is not None:
+                args["press_dtmf"] = press_dtmf
+            if force_state is not None:
+                args["force_state"] = force_state
+            if validated_attachments:
+                args["attachments"] = validated_attachments
+            remote_res = await resolved_forwarder.call_tool("send_session_instruction", args)
+            return dict(remote_res) if isinstance(remote_res, dict) else {"result": remote_res}
+
+        action_payload: dict[str, Any] = {}
+        if press_dtmf is not None:
+            action_payload["press_dtmf"] = press_dtmf
+        if force_state is not None:
+            action_payload["force_state"] = force_state
+        if validated_attachments:
+            action_payload["attachments"] = validated_attachments
+
+        try:
+            result = await session_manager.send_instruction(
+                session_id,
+                instruction,
+                action_payload=action_payload or None,
+            )
+            session = session_manager.get_session(session_id)
+        except (SessionNotFoundError, UnsupportedChannelError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+
+        return {
+            "session_id": session_id,
+            "result": result,
+            "state": session.status.state.value,
+            "version": session.version,
+            "pending_question": session.status.pending_question,
+            "dtmf_history": list(session.status.dtmf_history),
+        }
+
+    @mcp.tool(
+        name="end_service_session",
+        description="Terminate an active customer service session and hang up any active call.",
+    )
+    async def end_service_session(
+        session_id: str,
+        reason: str = "Ended by user via MCP",
+    ) -> dict[str, Any]:
+        """End the session cleanly via its channel driver and return the final SessionStatus."""
+        if not _has_local_session(session_id) and resolved_forwarder is not None:
+            remote_res = await resolved_forwarder.call_tool(
+                "end_service_session",
+                {"session_id": session_id, "reason": reason},
+            )
+            remote_sessions.discard(session_id)
+            return dict(remote_res) if isinstance(remote_res, dict) else {"result": remote_res}
+
+        try:
+            final_status = await session_manager.end_session(session_id, reason=reason)
+            session = session_manager.get_session(session_id)
+        except (SessionNotFoundError, UnsupportedChannelError) as exc:
+            raise ToolError(str(exc)) from exc
+
+        return _status_to_dict(final_status, version=session.version)
+
+    @mcp.tool(
+        name="list_service_sessions",
+        description="List summaries of all managed customer service sessions (or active only).",
+    )
+    async def list_service_sessions(active_only: bool = False) -> list[dict[str, Any]]:
+        """Return summary records for managed sessions, optionally filtered to active ones."""
+        sessions = session_manager.list_sessions()
+        if active_only:
+            sessions = [s for s in sessions if s.state not in TERMINAL_STATES]
+
+        combined: list[dict[str, Any]] = [
+            {
+                "session_id": s.session_id,
+                "channel": s.channel.value,
+                "company_name": s.company_name,
+                "target": s.target,
+                "state": s.state.value,
+                "total_queue_seconds": s.total_queue_seconds,
+                "hold_announcements_filtered": s.hold_announcements_filtered,
+                "outcome_summary": s.outcome_summary,
+            }
+            for s in sessions
+        ]
+        seen_ids = {item["session_id"] for item in combined}
+
+        if resolved_forwarder is not None:
+            try:
+                remote_list = await resolved_forwarder.call_tool(
+                    "list_service_sessions",
+                    {"active_only": active_only},
+                )
+                if isinstance(remote_list, list):
+                    for item in remote_list:
+                        if isinstance(item, dict) and item.get("session_id") not in seen_ids:
+                            combined.append(item)
+                            if item.get("session_id"):
+                                seen_ids.add(str(item["session_id"]))
+            except Exception as exc:
+                logger.warning(f"[MCP] Failed to fetch remote sessions: {exc}")
+
+        return combined
+
+    @mcp.tool(
+        name="check_mailbox_now",
+        description=(
+            "Trigger an immediate assistant mailbox sweep: polls active email sessions, processes "
+            "verified owner forwards/instructions, archives routine clutter, and emails a digest "
+            "if anything needs attention."
+        ),
+    )
+    async def check_mailbox_now(
+        archive_noise: bool = True,
+        notify_digest: bool = True,
+    ) -> dict[str, Any]:
+        """Run an on-demand inbox sweep via MailboxMonitor."""
+        if resolved_mailbox_monitor is None:
+            raise ToolError("Mailbox monitor is not initialized (email driver unavailable).")
+        resolved_mailbox_monitor.ensure_started()
+        return await resolved_mailbox_monitor.run_sweep(
+            archive_noise=archive_noise,
+            notify_digest=notify_digest,
+        )
+
+    def _get_case_store() -> CaseStore:
+        if session_manager.case_store is None:
+            session_manager.set_case_store(CaseStore(resolved_settings.cases_state_file))
+        assert session_manager.case_store is not None
+        return session_manager.case_store
+
+    @mcp.tool(
+        name="create_case",
+        description=(
+            "Create a persistent multi-channel Case to track an ongoing customer service issue "
+            "across multiple calls, emails, SMS, webchats, and portal runs (survives restarts). "
+            "Pass the returned case_id to start_service_session to auto-carry history & references."
+        ),
+    )
+    async def create_case(
+        company_name: str,
+        title: str,
+        overall_goal: str,
+        aliases: list[str] | None = None,
+        references: dict[str, str] | None = None,
+        status: Literal[
+            "open", "waiting_on_provider", "waiting_on_owner", "resolved", "closed"
+        ] = "open",
+        initial_note: str = "",
+        next_action: str = "",
+        next_follow_up_at: str = "",
+    ) -> dict[str, Any]:
+        """Create and persist a new multi-channel ServiceCase."""
+        case = _get_case_store().create_case(
+            company_name=company_name,
+            title=title,
+            overall_goal=overall_goal,
+            aliases=aliases,
+            references=references,
+            status=CaseStatus(status),
+            initial_note=initial_note,
+            next_action=next_action,
+            next_follow_up_at=next_follow_up_at,
+        )
+        return case.model_dump(mode="json")
+
+    @mcp.tool(
+        name="get_case",
+        description="Retrieve a persistent multi-channel Case including its full contact timeline and references.",
+    )
+    async def get_case(case_id: str) -> dict[str, Any]:
+        """Return a ServiceCase by case_id."""
+        try:
+            return _get_case_store().get_case(case_id).model_dump(mode="json")
+        except CaseNotFoundError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        name="list_cases",
+        description="List persistent multi-channel Cases (optionally filtered to open cases or a company name).",
+    )
+    async def list_cases(
+        open_only: bool = True,
+        company_name: str = "",
+    ) -> list[dict[str, Any]]:
+        """Return summaries of persisted multi-channel cases."""
+        cases = _get_case_store().list_cases(open_only=open_only, company_name=company_name)
+        return [
+            {
+                "case_id": c.case_id,
+                "company_name": c.company_name,
+                "aliases": c.aliases,
+                "title": c.title,
+                "status": c.status.value,
+                "references": c.references,
+                "next_action": c.next_action,
+                "next_follow_up_at": c.next_follow_up_at,
+                "events_count": len(c.timeline),
+                "updated_at": c.updated_at.isoformat(),
+            }
+            for c in cases
+        ]
+
+    @mcp.tool(
+        name="update_case",
+        description=(
+            "Update a persistent Case: change status (e.g. waiting_on_provider / resolved), "
+            "add an owner note (e.g. 'went to assessment centre'), merge new reference numbers "
+            "or related company aliases (e.g. repairer name), or set next_action."
+        ),
+    )
+    async def update_case(
+        case_id: str,
+        status: Literal["open", "waiting_on_provider", "waiting_on_owner", "resolved", "closed"]
+        | None = None,
+        note: str = "",
+        references: dict[str, str] | None = None,
+        aliases: list[str] | None = None,
+        next_action: str | None = None,
+        next_follow_up_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Update fields and/or append an owner note to an existing ServiceCase."""
+        try:
+            case = _get_case_store().update_case(
+                case_id,
+                status=CaseStatus(status) if status is not None else None,
+                note=note,
+                references=references,
+                aliases=aliases,
+                next_action=next_action,
+                next_follow_up_at=next_follow_up_at,
+            )
+            return case.model_dump(mode="json")
+        except CaseNotFoundError as exc:
+            raise ToolError(str(exc)) from exc
+
+    resolved_mission_runner = mission_runner or MissionRunner(
+        mission_store=MissionStore(resolved_settings.missions_state_file),
+        session_manager=session_manager,
+        case_store=_get_case_store(),
+        notifier=resolved_notifier,
+    )
+
+    @mcp.tool(
+        name="start_mission",
+        description=(
+            "Start a persistent multi-provider Mission (e.g. booking a termite inspection or "
+            "plumber across a ranked shortlist of candidates). Automatically creates an isolated "
+            "Case per candidate, tries preferred channels in order (webform -> email -> sms -> voice), "
+            "falls back across channels/providers on failure or decline, and pauses for owner GO/NEXT "
+            "before any paid or binding commitment."
+        ),
+    )
+    async def start_mission(
+        title: str,
+        goal: str,
+        candidates: list[dict[str, Any]],
+        availability: str = "",
+        mode: Literal["sequential", "parallel_quotes"] = "sequential",
+        preferred_channels: list[str] | None = None,
+        max_budget: str = "",
+        caller_name: str = "",
+        context_facts: dict[str, str] | None = None,
+        attachments: list[str] | None = None,
+        allowed_decisions: list[str] | None = None,
+        must_ask_user_for: list[str] | None = None,
+        wait_before_escalate_hours: float = 24.0,
+        dry_run: bool = False,
+        notify_mode: Literal["auto", "email", "sms", "both", "none"] = "auto",
+    ) -> dict[str, Any]:
+        """Create and launch a multi-candidate Mission."""
+        try:
+            validated_attachments = validate_attachment_paths(
+                attachments,
+                allowed_dirs=resolved_settings.attachment_allowed_dirs,
+                extra_blocked_paths=[
+                    resolved_settings.profile_path,
+                    resolved_settings.recordings_dir,
+                    resolved_settings.gcal_token_file,
+                ],
+            )
+        except SafetyError as exc:
+            raise ToolError(str(exc)) from exc
+
+        parsed_candidates: list[MissionCandidate] = []
+        for raw in candidates or []:
+            if not isinstance(raw, dict) or not str(raw.get("company_name") or "").strip():
+                raise ToolError("Each candidate must be an object with a non-empty company_name.")
+            parsed_candidates.append(
+                MissionCandidate(
+                    company_name=str(raw["company_name"]).strip(),
+                    rating_summary=str(raw.get("rating_summary") or "").strip(),
+                    webform_url=str(raw.get("webform_url") or "").strip(),
+                    email=str(raw.get("email") or "").strip(),
+                    phone=str(raw.get("phone") or "").strip(),
+                    sms_number=str(raw.get("sms_number") or "").strip(),
+                )
+            )
+        if not parsed_candidates:
+            raise ToolError("start_mission requires at least one candidate.")
+
+        mission = Mission(
+            title=title.strip(),
+            goal=goal.strip(),
+            availability=availability.strip(),
+            mode=mode,
+            preferred_channels=list(preferred_channels or ["webform", "email", "sms", "voice"]),
+            max_budget=max_budget.strip(),
+            caller_name=caller_name.strip(),
+            context_facts=dict(context_facts or {}),
+            attachments=validated_attachments,
+            allowed_decisions=list(allowed_decisions or []),
+            must_ask_user_for=list(must_ask_user_for or []),
+            wait_before_escalate_hours=float(wait_before_escalate_hours),
+            dry_run=bool(dry_run),
+            notify_mode=notify_mode,
+            candidates=parsed_candidates,
+        )
+        try:
+            started = await resolved_mission_runner.start_mission(mission)
+        except Exception as exc:
+            raise ToolError(f"Failed to start mission: {exc}") from exc
+        return started.model_dump(mode="json")
+
+    @mcp.tool(
+        name="get_mission",
+        description="Get full status, candidates, quotes, and timeline for a Mission.",
+    )
+    async def get_mission(mission_id: str) -> dict[str, Any]:
+        """Return a Mission snapshot by mission_id."""
+        try:
+            return resolved_mission_runner.store.get_mission(mission_id).model_dump(mode="json")
+        except MissionNotFoundError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        name="list_missions",
+        description="List persistent multi-candidate Missions (optionally filtered to active/awaiting_owner).",
+    )
+    async def list_missions(active_only: bool = True) -> list[dict[str, Any]]:
+        """Return summaries of persisted Missions."""
+        missions = resolved_mission_runner.store.list_missions(active_only=active_only)
+        return [
+            {
+                "mission_id": m.mission_id,
+                "title": m.title,
+                "status": m.status.value,
+                "mode": m.mode,
+                "candidates_count": len(m.candidates),
+                "active_candidate_id": m.active_candidate_id,
+                "pending_owner_prompt": m.pending_owner_prompt,
+                "updated_at": m.updated_at.isoformat(),
+            }
+            for m in missions
+        ]
+
+    @mcp.tool(
+        name="update_mission",
+        description=(
+            "Update an active Mission: apply owner decision ('go' to approve/proceed, 'next' to "
+            "skip current provider and advance to the next candidate, 'cancel' to abort), or "
+            "append additional candidate providers."
+        ),
+    )
+    async def update_mission(
+        mission_id: str,
+        decision: Literal["go", "next", "cancel"] | None = None,
+        note: str = "",
+        add_candidates: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Apply an owner decision or add candidates to an existing Mission."""
+        try:
+            if add_candidates:
+                new_cands = [
+                    MissionCandidate(
+                        company_name=str(raw["company_name"]).strip(),
+                        rating_summary=str(raw.get("rating_summary") or "").strip(),
+                        webform_url=str(raw.get("webform_url") or "").strip(),
+                        email=str(raw.get("email") or "").strip(),
+                        phone=str(raw.get("phone") or "").strip(),
+                        sms_number=str(raw.get("sms_number") or "").strip(),
+                    )
+                    for raw in add_candidates
+                    if isinstance(raw, dict) and str(raw.get("company_name") or "").strip()
+                ]
+                if new_cands:
+                    await resolved_mission_runner.add_candidates(mission_id, new_cands)
+            if decision is not None:
+                updated = await resolved_mission_runner.handle_owner_decision(
+                    mission_id, decision, note=note
+                )
+                return updated.model_dump(mode="json")
+            return resolved_mission_runner.store.get_mission(mission_id).model_dump(mode="json")
+        except (MissionNotFoundError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    gcal_client = GoogleCalendarClient(resolved_settings)
+
+    @mcp.tool(
+        name="get_calendar_availability",
+        description=(
+            "Read available appointment windows from the assistant's shared Google Calendar "
+            "(prioritising explicit 'Available: ...' blocks matching the optional topic, "
+            "falling back to Free/Busy weekday business hours across shared calendars)."
+        ),
+    )
+    async def get_calendar_availability(
+        days_ahead: int = 14,
+        topic: str = "",
+        business_start_hour: int = 8,
+        business_end_hour: int = 17,
+    ) -> dict[str, Any]:
+        """Return structured availability windows and a concise text summary for booking."""
+        try:
+            return await gcal_client.get_availability(
+                days_ahead=days_ahead,
+                topic=topic,
+                business_start_hour=business_start_hour,
+                business_end_hour=business_end_hour,
+            )
+        except CalendarNotConfiguredError as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            raise ToolError(f"Failed reading Google Calendar availability: {exc}") from exc
+
+    @mcp.tool(
+        name="list_calendar_events",
+        description="List upcoming booked appointments and events on the assistant's Google Calendar.",
+    )
+    async def list_calendar_events(days_ahead: int = 14) -> list[dict[str, Any]]:
+        """List upcoming events from Google Calendar."""
+        try:
+            return await gcal_client.list_events(days_ahead=days_ahead)
+        except CalendarNotConfiguredError as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            raise ToolError(f"Failed listing Google Calendar events: {exc}") from exc
+
+    @mcp.tool(
+        name="create_calendar_event",
+        description=(
+            "Create a booked appointment event on the assistant's shared Google Calendar "
+            "(and optionally invite the owner so it appears on phone and Mac immediately)."
+        ),
+    )
+    async def create_calendar_event(
+        summary: str,
+        start_iso: str,
+        end_iso: str,
+        description: str = "",
+        location: str = "",
+        invite_owner: bool = True,
+    ) -> dict[str, Any]:
+        """Create a Google Calendar event for a confirmed appointment."""
+        attendees: list[str] = []
+        if invite_owner:
+            owner_email = (
+                resolved_settings.notify_email or resolved_settings.email_cc_address or ""
+            ).strip()
+            if owner_email:
+                attendees.append(owner_email)
+        try:
+            return await gcal_client.create_event(
+                summary=summary,
+                start_iso=start_iso,
+                end_iso=end_iso,
+                description=description,
+                location=location,
+                attendee_emails=attendees or None,
+            )
+        except (CalendarNotConfiguredError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            raise ToolError(f"Failed creating Google Calendar event: {exc}") from exc
+
+    return mcp

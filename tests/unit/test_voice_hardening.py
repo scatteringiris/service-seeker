@@ -1,0 +1,689 @@
+"""Unit tests for voice call hardening: closing guards, mid-call hold, and direct questions."""
+
+import asyncio
+
+import pytest
+from pipecat.services.openai.realtime.events import (
+    ConversationItemCreateEvent,
+    ResponseCreateEvent,
+)
+
+from service_seeker.channels.voice.pipeline import (
+    _FAREWELL_RE,
+    _is_direct_question,
+    _is_short_closing,
+)
+from service_seeker.core.loop_detector import (
+    classify_hold_utterance_heuristic,
+    is_mid_call_hold_request,
+)
+
+
+class TestMidCallHoldRequest:
+    def test_polite_hold_questions_still_match(self) -> None:
+        assert is_mid_call_hold_request("Can you please hold for a moment?")
+        assert is_mid_call_hold_request("May I place you on hold?")
+        assert is_mid_call_hold_request("I'll just put you on hold while I check with billing.")
+
+    def test_info_gathering_hold_on_does_not_arm_hold(self) -> None:
+        assert not is_mid_call_hold_request("Hold on, can I confirm your address?")
+        assert not is_mid_call_hold_request("Hold on, could you verify your date of birth")
+
+
+class TestMidCallHoldReturnBypass:
+    def test_initial_hold_filters_thanks_for_patience(self) -> None:
+        assert (
+            classify_hold_utterance_heuristic("Thank you for your patience.", mid_call_hold=False)
+            == "hold_announcement"
+        )
+
+    def test_mid_call_hold_routes_thanks_for_patience_to_classifier(self) -> None:
+        assert (
+            classify_hold_utterance_heuristic(
+                "Thanks for your patience, so that's $79 a month.",
+                mid_call_hold=True,
+            )
+            == "ambiguous"
+        )
+
+
+class TestShortClosingAndFarewell:
+    def test_ordinary_closings_match(self) -> None:
+        assert _is_short_closing("You're welcome, bye!")
+        assert _is_short_closing("No worries at all, thanks for calling, bye now.")
+        assert _is_short_closing("You're welcome, have a lovely day, bye bye.")
+        assert _is_short_closing("Take care!")
+
+    def test_continuations_rejected_even_without_question_mark(self) -> None:
+        assert not _is_short_closing("No worries, before you go I'll also need your postcode")
+        assert not _is_short_closing("No worries, I'll also need your date of birth")
+        assert not _is_short_closing("Thank you, can you confirm the address")
+        assert not _is_short_closing("Thanks, one more thing before you go")
+
+    def test_farewell_regex_covers_natural_farewells(self) -> None:
+        assert _FAREWELL_RE.search("Thanks so much, bye!")
+        assert _FAREWELL_RE.search("Appreciate your help, take care.")
+        assert _FAREWELL_RE.search("Cheers, have a good one.")
+        assert not _FAREWELL_RE.search(
+            "That's everything I needed on the plan, but what about roaming?"
+        )
+
+
+class TestDirectQuestionDetector:
+    def test_detects_direct_questions(self) -> None:
+        assert _is_direct_question("Can I pull up your account using 216?")
+        assert _is_direct_question("Can I pull up your account using 216")
+        assert _is_direct_question("What is your postcode")
+
+    def test_ignores_filler_statements(self) -> None:
+        assert not _is_direct_question("Thank you.")
+        assert not _is_direct_question("Let me have a look.")
+        assert not _is_direct_question("Bear with me while I see what you've got on file.")
+
+
+class TestIdleTimeoutHoldGuard:
+    def test_pipecat_default_idle_timeout_cancels_while_disabled_stays_alive(self) -> None:
+        import asyncio
+
+        from pipecat.frames.frames import EndFrame
+        from pipecat.pipeline.pipeline import Pipeline
+        from pipecat.pipeline.runner import PipelineRunner
+        from pipecat.pipeline.task import PipelineTask
+
+        async def _run_with_timeout(idle_timeout_secs: float | None, cancel_on_idle: bool) -> bool:
+            task = PipelineTask(
+                Pipeline([]),
+                idle_timeout_secs=idle_timeout_secs,
+                cancel_on_idle_timeout=cancel_on_idle,
+            )
+            runner = PipelineRunner(handle_sigint=False)
+            timed_out = False
+
+            async def _stop_later() -> None:
+                await asyncio.sleep(0.15)
+                await task.queue_frame(EndFrame())
+
+            stopper = asyncio.create_task(_stop_later())
+            try:
+                await runner.run(task)
+            finally:
+                if not stopper.done():
+                    # If runner exited before _stop_later queued EndFrame, idle timeout fired.
+                    timed_out = True
+                    stopper.cancel()
+            return timed_out
+
+        assert asyncio.run(_run_with_timeout(0.05, True)) is True
+        assert asyncio.run(_run_with_timeout(None, False)) is False
+
+    def test_run_voice_pipeline_disables_pipecat_idle_timeout(self) -> None:
+        import ast
+        import inspect
+
+        from service_seeker.channels.voice import pipeline as voice_pipeline
+
+        tree = ast.parse(inspect.getsource(voice_pipeline.run_voice_pipeline))
+        pipeline_task_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "PipelineTask"
+        ]
+        assert len(pipeline_task_calls) == 1
+        kwargs = {kw.arg: kw.value for kw in pipeline_task_calls[0].keywords if kw.arg}
+        assert "idle_timeout_secs" in kwargs
+        assert isinstance(kwargs["idle_timeout_secs"], ast.Constant)
+        assert kwargs["idle_timeout_secs"].value is None
+        assert "cancel_on_idle_timeout" in kwargs
+        assert isinstance(kwargs["cancel_on_idle_timeout"], ast.Constant)
+        assert kwargs["cancel_on_idle_timeout"].value is False
+
+
+class TestSipSessionRefresh:
+    def test_reinvite_replies_200_ok_with_sdp_and_updates_rtp(self) -> None:
+        from service_seeker.channels.voice.sip_bridge import (
+            SipCallSession,
+            parse_sip_message,
+        )
+        from service_seeker.config import Settings
+
+        settings = Settings(sip_username="0242000000", sip_registrar="sip.example.com")
+        call = SipCallSession(
+            session_id="sess1",
+            target="+611800730062",
+            call_sid="SIP_test",
+            settings=settings,
+        )
+        call._local_ip = "192.168.1.50"
+        call._local_sip_port = 5062
+        call._local_rtp_port = 20000
+        call._remote_rtp_addr = ("203.0.113.10", 12000)
+
+        sent: list[tuple[str, tuple[str, int] | None]] = []
+        call._send_sip = lambda raw, dest=None: sent.append((raw, dest))  # type: ignore[method-assign]
+
+        new_sdp = (
+            "v=0\r\n"
+            "o=- 1 2 IN IP4 203.0.113.20\r\n"
+            "s=-\r\n"
+            "c=IN IP4 203.0.113.20\r\n"
+            "t=0 0\r\n"
+            "m=audio 14000 RTP/AVP 0 101\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=rtpmap:101 telephone-event/8000\r\n"
+        )
+        reinvite_raw = (
+            "INVITE sip:0242000000@192.168.1.50:5062 SIP/2.0\r\n"
+            "Via: SIP/2.0/UDP 203.0.113.1:5060;branch=z9hG4bKref1\r\n"
+            "From: <sip:+611800730062@sip.example.com>;tag=remote1\r\n"
+            "To: <sip:0242000000@sip.example.com>;tag=local1\r\n"
+            "Call-ID: call-refresh-1\r\n"
+            "CSeq: 2 INVITE\r\n"
+            "Session-Expires: 1800;refresher=uas\r\n"
+            "Content-Type: application/sdp\r\n"
+            f"Content-Length: {len(new_sdp)}\r\n\r\n"
+            f"{new_sdp}"
+        )
+        msg = parse_sip_message(reinvite_raw.encode("utf-8"))
+        assert msg is not None
+        call._handle_in_dialog_refresh(msg, ("203.0.113.1", 5060))
+
+        assert call._remote_rtp_addr == ("203.0.113.20", 14000)
+        assert len(sent) == 1
+        reply, dest = sent[0]
+        assert dest == ("203.0.113.1", 5060)
+        assert reply.startswith("SIP/2.0 200 OK\r\n")
+        assert "Session-Expires: 1800;refresher=uac" in reply
+        assert "Content-Type: application/sdp" in reply
+        assert "m=audio 20000 RTP/AVP" in reply
+        assert "a=sendrecv" in reply
+
+    def test_reinvite_hold_sdp_preserves_rtp_and_answers_recvonly_with_incremented_version(
+        self,
+    ) -> None:
+        from service_seeker.channels.voice.sip_bridge import (
+            SipCallSession,
+            parse_sip_message,
+        )
+        from service_seeker.config import Settings
+
+        settings = Settings(sip_username="0242000000", sip_registrar="sip.example.com")
+        call = SipCallSession(
+            session_id="sess_hold",
+            target="+611800730062",
+            call_sid="SIP_hold",
+            settings=settings,
+        )
+        call._local_ip = "192.168.1.50"
+        call._local_sip_port = 5060
+        call._local_rtp_port = 20000
+        call._remote_rtp_addr = ("203.0.113.10", 12000)
+        initial_sid = call._sdp_session_id
+        initial_ver = call._sdp_version
+
+        sent: list[tuple[str, tuple[str, int] | None]] = []
+        call._send_sip = lambda raw, dest=None: sent.append((raw, dest))  # type: ignore[method-assign]
+
+        hold_sdp = (
+            "v=0\r\n"
+            "o=- 100 3 IN IP4 203.0.113.20\r\n"
+            "s=-\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "t=0 0\r\n"
+            "m=audio 14000 RTP/AVP 0\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=sendonly\r\n"
+        )
+        reinvite_raw = (
+            "INVITE sip:0242000000@192.168.1.50:5060 SIP/2.0\r\n"
+            "Via: SIP/2.0/UDP 203.0.113.1:5060;branch=z9hG4bKhold1\r\n"
+            "From: <sip:+611800730062@sip.example.com>;tag=remote1\r\n"
+            "To: <sip:0242000000@sip.example.com>;tag=local1\r\n"
+            "Call-ID: call-hold-1\r\n"
+            "CSeq: 4 INVITE\r\n"
+            "Content-Type: application/sdp\r\n"
+            f"Content-Length: {len(hold_sdp)}\r\n\r\n"
+            f"{hold_sdp}"
+        )
+        msg = parse_sip_message(reinvite_raw.encode("utf-8"))
+        assert msg is not None
+        call._handle_in_dialog_refresh(msg, ("203.0.113.1", 5060))
+
+        # Must NOT overwrite remote RTP with 0.0.0.0
+        assert call._remote_rtp_addr == ("203.0.113.10", 12000)
+        reply, _ = sent[0]
+        assert f"o=service-seeker {initial_sid} {initial_ver + 1} IN IP4 192.168.1.50" in reply
+        assert "a=recvonly" in reply
+
+    def test_update_without_sdp_replies_200_ok_and_echoes_session_expires(self) -> None:
+        from service_seeker.channels.voice.sip_bridge import (
+            SipCallSession,
+            parse_sip_message,
+        )
+        from service_seeker.config import Settings
+
+        settings = Settings(sip_username="0242000000", sip_registrar="sip.example.com")
+        call = SipCallSession(
+            session_id="sess2",
+            target="+611800730062",
+            call_sid="SIP_test2",
+            settings=settings,
+        )
+        call._local_ip = "192.168.1.50"
+        call._local_sip_port = 5062
+        call._local_rtp_port = 20002
+
+        sent: list[tuple[str, tuple[str, int] | None]] = []
+        call._send_sip = lambda raw, dest=None: sent.append((raw, dest))  # type: ignore[method-assign]
+
+        update_raw = (
+            "UPDATE sip:0242000000@192.168.1.50:5062 SIP/2.0\r\n"
+            "Via: SIP/2.0/UDP 203.0.113.1:5060;branch=z9hG4bKupd1\r\n"
+            "From: <sip:+611800730062@sip.example.com>;tag=remote1\r\n"
+            "To: <sip:0242000000@sip.example.com>;tag=local1\r\n"
+            "Call-ID: call-refresh-2\r\n"
+            "CSeq: 3 UPDATE\r\n"
+            "Session-Expires: 1800;refresher=uac\r\n"
+            "Content-Length: 0\r\n\r\n"
+        )
+        msg = parse_sip_message(update_raw.encode("utf-8"))
+        assert msg is not None
+        call._handle_in_dialog_refresh(msg, ("203.0.113.1", 5060))
+
+        assert len(sent) == 1
+        reply, _ = sent[0]
+        assert reply.startswith("SIP/2.0 200 OK\r\n")
+        assert "Session-Expires: 1800;refresher=uac" in reply
+        assert "Content-Length: 0" in reply
+
+
+class TestRealtimeSessionRefresh:
+    """Verify graceful OpenAI Realtime WebSocket refresh and context re-hydration."""
+
+    @pytest.mark.asyncio
+    async def test_rehydration_short_transcript_includes_initial_context_and_full_verbatim(
+        self,
+    ) -> None:
+        from service_seeker.channels.voice.pipeline import build_realtime_rehydration_context
+        from service_seeker.core.models import CaseBrief, ChannelType
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Telstra",
+            caller_name="Cam",
+            routing_goal="Billing",
+            resolution_goal="Dispute $45 late fee",
+            context_facts={"account_number": "ACC-9988"},
+            allowed_decisions=["Accept fee waiver"],
+            must_ask_user_for=["Confirm plan changes"],
+        )
+        session = ManagedSession(brief=brief)
+        session.add_transcript("remote_human", "Hi, Sarah from Telstra speaking.")
+        session.add_transcript("agent", "Hi Sarah, I'm calling on behalf of Cam about a late fee.")
+        session.add_transcript("remote_human", "Sure, I see account ACC-9988 and reference REF-42.")
+
+        text = await build_realtime_rehydration_context(session, openai_client=None)
+        assert "Company: Telstra" in text
+        assert "Caller Name: Cam" in text
+        assert "Resolution Goal: Dispute $45 late fee" in text
+        assert "account_number: ACC-9988" in text
+        assert "Full Conversation Transcript So Far (Verbatim):" in text
+        assert "Hi, Sarah from Telstra speaking." in text
+        assert "REF-42" in text
+        assert "Do NOT re-introduce yourself" in text
+
+    @pytest.mark.asyncio
+    async def test_rehydration_long_transcript_summarizes_older_and_keeps_recent_verbatim(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from service_seeker.channels.voice.pipeline import build_realtime_rehydration_context
+        from service_seeker.core.models import CaseBrief, ChannelType
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Optus",
+            caller_name="Cam",
+            routing_goal="Support",
+            resolution_goal="Resolve NBN outage",
+        )
+        session = ManagedSession(brief=brief)
+        for i in range(15):
+            session.add_transcript("remote_human", f"Rep turn {i}: checking line diagnostics.")
+            session.add_transcript("agent", f"Agent turn {i}: thanks for checking.")
+
+        mock_client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(
+                        return_value=SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    message=SimpleNamespace(
+                                        content="- Spoke with rep about NBN outage\n- Ticket #INC-777 logged"
+                                    )
+                                )
+                            ]
+                        )
+                    )
+                )
+            )
+        )
+
+        text = await build_realtime_rehydration_context(
+            session,
+            openai_client=mock_client,  # type: ignore[arg-type]
+            max_verbatim_turns=10,
+            recent_verbatim_turns=4,
+        )
+        assert "Summary of Earlier Conversation:" in text
+        assert "Ticket #INC-777 logged" in text
+        assert "Most Recent Exchanges (Verbatim):" in text
+        assert "Rep turn 14: checking line diagnostics." in text
+        assert "Agent turn 14: thanks for checking." in text
+        assert "Rep turn 0: checking line diagnostics." not in text
+        mock_client.chat.completions.create.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_silent_hold_refresh_resets_websocket_without_speaking(self) -> None:
+        from types import SimpleNamespace
+
+        from service_seeker.channels.voice.pipeline import _run_realtime_session_refresh_watchdog
+        from service_seeker.core.models import CaseBrief, ChannelType, SessionState
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Telstra",
+            routing_goal="Billing",
+            resolution_goal="Check bill",
+        )
+        session = ManagedSession(brief=brief)
+        session.set_state(SessionState.WAITING_IN_QUEUE, detail="On hold")
+
+        events_sent: list[object] = []
+        vad_calls: list[bool] = []
+        clears = 0
+        resets = 0
+
+        class FakeRealtime:
+            _api_session_ready = True
+            _llm_needs_conversation_setup = False
+            _response_active = False
+
+            async def reset_conversation(self) -> None:
+                nonlocal resets
+                resets += 1
+                self._llm_needs_conversation_setup = True
+                self._api_session_ready = True
+
+            async def send_client_event(self, evt: object) -> None:
+                events_sent.append(evt)
+                if isinstance(evt, ResponseCreateEvent):
+                    self._response_active = True
+
+                    async def _finish() -> None:
+                        await asyncio.sleep(0.02)
+                        self._response_active = False
+
+                    asyncio.create_task(_finish())
+
+        async def set_vad(enabled: bool) -> None:
+            vad_calls.append(enabled)
+
+        async def clear_buf() -> None:
+            nonlocal clears
+            clears += 1
+
+        hold_strategy = SimpleNamespace(_user_speaking=False, decision_scheduled=False)
+        task = asyncio.create_task(
+            _run_realtime_session_refresh_watchdog(
+                session,
+                FakeRealtime(),
+                hold_strategy,
+                set_server_semantic_vad=set_vad,
+                clear_realtime_buffer=clear_buf,
+                hold_refresh_secs=0.02,
+                live_refresh_secs=10.0,
+                check_interval=0.01,
+            )
+        )
+        await asyncio.sleep(0.08)
+        session.set_state(SessionState.RESOLVED, detail="Done")
+        await task
+
+        assert resets >= 1
+        assert clears >= 1
+        assert vad_calls and all(v is False for v in vad_calls)
+        assert events_sent == []  # No spoken heads-up or response during empty hold
+
+    @pytest.mark.asyncio
+    async def test_live_refresh_speaks_polite_heads_up_resets_and_rehydrates(self) -> None:
+        from types import SimpleNamespace
+
+        from service_seeker.channels.voice.pipeline import _run_realtime_session_refresh_watchdog
+        from service_seeker.core.models import CaseBrief, ChannelType, SessionState
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Vodafone",
+            caller_name="Cam",
+            routing_goal="Sales",
+            resolution_goal="Check roaming price",
+        )
+        session = ManagedSession(brief=brief)
+        session.set_state(SessionState.IN_CONVERSATION, detail="Talking to Alex")
+        session.add_transcript("remote_human", "Hi, Alex here from Vodafone.")
+        session.add_transcript("agent", "Hi Alex, I'm calling on behalf of Cam about roaming.")
+
+        events_sent: list[object] = []
+        vad_calls: list[bool] = []
+        resets = 0
+
+        class FakeRealtime:
+            _api_session_ready = True
+            _llm_needs_conversation_setup = False
+            _response_active = False
+
+            async def reset_conversation(self) -> None:
+                nonlocal resets
+                resets += 1
+                self._llm_needs_conversation_setup = True
+                self._api_session_ready = True
+
+            async def send_client_event(self, evt: object) -> None:
+                events_sent.append(evt)
+                if isinstance(evt, ResponseCreateEvent):
+                    self._response_active = True
+
+                    async def _finish() -> None:
+                        await asyncio.sleep(0.02)
+                        self._response_active = False
+
+                    asyncio.create_task(_finish())
+
+        async def set_vad(enabled: bool) -> None:
+            vad_calls.append(enabled)
+
+        async def clear_buf() -> None:
+            return None
+
+        hold_strategy = SimpleNamespace(_user_speaking=False, decision_scheduled=False)
+        task = asyncio.create_task(
+            _run_realtime_session_refresh_watchdog(
+                session,
+                FakeRealtime(),
+                hold_strategy,
+                set_server_semantic_vad=set_vad,
+                clear_realtime_buffer=clear_buf,
+                hold_refresh_secs=10.0,
+                live_refresh_secs=0.02,
+                check_interval=0.01,
+                heads_up_drain_secs=0.0,
+            )
+        )
+        await asyncio.sleep(0.15)
+        session.set_state(SessionState.RESOLVED, detail="Done")
+        await task
+
+        assert resets >= 1
+        assert vad_calls[:2] == [False, True]
+        item_events = [e for e in events_sent if isinstance(e, ConversationItemCreateEvent)]
+        resp_events = [e for e in events_sent if isinstance(e, ResponseCreateEvent)]
+        assert len(item_events) >= 2
+        assert len(resp_events) >= 2
+        assert "LINE REFRESH" in (item_events[0].item.content[0].text or "")
+        rehydration_payload = item_events[1].item.content[0].text or ""
+        assert "Company: Vodafone" in rehydration_payload
+        assert "Hi, Alex here from Vodafone." in rehydration_payload
+        assert "Do NOT re-introduce yourself" in rehydration_payload
+
+    @pytest.mark.asyncio
+    async def test_hold_rehydration_returns_empty_before_any_human_turn(self) -> None:
+        from service_seeker.channels.voice.pipeline import build_realtime_rehydration_context
+        from service_seeker.core.models import CaseBrief, ChannelType
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Telstra",
+            routing_goal="Billing",
+            resolution_goal="Check bill",
+        )
+        session = ManagedSession(brief=brief)
+        session.add_transcript("agent", "Billing")  # Spoken IVR phrase only, no human yet
+        text = await build_realtime_rehydration_context(session, live_continuation=False)
+        assert text == ""
+
+    @pytest.mark.asyncio
+    async def test_failed_refresh_respects_retry_cap_and_backoff(self) -> None:
+        from types import SimpleNamespace
+
+        from service_seeker.channels.voice.pipeline import _run_realtime_session_refresh_watchdog
+        from service_seeker.core.models import CaseBrief, ChannelType, SessionState
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Telstra",
+            routing_goal="Billing",
+            resolution_goal="Check bill",
+        )
+        session = ManagedSession(brief=brief)
+        session.set_state(SessionState.WAITING_IN_QUEUE, detail="On hold")
+
+        attempts = 0
+
+        class FailingRealtime:
+            _api_session_ready = True
+            _llm_needs_conversation_setup = False
+            _response_active = False
+
+            async def reset_conversation(self) -> None:
+                nonlocal attempts
+                attempts += 1
+                raise RuntimeError("ws connect failed")
+
+            async def send_client_event(self, evt: object) -> None:
+                return None
+
+        async def noop_vad(enabled: bool) -> None:
+            return None
+
+        async def noop_clear() -> None:
+            return None
+
+        hold_strategy = SimpleNamespace(_user_speaking=False, decision_scheduled=False)
+        await _run_realtime_session_refresh_watchdog(
+            session,
+            FailingRealtime(),
+            hold_strategy,
+            set_server_semantic_vad=noop_vad,
+            clear_realtime_buffer=noop_clear,
+            hold_refresh_secs=0.01,
+            check_interval=0.01,
+            max_retries=2,
+            retry_backoff_secs=0.02,
+        )
+        assert attempts == 2
+
+    @pytest.mark.asyncio
+    async def test_dead_line_live_idle_timeout_ends_silent_conversation(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from pipecat.frames.frames import EndFrame
+
+        from service_seeker.channels.voice.pipeline import _run_max_hold_watchdog
+        from service_seeker.core.models import CaseBrief, ChannelType, SessionState
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Telstra",
+            routing_goal="Billing",
+            resolution_goal="Check bill",
+            max_hold_minutes=120,
+        )
+        session = ManagedSession(brief=brief)
+        session.set_state(SessionState.IN_CONVERSATION, detail="Live")
+
+        fake_task = AsyncMock()
+        await _run_max_hold_watchdog(
+            session,
+            fake_task,
+            check_interval=0.01,
+            live_idle_timeout_secs=0.05,
+            is_active_speech=lambda: False,
+        )
+        fake_task.queue_frame.assert_awaited_once()
+        queued = fake_task.queue_frame.call_args.args[0]
+        assert isinstance(queued, EndFrame)
+        assert any(a.action_type == "dead_line_hangup" for a in session.status.actions)
+
+    @pytest.mark.asyncio
+    async def test_voice_send_instruction_uses_realtime_client_events(self) -> None:
+        from pipecat.services.openai.realtime.events import (
+            ConversationItemCreateEvent,
+            ResponseCreateEvent,
+        )
+
+        from service_seeker.channels.voice.driver import VoiceChannelDriver
+        from service_seeker.core.models import CaseBrief, ChannelType, SessionState
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Example Insurer",
+            routing_goal="Claims",
+            resolution_goal="Check claim",
+        )
+        session = ManagedSession(brief=brief)
+        session.set_state(SessionState.IN_CONVERSATION, detail="Live")
+
+        sent_events: list[object] = []
+
+        class _FakeRealtimeLLM:
+            async def send_client_event(self, event: object) -> None:
+                sent_events.append(event)
+
+        session.driver_context["realtime_llm"] = _FakeRealtimeLLM()
+        driver = VoiceChannelDriver()
+        res = await driver.send_instruction(session, "Ask if they are still there.")
+        assert "injected_realtime_instruction" in res
+        assert len(sent_events) == 2
+        assert isinstance(sent_events[0], ConversationItemCreateEvent)
+        assert isinstance(sent_events[1], ResponseCreateEvent)

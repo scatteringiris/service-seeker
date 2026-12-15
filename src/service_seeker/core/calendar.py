@@ -1,0 +1,478 @@
+"""Lightweight async Google Calendar API v3 client (OAuth 2.0 refresh token, zero heavy SDKs).
+
+Supports two-way assistant calendar integration:
+1. Reading explicit `Available` / `Free` windows placed on the assistant's shared calendar,
+   plus optional Free/Busy computation across shared owner calendars.
+2. Creating booked appointment events on the assistant's calendar (and inviting the owner)
+   so confirmed bookings appear automatically on phone and Mac.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fcntl
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import httpx
+from loguru import logger
+
+from service_seeker.config import Settings, get_settings
+
+GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
+GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly"
+
+_AVAIL_PREFIX_RE = re.compile(r"^(?:available|free)(?:\s*[:\-–]\s*(.*))?$", re.IGNORECASE)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _clean_text(text: str, *, max_len: int = 240, single_line: bool = True) -> str:
+    if single_line:
+        return _CTRL_RE.sub(" ", text or "").strip()[:max_len]
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", text or "")
+    return cleaned.strip()[:max_len]
+
+
+def _parse_iso_dt(raw: str, tz: ZoneInfo) -> datetime | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    try:
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            # All-day date (YYYY-MM-DD)
+            dt = datetime.fromisoformat(s)
+            return dt.replace(tzinfo=tz)
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=tz)
+        return dt.astimezone(tz)
+    except ValueError:
+        return None
+
+
+def _fmt_slot(start: datetime, end: datetime) -> str:
+    day = start.strftime("%a %d %b")
+    s_time = start.strftime("%-I:%M %p")
+    e_time = end.strftime("%-I:%M %p")
+    return f"{day} {s_time}–{e_time}"
+
+
+class CalendarNotConfiguredError(RuntimeError):
+    """Raised when Google Calendar OAuth token file is missing or incomplete."""
+
+
+class GoogleCalendarClient:
+    """Async Google Calendar REST v3 client backed by a `0600` OAuth refresh token file."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._settings = settings or get_settings()
+        self._token_path = Path(self._settings.gcal_token_file).expanduser()
+        self._lock_path = self._token_path.with_suffix(".lock")
+        self._lock = threading.RLock()
+        self._refresh_lock = asyncio.Lock()
+        self._external_http = http_client
+
+    @property
+    def is_configured(self) -> bool:
+        if not self._token_path.is_file():
+            return False
+        try:
+            data = json.loads(self._token_path.read_text(encoding="utf-8"))
+            return bool(
+                isinstance(data, dict)
+                and data.get("client_id")
+                and data.get("client_secret")
+                and data.get("refresh_token")
+            )
+        except Exception:
+            return False
+
+    @contextlib.contextmanager
+    def _file_lock(self) -> Any:
+        self._token_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def _load_token_data(self) -> dict[str, Any]:
+        if not self._token_path.is_file():
+            raise CalendarNotConfiguredError(
+                f"Google Calendar token file not found at {self._token_path}. "
+                "Run `python scripts/setup_gcal_oauth.py` once to authorize."
+            )
+        data = json.loads(self._token_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data.get("refresh_token"):
+            raise CalendarNotConfiguredError(
+                f"Invalid Google Calendar token file at {self._token_path}."
+            )
+        return data
+
+    def _save_token_data(self, data: dict[str, Any]) -> None:
+        self._token_path.parent.mkdir(parents=True, exist_ok=True)
+        encoded = json.dumps(data, indent=2).encode("utf-8")
+        tmp = self._token_path.with_name(f".{self._token_path.name}.{secrets.token_hex(4)}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        tmp.replace(self._token_path)
+        with contextlib.suppress(OSError):
+            os.chmod(self._token_path, 0o600)
+
+    async def _get_access_token(self, client: httpx.AsyncClient) -> str:
+        # Fast path: read cached token under short-lived file lock (never held across await).
+        with self._lock, self._file_lock():
+            data = self._load_token_data()
+            now = time.time()
+            cached = str(data.get("access_token") or "")
+            expires_at = float(data.get("expires_at") or 0)
+            if cached and expires_at > (now + 60.0):
+                return cached
+
+        # Serialize concurrent refreshes via asyncio.Lock; hold file lock only for disk I/O.
+        async with self._refresh_lock:
+            with self._lock, self._file_lock():
+                data = self._load_token_data()
+                now = time.time()
+                cached = str(data.get("access_token") or "")
+                expires_at = float(data.get("expires_at") or 0)
+                if cached and expires_at > (now + 60.0):
+                    return cached
+                refresh_payload = {
+                    "client_id": data["client_id"],
+                    "client_secret": data["client_secret"],
+                    "refresh_token": data["refresh_token"],
+                    "grant_type": "refresh_token",
+                }
+
+            resp = await client.post(
+                GOOGLE_OAUTH_TOKEN_URL,
+                data=refresh_payload,
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            tok = resp.json()
+            access_token = str(tok["access_token"])
+            expires_in = float(tok.get("expires_in", 3600))
+            with self._lock, self._file_lock():
+                fresh_data = self._load_token_data()
+                fresh_data["access_token"] = access_token
+                fresh_data["expires_at"] = time.time() + expires_in
+                self._save_token_data(fresh_data)
+            return access_token
+
+    @contextlib.asynccontextmanager
+    async def _http(self) -> Any:
+        if self._external_http is not None:
+            yield self._external_http
+        else:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                yield client
+
+    async def list_events(
+        self,
+        *,
+        days_ahead: int = 14,
+        max_results: int = 50,
+        calendar_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List upcoming single-expanded events on the assistant's Google Calendar."""
+        cal_id = quote(
+            (calendar_id or self._settings.gcal_calendar_id or "primary").strip(), safe=""
+        )
+        now = datetime.now(UTC)
+        end = now + timedelta(days=max(1, min(int(days_ahead), 60)))
+        async with self._http() as client:
+            token = await self._get_access_token(client)
+            resp = await client.get(
+                f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_id}/events",
+                headers={"Authorization": f"Bearer {token}"},
+                params={
+                    "timeMin": now.isoformat(),
+                    "timeMax": end.isoformat(),
+                    "singleEvents": "true",
+                    "orderBy": "startTime",
+                    "maxResults": max(1, min(int(max_results), 100)),
+                },
+            )
+            resp.raise_for_status()
+            raw_items = resp.json().get("items") or []
+
+        tz = ZoneInfo(self._settings.gcal_timezone or "Australia/Sydney")
+        events: list[dict[str, Any]] = []
+        for item in raw_items:
+            if item.get("status") == "cancelled":
+                continue
+            transparent = str(item.get("transparency") or "").strip().lower() == "transparent"
+            self_declined = any(
+                isinstance(att, dict)
+                and att.get("self")
+                and str(att.get("responseStatus") or "").strip().lower() == "declined"
+                for att in (item.get("attendees") or [])
+            )
+            is_busy = not (transparent or self_declined)
+            start_obj = item.get("start") or {}
+            end_obj = item.get("end") or {}
+            start_raw = str(start_obj.get("dateTime") or start_obj.get("date") or "")
+            end_raw = str(end_obj.get("dateTime") or end_obj.get("date") or "")
+            st_dt = _parse_iso_dt(start_raw, tz)
+            en_dt = _parse_iso_dt(end_raw, tz)
+            events.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "summary": str(item.get("summary") or "(no title)"),
+                    "start": st_dt.isoformat() if st_dt else start_raw,
+                    "end": en_dt.isoformat() if en_dt else end_raw,
+                    "location": str(item.get("location") or ""),
+                    "description": str(item.get("description") or "")[:300],
+                    "html_link": str(item.get("htmlLink") or ""),
+                    "is_busy": is_busy,
+                }
+            )
+        return events
+
+    async def get_availability(
+        self,
+        *,
+        days_ahead: int = 14,
+        topic: str = "",
+        business_start_hour: int = 8,
+        business_end_hour: int = 17,
+    ) -> dict[str, Any]:
+        """Return explicit `Available:` blocks on Imogen's calendar plus Free/Busy open windows."""
+        tz = ZoneInfo(self._settings.gcal_timezone or "Australia/Sydney")
+        events = await self.list_events(days_ahead=days_ahead, max_results=100)
+
+        explicit_slots: list[dict[str, Any]] = []
+        topic_tokens = {t for t in re.findall(r"[a-z0-9]{3,}", (topic or "").lower())}
+        for ev in events:
+            m = _AVAIL_PREFIX_RE.match(ev["summary"].strip())
+            if not m:
+                continue
+            st = _parse_iso_dt(ev["start"], tz)
+            en = _parse_iso_dt(ev["end"], tz)
+            if not st or not en or en <= st:
+                continue
+            label = (m.group(1) or "").strip()
+            label_tokens = set(re.findall(r"[a-z0-9]{3,}", label.lower()))
+            matches_topic = bool(topic_tokens and (topic_tokens & label_tokens))
+            # Never expose private trailing labels from non-matching fallback blocks
+            # (e.g. "Available: Medical appt" when booking a plumber); only keep the label when
+            # it explicitly matched the requested topic.
+            explicit_slots.append(
+                {
+                    "start": st.isoformat(),
+                    "end": en.isoformat(),
+                    "label": _fmt_slot(st, en)
+                    + (f" ({label})" if (label and matches_topic) else ""),
+                    "topic_match": matches_topic,
+                }
+            )
+
+        # Prioritize topic-matching explicit availability windows if any exist
+        topic_matches = [s for s in explicit_slots if s["topic_match"]]
+        selected_explicit = topic_matches or explicit_slots
+
+        # Compute Free/Busy open weekday business-hours slots across primary + configured owner calendars
+        freebusy_slots: list[dict[str, str]] = []
+        cal_ids = [self._settings.gcal_calendar_id or "primary"]
+        for extra in self._settings.gcal_freebusy_calendar_ids:
+            cleaned = extra.strip()
+            if cleaned and cleaned not in cal_ids:
+                cal_ids.append(cleaned)
+
+        now_local = datetime.now(tz)
+        end_local = now_local + timedelta(days=max(1, min(int(days_ahead), 30)))
+        busy_intervals: list[tuple[datetime, datetime]] = []
+
+        # Treat opaque, non-declined, non-`Available:` events on Imogen's calendar as busy too
+        for ev in events:
+            if not ev.get("is_busy", True):
+                continue
+            if _AVAIL_PREFIX_RE.match(ev["summary"].strip()):
+                continue
+            st = _parse_iso_dt(ev["start"], tz)
+            en = _parse_iso_dt(ev["end"], tz)
+            if st and en and en > st:
+                busy_intervals.append((st, en))
+
+        if self._settings.gcal_freebusy_calendar_ids:
+            try:
+                async with self._http() as client:
+                    token = await self._get_access_token(client)
+                    fb_resp = await client.post(
+                        f"{GOOGLE_CALENDAR_API_BASE}/freeBusy",
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={
+                            "timeMin": now_local.isoformat(),
+                            "timeMax": end_local.isoformat(),
+                            "timeZone": str(tz),
+                            "items": [{"id": cid} for cid in cal_ids],
+                        },
+                    )
+                    fb_resp.raise_for_status()
+                    cals_data = fb_resp.json().get("calendars") or {}
+                    for cid in cal_ids:
+                        for b in (cals_data.get(cid) or {}).get("busy") or []:
+                            bst = _parse_iso_dt(str(b.get("start") or ""), tz)
+                            ben = _parse_iso_dt(str(b.get("end") or ""), tz)
+                            if bst and ben and ben > bst:
+                                busy_intervals.append((bst, ben))
+            except Exception as exc:
+                logger.warning(f"[GCal] Free/Busy query failed: {exc}")
+
+        busy_intervals.sort(key=lambda pair: pair[0])
+        for day_offset in range(0, min(int(days_ahead), 14)):
+            day_date = (now_local + timedelta(days=day_offset)).date()
+            if day_date.weekday() >= 5:  # Skip Sat/Sun for default business-hours fallback
+                continue
+            win_start = datetime(
+                day_date.year, day_date.month, day_date.day, business_start_hour, 0, tzinfo=tz
+            )
+            win_end = datetime(
+                day_date.year, day_date.month, day_date.day, business_end_hour, 0, tzinfo=tz
+            )
+            if day_offset == 0 and now_local > win_start:
+                # Round up to next half-hour
+                mins = 30 if now_local.minute < 30 else 60
+                win_start = now_local.replace(minute=0, second=0, microsecond=0) + timedelta(
+                    minutes=mins
+                )
+            if win_start >= win_end:
+                continue
+
+            cursor = win_start
+            for bst, ben in busy_intervals:
+                if ben <= cursor:
+                    continue
+                if bst >= win_end:
+                    break
+                if bst > cursor and (bst - cursor) >= timedelta(hours=1):
+                    freebusy_slots.append(
+                        {
+                            "start": cursor.isoformat(),
+                            "end": bst.isoformat(),
+                            "label": _fmt_slot(cursor, bst),
+                        }
+                    )
+                cursor = max(cursor, min(ben, win_end))
+            if (win_end - cursor) >= timedelta(hours=1):
+                freebusy_slots.append(
+                    {
+                        "start": cursor.isoformat(),
+                        "end": win_end.isoformat(),
+                        "label": _fmt_slot(cursor, win_end),
+                    }
+                )
+            if len(freebusy_slots) >= 10:
+                break
+
+        if selected_explicit:
+            summary = "Explicit availability windows: " + "; ".join(
+                s["label"] for s in selected_explicit[:6]
+            )
+            source = "explicit_windows"
+        elif freebusy_slots:
+            summary = "Open weekday business-hours windows: " + "; ".join(
+                s["label"] for s in freebusy_slots[:6]
+            )
+            source = "freebusy"
+        else:
+            summary = "No open availability windows found."
+            source = "none"
+
+        return {
+            "source": source,
+            "timezone": str(tz),
+            "explicit_windows": selected_explicit,
+            "freebusy_windows": freebusy_slots,
+            "availability_summary": summary,
+        }
+
+    async def create_event(
+        self,
+        *,
+        summary: str,
+        start_iso: str,
+        end_iso: str,
+        description: str = "",
+        location: str = "",
+        attendee_emails: list[str] | None = None,
+        calendar_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a booked appointment event on the assistant's Google Calendar."""
+        tz_name = self._settings.gcal_timezone or "Australia/Sydney"
+        tz = ZoneInfo(tz_name)
+        st = _parse_iso_dt(start_iso, tz)
+        en = _parse_iso_dt(end_iso, tz)
+        if st is None or en is None or en <= st:
+            raise ValueError(
+                f"Invalid event start/end timestamps: start={start_iso!r}, end={end_iso!r}"
+            )
+
+        body: dict[str, Any] = {
+            "summary": _clean_text(summary, max_len=180),
+            "description": _clean_text(description, max_len=1500, single_line=False),
+            "location": _clean_text(location, max_len=240),
+            "start": {"dateTime": st.isoformat(), "timeZone": tz_name},
+            "end": {"dateTime": en.isoformat(), "timeZone": tz_name},
+        }
+        attendees = [
+            {"email": addr.strip()}
+            for addr in (attendee_emails or [])
+            if addr and "@" in addr.strip()
+        ]
+        if attendees:
+            body["attendees"] = attendees
+
+        cal_id = quote(
+            (calendar_id or self._settings.gcal_calendar_id or "primary").strip(), safe=""
+        )
+        params = {"sendUpdates": "all"} if attendees else {}
+        async with self._http() as client:
+            token = await self._get_access_token(client)
+            resp = await client.post(
+                f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_id}/events",
+                headers={"Authorization": f"Bearer {token}"},
+                params=params,
+                json=body,
+            )
+            resp.raise_for_status()
+            created = resp.json()
+
+        logger.info(
+            f"[GCal] Created event {created.get('id')!r}: {body['summary']!r} ({st.isoformat()})"
+        )
+        return {
+            "id": str(created.get("id") or ""),
+            "summary": str(created.get("summary") or body["summary"]),
+            "start": st.isoformat(),
+            "end": en.isoformat(),
+            "location": body["location"],
+            "html_link": str(created.get("htmlLink") or ""),
+        }

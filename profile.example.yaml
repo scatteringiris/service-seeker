@@ -1,0 +1,51 @@
+# Service Seeker Personal & Verification Profile (Template)
+# Copy to ~/.config/service-seeker/profile.yaml and lock down with `chmod 600`.
+# NEVER commit your populated profile to git.
+#
+# How it works:
+# - `identity` facts are merged into every session unless overridden in CaseBrief.
+# - `accounts.<company>` facts are ONLY merged when `company_name` matches that block
+#   (so vendor A never sees vendor B's account numbers).
+# - Empty values or `<placeholder>` strings are ignored.
+# - Do NOT store login passwords, credit card numbers, tax IDs, or 2FA/OTP codes here.
+
+identity:
+  full_name: "<Full Legal Name>"
+  preferred_name: "<Preferred First Name>"
+  email: "<you@example.com>"
+  mobile_phone: "<+614xxxxxxxx>"
+  landline_phone: "<02xxxxxxxx>"
+  date_of_birth: "<DD/MM/YYYY>"
+  street_address: "<Street Address>"
+  suburb: "<Suburb / City>"
+  state: "<State>"
+  postcode: "<Postcode>"
+  timezone: "Australia/Sydney"
+  preferred_appointment_windows: "<e.g., Weekdays after 9am>"
+
+guardrails:
+  allowed_decisions:
+    - "Verify identity using authorized context facts"
+    - "Request refunds to original payment method for clear billing errors"
+    - "Accept no-cost troubleshooting or appointment reschedules within preferred windows"
+  must_ask_user_for:
+    - "Any new fees, charges, or plan price increases"
+    - "Contract lock-ins or service cancellations"
+    - "Passwords, credit card details, or one-time security codes"
+
+accounts:
+  example_isp:
+    aliases: ["Example ISP", "My Broadband"]
+    customer_id: "<Customer ID / Account Number>"
+    service_id: "<Service / AVC ID>"
+    service_address: "<Service Address if different>"
+    account_email: "<Email registered with provider if different>"
+
+  example_energy:
+    aliases: ["Example Energy"]
+    account_number: "<Account Number>"
+    service_address: "<Service Address>"
+
+  example_insurer:
+    aliases: ["Example Insurance"]
+    policy_number: "<Policy Number>"

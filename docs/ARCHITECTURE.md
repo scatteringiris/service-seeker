@@ -1,0 +1,136 @@
+# Architecture & Design Decisions
+
+This document captures the core architectural patterns, non-obvious telephony/Pipecat gotchas, and operational invariants behind `service-seeker`. Read this before modifying voice pipelines, conferencing, or persistent state.
+
+---
+
+## 1. Unified Media-Stream Adapter Pattern (Voice)
+
+All outbound voice transports — **Local SIP** (`InProcessServerWebSocket` in `channels/voice/sip_bridge.py`), **Outbound Twilio** (FastAPI `WebSocket`), and **Synthetic E2E harnesses** (`InProcessWebSocketPair`) — speak the **Twilio Media Streams JSON protocol** (`{"event": "media", "streamSid": "...", "media": {"payload": "<base64 8kHz G.711 mu-law>"}}`).
+
+**Why:**
+- One single Pipecat pipeline (`run_voice_pipeline` in `channels/voice/pipeline.py`) handles every voice transport without transport-specific branches.
+- One transparent WebSocket proxy (`ConferenceBridgeWebSocket` in `channels/voice/conference.py`) enables 3-way live owner conferencing on **every** transport (local SIP, Twilio, and synthetic E2E) without requiring carrier conference rooms or a second residential VoIP SIP channel.
+
+---
+
+## 2. Pipecat 1.16 & OpenAI Realtime Gotchas
+
+These behaviours were discovered through live PSTN and synthetic E2E testing and must be preserved:
+
+1. **`LLMMessagesAppendFrame` is silently ignored by `OpenAIRealtimeLLMService`:**
+   - Never rely on `LLMMessagesAppendFrame(..., run_llm=True)` for live nudges, `send_session_instruction`, inbound opening greetings, or post-conference resume.
+   - Always use `inject_realtime_prompt()` (`channels/voice/pipeline.py`), which sends `ConversationItemCreateEvent` (`role="user"`, `input_text`) + `ResponseCreateEvent(output_modalities=["audio"])` directly over the Realtime WebSocket.
+2. **Upstream `TranscriptionFrame` direction:**
+   - `OpenAIRealtimeLLMService` emits caller `TranscriptionFrame`s **upstream** toward `LLMUserAggregator`, not downstream.
+   - In `channels/voice/inbound.py`, `_InboundUserTranscriptObserver` sits *before* `realtime_llm` to capture caller turns, while `_InboundTranscriptObserver` sits *after* `realtime_llm` to capture agent `TTSTextFrame` turns. Do not handle `TranscriptionFrame` in both or caller lines will duplicate.
+3. **Opening greeting startup race (inbound voice):**
+   - Triggering `inject_realtime_prompt` on a fixed sleep (e.g. `0.8s`) races OpenAI Realtime's WebSocket handshake (`StartFrame` typically completes after ~1.2s).
+   - Always await a `StartFrame` readiness `asyncio.Event` in `_InboundTranscriptObserver` before sending the opening greeting cue.
+4. **Immediate disconnect cleanup on `FastAPIWebsocketTransport`:**
+   - `FastAPIWebsocketTransport` does not automatically emit `EndFrame` when a Twilio caller hangs up.
+   - Always register `@transport.event_handler("on_client_disconnected")` to queue `EndFrame()`; otherwise the pipeline lingers until the 45s silence watchdog fires.
+5. **Pipecat 1.16 aggregator API:**
+   - Pass `user_params=LLMUserAggregatorParams(...)` imported from `pipecat.processors.aggregators.llm_response_universal` (not `LLMContextAggregatorPair.UserParams`).
+6. **Voice accent neutrality:**
+   - Do **not** include nationality/accent adjectives (e.g. *"Australian tone"*) in OpenAI Realtime voice prompts (`marin`/`cedar` voices); it causes the model to adopt a forced/caricatured accent. Use natural, low-key conversational phrasing rules instead.
+
+---
+
+## 3. Recording-First-In-`finally` Invariant
+
+In both `pipeline.py` (outbound) and `inbound.py` (inbound):
+1. Save the stereo WAV (`Left` = remote/owner, `Right` = agent/ringback) and initial `.json` sidecar **first** inside `finally:`, **before** any external network call (OpenAI post-call summary, triage, or email/SMS notification).
+2. Refresh the `.json` sidecar after post-call summarization completes.
+
+**Why:** If a call is cancelled, times out, or hits an OpenAI/SMTP error during wrap-up, the audio recording and raw transcript are already safely persisted on disk.
+
+---
+
+## 4. Hold Defense & Voice Pacing
+
+- **Warm-Standby Optimistic Buffering (`channels/voice/hold_gate.py`):**
+  - During IVR/Hold (`Phase A`), OpenAI Realtime runs with `turn_detection=False` while audio streams simultaneously into Realtime's uncommitted input buffer and `OpenAISTTService`.
+  - Utterances are triaged in 3 tiers: 0 ms regex + NumPy `TfidfLoopDetector` → `gemini-decision-1` (0 output tokens) → `gpt-6-luna`.
+  - Hold announcements/music trigger `InputAudioBufferClearEvent` (**\$0 S2S cost**); live human pickup transitions to `IN_CONVERSATION` (`semantic_vad`, `eagerness="auto"`, `VADParams(stop_secs=0.5)`) and commits the already-buffered audio so opening words are never clipped.
+- **Anti-Firehose Opening & Pacing (`channels/voice/prompts.py`):**
+  - Outbound calls open with one brief high-level sentence (never dumping claim/account numbers, regos, or checklists in turn 1) and deliver details one at a time in grouped spoken digits (`format_spoken_digits`).
+  - Assistant callback mobile (`twilio_phone_number`) and email (`email_username`) are passed at runtime from `.env` and offered **only** if an issue cannot be resolved on the spot.
+
+---
+
+## 5. Live 3-Way Owner Conferencing (`conference_owner`)
+
+Implemented in `channels/voice/conference.py`, `pipeline.py`, and `inbound.py`:
+
+- **Pushback-first, non-blocking dial:** `conference_owner(reason)` is only registered on outbound calls. It enforces a per-session cap (2 dials), 60s cooldown, and pending-dial double-dial guard, returning `{"status": "dialing"}` immediately so the AI stays responsive while the owner's phone rings.
+- **Whisper + Press-1 screen:** Twilio dials the owner's mobile from the assistant's Twilio number and plays a private `<Gather numDigits="1">` whisper (*"`<company>` is on the line needing you for `<reason>`. Press 1 to join"*). This prevents mobile voicemail from ever bridging onto the representative's line.
+- **40ms Byte-Level FIFO Mixer:** `ConferenceBridgeWebSocket` forwards Rep ↔ Owner μ-law frames directly and mixes Owner audio into Pipecat's input (recorder + STT) via a `bytearray` FIFO primed to **320 bytes (40ms)** and capped at **1600 bytes (200ms)**. A frame-by-frame `deque.popleft()` without a jitter cushion causes 20ms micro-gaps under network jitter.
+- **Soft AU Ringback (`400 + 425 Hz`):** Plays on the rep's line while dialing (`0.4s ON / 0.2s OFF / 0.4s ON / 2.0s OFF`), automatically holds off for 1.2s whenever the AI is actively sending TTS frames (preventing audio interleaving), taps into `recorder.add_agent()` so ringback is audible in recordings, and stops immediately on join or timeout.
+- **Mute-until-resume & Active Teardown:** `bridge.owner_active = True` is set *before* `on_owner_joined`, and `owner_on_conference` remains `True` during `_on_owner_left` until *after* owner audio transcription and `inject_realtime_prompt` finish (with `finally:` cleanup). Watcher timeout is 50s (> 25s ring + whisper + 12s Gather), and `hangup_twilio_call` actively terminates the owner's Twilio leg on timeout or if the rep hangs up mid-ring.
+
+---
+
+## 6. Persistent Cases vs. Ephemeral Sessions
+
+- **`ManagedSession` (`core/session_manager.py`):** Represents one single contact on one channel. Outbound voice/webchat/portal sessions live in memory; email threads persist in `email_sessions.json`.
+- **`ServiceCase` (`core/case_store.py`):** Represents an overarching multi-channel issue persisted to `~/.local/share/service-seeker/cases.json` (`0600` atomic temp write + `fsync`, cross-process `fcntl.flock`, and `.corrupt.<ts>` backup on parse errors).
+  - Supports `aliases` (e.g. an insurer case linked to a repairer or assessment centre).
+  - Passing `case_id` to `start_service_session` verifies org/alias match, injects non-sensitive `references` + fenced verified `prior_case_history`, and auto-records `session_started` / `session_completed`.
+- **Owner FYI / Forward-to-Case (`channels/email/mailbox_monitor.py`):**
+  - Verified owner forwards (`SPF=pass`, `DKIM=pass`, `DMARC=pass`) with an explicit top note (e.g. *"FYI / log to Vero case"*, *"log and close"*) use `intent="log_to_case"` to record an owner-verified `inbound_email` event onto the matching open Case (matching by LLM `case_id` with reference-token and org-name fallbacks), optionally updating `next_action` or `status`, archiving under `ServiceSeeker/Handled`, and replying with a concise confirmation without initiating any outbound contact.
+- **Conditional Scheduled Follow-Ups (`core/scheduler.py`):**
+  - Combining `scheduled_for`, `case_id`, and `only_if_no_case_reply=True` records `only_if_no_reply_since`.
+  - Right before firing, the scheduler polls any active email sessions linked to `case_id` via IMAP and automatically marks the job `"skipped"` (emailing the owner) if the case is resolved/closed or received a genuine verified inbound provider reply (`direction == "inbound"` for `inbound_email`, `inbound_call`, or `inbound_sms`). Internal `owner_note` updates, automated email receipts (`auto_acknowledgement`), and unverified inbound spam never suppress a scheduled follow-up.
+
+---
+
+## 7. Multi-Provider Missions, Public Webforms, & Outbound SMS
+
+- **`MissionStore` & `MissionRunner` (`core/mission.py`):**
+  - Coordinates multi-day, multi-vendor goals (e.g. booking a trade or comparing quotes) across `webform`, `email`, `sms`, and `voice` in `sequential` or `parallel_quotes` mode.
+  - Persisted to `~/.local/share/service-seeker/missions.json` (`flock` + `0600` atomic write + corrupt/partial backups).
+  - **Strict vendor isolation:** Automatically creates one isolated `ServiceCase` per candidate so quotes and details never leak across competing businesses.
+  - Uses `mission_model` (`gpt-6.2-sol`) to classify resolved outcomes (`booked` vs `awaiting_reply` vs `needs_owner_approval` vs `declined`), schedules `wait_before_escalate_hours` timers, tears down sibling sessions on completion, recovers stale in-memory session pointers on restart, and integrates with owner SMS commands (`status`, `go`, `next`, `cancel`, `help` — all case-insensitive).
+- **`WebformChannelDriver` (`channels/webform/`):**
+  - Playwright + multimodal DOM/Vision loop (`gpt-6.2-sol`) that indexes interactive elements across the main page and embedded booking `<iframe>`s (`f0_*`, `f1_*`, ...), supports batch field filling, `dry_run=True` pre-submit interception, CAPTCHA/WAF detection (never bypasses; aborts cleanly in Mission mode to trigger fallback), and single-use per-click payment/binding approval gates.
+- **`SmsChannelDriver` (`channels/sms_driver.py`):**
+  - Outbound Twilio SMS channel for tradies with AI disclosure, per-session (5) and per-number daily (8) caps, and automatic `STOP`/`UNSUBSCRIBE` opt-out enforcement wired into `/twilio/sms`.
+
+---
+
+## 8. OpenAI GPT-6.x Responses API Compatibility (`core/llm_compat.py`)
+
+- OpenAI's GPT-6.x reasoning models (`gpt-6.2-sol`, `gpt-6.3-astra`) reject function tools on `/v1/chat/completions` and require `/v1/responses` for tool calling with reasoning enabled.
+- `create_tool_completion()` in `core/llm_compat.py` transparently routes `gpt-6*` tool-calling turns (including multimodal screenshots and `role="developer"` live user instructions) through `client.responses.create(..., reasoning={"effort": "low"})` while returning a ChatCompletion-shaped object (`choices[0].message.content` / `.tool_calls`), keeping all drivers (`webform`, `portal`, `webchat`, `email`) and ChatCompletion-based test mocks working seamlessly.
+- For non-tool JSON summaries (`summarize_voice_call`, inbound triage, rolling summaries), pass `reasoning_effort="low"` on `gpt-6*` models with a 15 s timeout so summaries complete in ~2 s; for the hold-gate fallback classifier (`gpt-6-luna`), pass `reasoning_effort="none"` and `max_completion_tokens=64`.
+
+---
+
+## 9. Two-Way Google Calendar Integration (`core/calendar.py`)
+
+- Lightweight async REST v3 client (`httpx`, zero heavy Google SDKs) backed by a `0600` OAuth 2.0 refresh token file (`~/.config/service-seeker/gcal_token.json`, created once via `scripts/setup_gcal_oauth.py`). Concurrent token refreshes are serialized via an `asyncio.Lock` while holding `fcntl.flock` only during short disk reads/writes (never across an `await`).
+- **Availability reading:** Prioritizes explicit `Available` / `Available: <topic>` events on the assistant's shared calendar and falls back to weekday business-hours Free/Busy across the assistant's calendar + any configured `GCAL_FREEBUSY_CALENDAR_IDS`. Ignores `"transparent"` (Free) and declined events, and strips private trailing labels from non-matching fallback `Available:` blocks so personal notes never leak into outbound prompts or SMS.
+- **Booking creation:** `create_calendar_event` writes confirmed appointments to the assistant's calendar and optionally invites the owner so bookings sync immediately to phone and Mac. `MissionRunner.start_mission` auto-populates `availability` from Google Calendar when omitted.
+
+---
+
+## 10. Outbound Voice FIFO Queue & Resource Concurrency
+
+- **Voice (`channels/voice/driver.py`):** Enforces 1 concurrent outbound voice call via a synchronous claim + FIFO queue (`_outbound_queue`), waiting for both terminal session state and SIP/pipeline task teardown (with a 90 s `CONNECTING` timeout bound so a lost webhook can never wedge the queue) plus a 5 s post-call cooldown so residential Local SIP trunks never drop outbound RTP on a second channel. Cancelled queued calls are cleanly removed before dialing.
+- **Scheduler (`core/scheduler.py`):** Enforces per-resource buckets (`voice`, `persistent_browser`) for scheduled jobs while allowing `email`, `webform`, and `sms` jobs to run in parallel. Excludes inbound receptionist calls (`driver_context["inbound"]`) from blocking outbound voice schedules.
+- **Persistent Browser Profile (`channels/webchat/driver.py` & `channels/portal/driver.py`):** Both drivers share `_ACTIVE_USER_DATA_DIRS` so concurrent `portal` and `webchat` sessions never collide on Chromium's `SingletonLock`.
+
+---
+
+## 11. HTTP & WebSocket Endpoints (Server Mode)
+
+- `GET /health` — Service health, active session count, and SIP bridge status.
+- `POST / GET / DELETE /mcp` — Stateless Streamable HTTP MCP endpoint (bearer token and/or OAuth 2.1 access tokens with RFC 9728 discovery).
+- `GET /.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` — OAuth 2.1 discovery for Claude, ChatGPT, and Gemini connectors.
+- `POST /oauth/register`, `GET/POST /oauth/authorize`, `POST /oauth/token`, `POST /oauth/revoke` — Single-user OAuth 2.1 + PKCE (`S256`) + DCR server.
+- `POST /twilio/sms` — Signed Twilio inbound SMS webhook (owner commands + external SMS receptionist).
+- `POST /twilio/voice-inbound`, `WS /twilio/voice-ws/{session_id}` — Signed inbound voice receptionist webhook and Twilio Media Streams WebSocket.
+- `POST /twilio/owner-conference-twiml/{session_id}`, `POST /twilio/owner-conference-gather/{session_id}`, `POST /twilio/owner-conference-status/{session_id}`, `WS /twilio/owner-leg-ws/{session_id}` — Live 3-way owner conferencing whisper, Press-1 screen, status callback, and media bridge.
+- `POST /twiml/{session_id}`, `WS /ws/{session_id}`, `POST /status-callback/{session_id}` — Outbound Twilio voice TwiML, media WebSocket, and call lifecycle webhook.
+- `WS /sip-bridge/control` — Authenticated remote SIP bridge control channel.

@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+
+FROM python:3.12-slim AS base
+
+# Set INSTALL_BROWSER=false for a smaller Voice + Email-only image (skips Playwright Chromium).
+ARG INSTALL_BROWSER=true
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    UV_PROJECT_ENVIRONMENT=/app/.venv \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PATH="/app/.venv/bin:$PATH"
+
+# Install minimal runtime deps (ca-certificates, ffmpeg/libsndfile if needed by audio pipelines)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install uv from official image for fast, deterministic lockfile builds
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+WORKDIR /app
+
+# Install Python dependencies first for better Docker layer caching
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+# Copy application source and install the package
+COPY src ./src
+RUN uv sync --frozen --no-dev
+
+# Optionally install Playwright Chromium + OS deps for Webchat & Portal channels
+RUN if [ "$INSTALL_BROWSER" = "true" ]; then \
+        mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && \
+        playwright install --with-deps chromium && \
+        chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH"; \
+    fi
+
+# Create non-root runtime user and persistent data/config/inbox directories
+RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin appuser && \
+    mkdir -p /data/recordings /config /inbox && \
+    chown -R appuser:appuser /app /data /config /inbox
+
+USER appuser
+
+EXPOSE 8765
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)" || exit 1
+
+ENTRYPOINT ["service-seeker"]
+CMD ["--transport", "http", "--host", "0.0.0.0", "--port", "8765"]

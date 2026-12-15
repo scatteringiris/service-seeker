@@ -1,0 +1,98 @@
+# Production Docker Compose stack for Service Seeker
+#
+# Quick start (behind your own reverse proxy on 127.0.0.1:8765):
+#   cp .env.example .env && cp profile.example.yaml profile.yaml
+#   mkdir -p inbox
+#   docker compose up -d --build
+#
+# Turnkey VPS with automatic Let's Encrypt HTTPS (Caddy):
+#   SERVICE_SEEKER_DOMAIN=assistant.example.com docker compose --profile caddy up -d --build
+#
+# Optional commercial SIP trunk on the VPS (uses host networking for clean SIP/RTP):
+#   docker compose --profile sip up -d --build
+#
+# Slim Voice + Email-only build (skips ~500 MB Playwright Chromium):
+#   INSTALL_BROWSER=false docker compose build
+
+services:
+  service-seeker:
+    build:
+      context: .
+      args:
+        INSTALL_BROWSER: ${INSTALL_BROWSER:-true}
+    image: service-seeker:latest
+    container_name: service-seeker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8765"
+      PROFILE_PATH: "/config/profile.yaml"
+      ATTACHMENT_ALLOWED_DIRS: '["/inbox"]'
+      RECORDINGS_DIR: "/data/recordings"
+      CASES_STATE_FILE: "/data/cases.json"
+      MISSIONS_STATE_FILE: "/data/missions.json"
+      MCP_OAUTH_STATE_FILE: "/data/oauth_state.json"
+      KNOWN_CALLERS_FILE: "/data/known_callers.json"
+      EMAIL_STATE_FILE: "/data/email_sessions.json"
+      MAILBOX_STATE_FILE: "/data/mailbox_state.json"
+      SCHEDULER_STATE_FILE: "/data/scheduled_sessions.json"
+    ports:
+      # Bound to loopback by default; expose publicly via Caddy (`--profile caddy`)
+      # or your existing Nginx/Apache/Traefik reverse proxy.
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - service-seeker-data:/data
+      - ./profile.yaml:/config/profile.yaml:ro
+      - ./inbox:/inbox:ro
+    shm_size: "512m"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional turnkey HTTPS reverse proxy with automatic Let's Encrypt TLS.
+  # Enable with: SERVICE_SEEKER_DOMAIN=assistant.example.com docker compose --profile caddy up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: service-seeker-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      service-seeker:
+        condition: service_healthy
+    environment:
+      SERVICE_SEEKER_DOMAIN: ${SERVICE_SEEKER_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  # Optional SIP-to-WebSocket bridge for commercial SIP trunks (on VPS) or
+  # residential ISP SIP (run standalone on a home server / Raspberry Pi).
+  # Uses host networking so SIP/RTP SDP advertises the real host IP without Docker NAT issues.
+  sip-bridge:
+    image: service-seeker:latest
+    container_name: service-seeker-sip-bridge
+    profiles: ["sip"]
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    command: ["--transport", "sip-bridge"]
+    healthcheck:
+      disable: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  service-seeker-data:
+  caddy-data:
+  caddy-config:
