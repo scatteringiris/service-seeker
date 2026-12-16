@@ -4,7 +4,7 @@
 
 Exposed as a local or remote **Model Context Protocol (MCP)** server (with built-in OAuth 2.1 for Claude, ChatGPT, and Gemini) and controllable via SMS or forwarded email, Service Seeker sits on hold, navigates IVR menus, chases ongoing multi-week disputes, gathers quotes from multiple providers, and checks your Google Calendar — while keeping your personal data local and under your control.
 
-## Demo Video (1m 40s, Narrated by Imogen Stanley)
+## Demo Video (1m 40s)
 
 https://github.com/user-attachments/assets/97497d1f-b047-454b-9ac0-40f4e68d21f5
 
