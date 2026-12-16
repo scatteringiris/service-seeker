@@ -6,7 +6,7 @@ Exposed as a local or remote **Model Context Protocol (MCP)** server (with built
 
 ## Demo Video (1m 40s, Narrated by Imogen Stanley)
 
-[![Watch the Service Seeker Demo Video](docs/assets/demo-thumbnail.png)](https://github.com/scatteringiris/service-seeker/releases/download/v0.1.0/service-seeker-demo.mp4)
+https://github.com/user-attachments/assets/97497d1f-b047-454b-9ac0-40f4e68d21f5
 
 > Click above to watch **[service-seeker-demo.mp4](https://github.com/scatteringiris/service-seeker/releases/download/v0.1.0/service-seeker-demo.mp4)** — covering Multi-Provider Missions, live Playwright webforms with payment gates, Zero-Token Hold Defense, Press-1 3-way owner conferencing, persistent Cases, and MCP/OAuth 2.1.
 
