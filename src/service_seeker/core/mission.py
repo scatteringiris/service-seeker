@@ -333,6 +333,17 @@ class MissionRunner:
         self._session_manager.add_state_observer(self._on_session_state_change)
         self._recover_stale_missions_on_init()
 
+    def ensure_started(self) -> None:
+        """Re-arm escalation timers for awaiting-reply candidates once an event loop is live."""
+        for mission in self._store.list_missions(active_only=True):
+            for cand in mission.candidates:
+                if cand.status == CandidateStatus.AWAITING_REPLY:
+                    self._schedule_escalation_timer(
+                        mission.mission_id,
+                        cand.candidate_id,
+                        mission.wait_before_escalate_hours,
+                    )
+
     def _recover_stale_missions_on_init(self) -> None:
         """Mark dead in-memory session pointers cleanly after a service restart."""
         for m in self._store.list_missions(active_only=True):

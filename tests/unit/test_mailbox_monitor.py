@@ -934,3 +934,68 @@ async def test_owner_reply_all_with_assistant_in_to_and_vendor_in_cc_does_not_do
     assert res["owner_cc_logged"] == 1
     assert res["owner_instructions_applied"] == 0
     assert transport.sent == []
+
+
+@pytest.mark.asyncio
+async def test_fastapi_lifespan_starts_and_stops_mailbox_monitor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from service_seeker.app import create_app
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    settings = Settings(
+        allow_unauthenticated_http=True,
+        allow_unauthenticated_webhooks=True,
+        email_username="assistant@example.com",
+        email_app_password="app-password",
+        email_state_file=str(tmp_path / "email_sessions.json"),
+        mailbox_state_file=str(tmp_path / "mailbox_state.json"),
+        scheduler_state_file=str(tmp_path / "sched.json"),
+        cases_state_file=str(tmp_path / "cases.json"),
+        missions_state_file=str(tmp_path / "missions.json"),
+        profile_path="",
+        mailbox_monitor_enabled=True,
+    )
+    app = create_app(settings=settings)
+    monitor = app.state.mailbox_monitor
+    assert monitor is not None
+    # Simulate synchronous create_app() before Uvicorn starts the event loop
+    await monitor.stop()
+    assert monitor._task is None
+
+    async with app.router.lifespan_context(app):
+        assert monitor._task is not None
+        assert not monitor._task.done()
+
+    assert monitor._task is None
+
+
+def test_restore_persisted_email_sessions_wires_state_change_observer(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    sm1 = SessionManager(settings=settings)
+    driver1 = EmailChannelDriver(settings=settings, enable_background_polling=False)
+    sm1.register_driver(driver1)
+    sess = ManagedSession(
+        CaseBrief(
+            session_id="restored_em_1",
+            channel=ChannelType.EMAIL,
+            target="vendor@example.com",
+            company_name="Example Co",
+            routing_goal="Quote",
+            resolution_goal="Get quote",
+        )
+    )
+    rt = _EmailRuntime(messages=[], subject="Quote", thread_message_ids=["<m1@example.com>"])
+    driver1._persist_session(sess, rt)
+
+    # Reload into a fresh SessionManager (simulating daemon restart)
+    sm2 = SessionManager(settings=settings)
+    driver2 = EmailChannelDriver(settings=settings, enable_background_polling=False)
+    observed: list[tuple[str, SessionState]] = []
+    sm2.add_state_observer(lambda s, _old, new: observed.append((s.status.session_id, new)))
+    count = driver2.restore_persisted_sessions(sm2)
+    assert count == 1
+
+    reloaded = sm2.get_session("restored_em_1")
+    reloaded.set_state(SessionState.RESOLVED, detail="Replied after restart")
+    assert observed == [("restored_em_1", SessionState.RESOLVED)]

@@ -220,6 +220,20 @@ def create_app(
         and (not public_host or remote_host != public_host)
     )
 
+    from service_seeker.channels.email.mailbox_monitor import MailboxMonitor
+    from service_seeker.core.models import ChannelType
+
+    existing_email_driver = session_manager._drivers.get(ChannelType.EMAIL)
+    mailbox_monitor: MailboxMonitor | None = None
+    if isinstance(existing_email_driver, EmailChannelDriver):
+        mailbox_monitor = MailboxMonitor(
+            session_manager=session_manager,
+            email_driver=existing_email_driver,
+            notifier=notifier,
+            scheduler=scheduler,
+            settings=resolved_settings,
+        )
+
     mcp_server = create_mcp_server(
         session_manager=session_manager,
         settings=resolved_settings,
@@ -227,6 +241,7 @@ def create_app(
         scheduler=scheduler,
         notifier=notifier,
         mission_runner=mission_runner,
+        mailbox_monitor=mailbox_monitor,
     )
     mcp_app = mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -237,10 +252,15 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         scheduler.ensure_started()
+        if mailbox_monitor is not None:
+            mailbox_monitor.ensure_started()
+        mission_runner.ensure_started()
         try:
             async with mcp_server.session_manager.run():
                 yield
         finally:
+            if mailbox_monitor is not None:
+                await mailbox_monitor.stop()
             await scheduler.stop()
 
     app = FastAPI(
@@ -251,6 +271,7 @@ def create_app(
     app.state.settings = resolved_settings
     app.state.session_manager = session_manager
     app.state.mission_runner = mission_runner
+    app.state.mailbox_monitor = mailbox_monitor
     app.state.mcp_server = mcp_server
     app.state.sip_bridge_hub = resolved_hub
 

@@ -142,6 +142,7 @@ def create_mcp_server(
     scheduler: SessionScheduler | None = None,
     notifier: UserNotifier | None = None,
     mission_runner: MissionRunner | None = None,
+    mailbox_monitor: MailboxMonitor | None = None,
 ) -> MCPServer:
     """Create and configure the `service-seeker` MCPServer with session & scheduler tools."""
     resolved_settings = settings or get_settings()
@@ -173,8 +174,8 @@ def create_mcp_server(
     )
     resolved_scheduler.ensure_started()
 
-    resolved_mailbox_monitor: MailboxMonitor | None = None
-    if email_driver is not None:
+    resolved_mailbox_monitor: MailboxMonitor | None = mailbox_monitor
+    if resolved_mailbox_monitor is None and email_driver is not None:
         resolved_mailbox_monitor = MailboxMonitor(
             session_manager=session_manager,
             email_driver=email_driver,
@@ -182,6 +183,7 @@ def create_mcp_server(
             scheduler=resolved_scheduler,
             settings=resolved_settings,
         )
+    if resolved_mailbox_monitor is not None:
         resolved_mailbox_monitor.ensure_started()
 
     resolved_forwarder = remote_forwarder

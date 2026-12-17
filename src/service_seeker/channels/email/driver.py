@@ -810,7 +810,10 @@ class EmailChannelDriver(ChannelDriver):
                 brief = CaseBrief.model_validate(record["brief"])
                 status = SessionStatus.model_validate(record["status"])
                 rt_data = record.get("runtime") or {}
-                session = ManagedSession(brief)
+                session = ManagedSession(
+                    brief,
+                    on_state_change=session_manager._handle_session_state_change,
+                )
                 session.status = status
                 raw_last_act = rt_data.get("last_activity_at")
                 try:
