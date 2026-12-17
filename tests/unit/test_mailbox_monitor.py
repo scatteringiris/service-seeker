@@ -872,3 +872,65 @@ async def test_owner_forward_fyi_unmatched_case_replies_cleanly(tmp_path: Path) 
     assert res["owner_forwards_started"] == []
     assert "couldn't match it to an open case" in transport.sent[-1]["body"]
     assert (["52"], "ServiceSeeker/Handled") in transport.archived
+
+
+@pytest.mark.asyncio
+async def test_owner_reply_all_with_assistant_in_to_and_vendor_in_cc_does_not_double_email(
+    tmp_path: Path,
+) -> None:
+    """Reply All on assistant's own email puts assistant in To: and vendor in Cc: -> log only."""
+    settings = _make_settings(tmp_path)
+    transport = _FakeTransport(inbox=[])
+    notifier = UserNotifier(settings, email_transport=transport)
+    sm = SessionManager(settings=settings, notifier=notifier)
+    email_driver = EmailChannelDriver(
+        settings=settings, transport=transport, enable_background_polling=False
+    )
+    sm.register_driver(email_driver)
+
+    session = ManagedSession(
+        CaseBrief(
+            session_id="em_reply_all",
+            channel=ChannelType.EMAIL,
+            target="vendor@example.com",
+            company_name="Example Vendor",
+            routing_goal="Quote",
+            resolution_goal="Get quote",
+        )
+    )
+    session.driver_context["email_runtime"] = _EmailRuntime(
+        messages=[],
+        subject="Quote request",
+        thread_message_ids=["<open-msg@example.com>"],
+        seen_message_ids=["<open-msg@example.com>"],
+    )
+    session.set_state(SessionState.WAITING_IN_QUEUE)
+    sm._sessions[session.status.session_id] = session
+
+    # Owner hits Reply All on assistant's email: To=assistant, Cc=vendor
+    transport.inbox = [
+        InboundEmail(
+            uid="60",
+            message_id="<owner-reply-all@example.com>",
+            in_reply_to="<open-msg@example.com>",
+            references=["<open-msg@example.com>"],
+            from_addr="owner@example.com",
+            to_addr="assistant@example.com",
+            cc_addr="vendor@example.com",
+            subject="Re: Quote request",
+            body_text="Hi team, just following up directly!",
+            auth_results=_VALID_OWNER_AUTH,
+        )
+    ]
+
+    monitor = MailboxMonitor(
+        session_manager=sm,
+        email_driver=email_driver,
+        notifier=notifier,
+        settings=settings,
+        transport=transport,
+    )
+    res = await monitor.run_sweep(archive_noise=True, notify_digest=True)
+    assert res["owner_cc_logged"] == 1
+    assert res["owner_instructions_applied"] == 0
+    assert transport.sent == []

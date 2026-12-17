@@ -630,8 +630,15 @@ class MailboxMonitor:
                         if matched_session is not None:
                             to_addrs = _extract_recipient_emails(msg.to_addr)
                             cc_addrs = _extract_recipient_emails(msg.cc_addr)
-                            if own_addr and own_addr in cc_addrs and own_addr not in to_addrs:
-                                # Case 1: Owner replied to company with assistant CC'd -> log only
+                            all_recips = to_addrs | cc_addrs
+                            vendor_addr = matched_session.brief.target.strip().lower()
+                            assistant_cc_only = bool(
+                                own_addr and own_addr in cc_addrs and own_addr not in to_addrs
+                            )
+                            vendor_included = bool(vendor_addr and vendor_addr in all_recips)
+                            if assistant_cc_only or vendor_included:
+                                # Case 1: Owner emailed/replied-all to the vendor with assistant
+                                # in To or CC -> log only so assistant never double-emails vendor.
                                 self._email_driver.record_owner_cc_reply(matched_session, msg)
                                 summary["owner_cc_logged"] += 1
                                 self._mark_processed(msg.message_id)
