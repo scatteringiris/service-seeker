@@ -35,7 +35,11 @@ from service_seeker.channels.voice.inbound import (
 )
 from service_seeker.config import Settings, get_settings
 from service_seeker.core.models import TERMINAL_STATES, CaseBrief, ChannelType, SessionState
-from service_seeker.core.notifier import UserNotifier, _load_profile_personal_contacts
+from service_seeker.core.notifier import (
+    UserNotifier,
+    _load_profile_personal_contacts,
+    normalize_sms_text,
+)
 from service_seeker.core.profile import enrich_brief_from_profile, load_profile
 from service_seeker.core.safety import validate_email_target, validate_https_url
 from service_seeker.core.scheduler import SessionScheduler
@@ -188,8 +192,7 @@ def _mask_phone(number: str) -> str:
 
 def _twiml_message(text: str | None = None) -> Response:
     if text:
-        # Keep SMS replies concise
-        compact = text.strip()[:480]
+        compact = normalize_sms_text(text)
         xml = (
             '<?xml version="1.0" encoding="UTF-8"?>'
             f"<Response><Message>{xml_escape(compact)}</Message></Response>"

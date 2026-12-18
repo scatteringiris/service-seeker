@@ -40,6 +40,29 @@ def _load_profile_personal_contacts(profile_path: str) -> tuple[str, str]:
         return ("", "")
 
 
+_SMS_MAX_CHARS = 1200
+_SMS_UNICODE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("\u201c", '"'),
+    ("\u201d", '"'),
+    ("\u2018", "'"),
+    ("\u2019", "'"),
+    ("\u2014", "-"),
+    ("\u2013", "-"),
+    ("\u2026", "..."),
+    ("\u00a0", " "),
+)
+
+
+def normalize_sms_text(text: str, *, max_chars: int = _SMS_MAX_CHARS) -> str:
+    """Normalize common Unicode punctuation to GSM-7 ASCII and cap length cleanly."""
+    cleaned = (text or "").strip()
+    for src, dst in _SMS_UNICODE_REPLACEMENTS:
+        cleaned = cleaned.replace(src, dst)
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
 class UserNotifier:
     """Delivers session outcome emails (Gmail SMTP) and urgent SMS alerts (Twilio)."""
 
@@ -129,9 +152,7 @@ class UserNotifier:
         if not to_num or not from_num or client is None:
             logger.debug("[Notifier] Twilio SMS not configured; skipping SMS notification.")
             return False
-        trimmed = body.strip()
-        if len(trimmed) > 315:
-            trimmed = trimmed[:312].rstrip() + "..."
+        trimmed = normalize_sms_text(body)
         try:
             await asyncio.to_thread(
                 client.messages.create,
@@ -200,7 +221,13 @@ class UserNotifier:
         sms_sent = False
 
         if do_sms:
-            sms_body = f"Service Seeker [{label}] {company}: {summary}"
+            sms_labels = {
+                "completed": "Done",
+                "needs_followup": "Follow-up",
+                "needs_input": "Action Needed",
+                "failed": "Failed",
+            }
+            sms_body = f"[{sms_labels[event]}] {company}: {summary}"
             sms_sent = await self.send_sms(body=sms_body)
 
         if do_email:
@@ -241,7 +268,7 @@ class UserNotifier:
         if not self._settings.notify_enabled:
             return (False, False)
         sms_sent = await self.send_sms(
-            body=f"Service Seeker [Missed Schedule] {company_name} ({scheduled_for_iso}): {reason}"
+            body=f"[Missed] {company_name} ({scheduled_for_iso}): {reason}"
         )
         email_sent = await self.send_email(
             subject=f"[Service Seeker] Missed Scheduled Session: {company_name}",

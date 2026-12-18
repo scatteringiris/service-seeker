@@ -681,3 +681,21 @@ async def test_capture_snapshot_retries_on_navigation_context_destroyed() -> Non
     snap = await driver._capture_snapshot(_FlakyNavPage(), runtime)
     assert calls == 2
     assert "Balance $0.00" in snap
+
+
+def test_normalize_sms_text_gsm7_and_1200_cap() -> None:
+    from service_seeker.core.notifier import normalize_sms_text
+
+    # Curly quotes, em-dash, ellipsis, and NBSP normalize to GSM-7 ASCII
+    raw = "Next milestone \u201cWe\u2019ve got it\u201d \u2014 ETA\u00a0soon\u2026"
+    assert normalize_sms_text(raw) == 'Next milestone "We\'ve got it" - ETA soon...'
+
+    # A 600-char status update is no longer truncated at 315 chars
+    medium = "A" * 600
+    assert normalize_sms_text(medium) == medium
+
+    # Over 1200 chars is capped cleanly with ellipsis
+    long_msg = "B" * 1500
+    capped = normalize_sms_text(long_msg)
+    assert len(capped) == 1200
+    assert capped.endswith("...")
