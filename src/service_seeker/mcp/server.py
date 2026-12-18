@@ -255,10 +255,15 @@ def create_mcp_server(
             valid = ", ".join(c.value for c in ChannelType)
             raise ToolError(f"Invalid channel {channel!r}. Expected one of: {valid}.") from exc
 
+        effective_allowed_dirs = (
+            [*resolved_settings.attachment_allowed_dirs, resolved_settings.case_attachments_dir]
+            if resolved_settings.attachment_allowed_dirs and resolved_settings.case_attachments_dir
+            else list(resolved_settings.attachment_allowed_dirs)
+        )
         try:
             validated_attachments = validate_attachment_paths(
                 attachments,
-                allowed_dirs=resolved_settings.attachment_allowed_dirs,
+                allowed_dirs=effective_allowed_dirs,
                 extra_blocked_paths=[
                     resolved_settings.profile_path,
                     resolved_settings.recordings_dir,
@@ -509,10 +514,15 @@ def create_mcp_server(
         attachments: list[str] | None = None,
     ) -> dict[str, Any]:
         """Forward a live instruction, DTMF sequence, attachments, or state override to the channel driver."""
+        effective_allowed_dirs = (
+            [*resolved_settings.attachment_allowed_dirs, resolved_settings.case_attachments_dir]
+            if resolved_settings.attachment_allowed_dirs and resolved_settings.case_attachments_dir
+            else list(resolved_settings.attachment_allowed_dirs)
+        )
         try:
             validated_attachments = validate_attachment_paths(
                 attachments,
-                allowed_dirs=resolved_settings.attachment_allowed_dirs,
+                allowed_dirs=effective_allowed_dirs,
                 extra_blocked_paths=[
                     resolved_settings.profile_path,
                     resolved_settings.recordings_dir,
@@ -633,9 +643,9 @@ def create_mcp_server(
     @mcp.tool(
         name="check_mailbox_now",
         description=(
-            "Trigger an immediate assistant mailbox sweep: polls active email sessions, processes "
-            "verified owner forwards/instructions, archives routine clutter, and emails a digest "
-            "if anything needs attention."
+            "Trigger an immediate assistant mailbox sweep: polls active email sessions, captures "
+            "verified owner-forwarded emails (and attachments) into persistent Cases for MCP "
+            "follow-up, archives routine clutter, and emails a digest if anything needs attention."
         ),
     )
     async def check_mailbox_now(
@@ -694,7 +704,10 @@ def create_mcp_server(
 
     @mcp.tool(
         name="get_case",
-        description="Retrieve a persistent multi-channel Case including its full contact timeline and references.",
+        description=(
+            "Retrieve a persistent multi-channel Case including its full contact timeline, "
+            "forwarded email context, saved attachment paths, and references."
+        ),
     )
     async def get_case(case_id: str) -> dict[str, Any]:
         """Return a ServiceCase by case_id."""
@@ -721,6 +734,8 @@ def create_mcp_server(
                 "title": c.title,
                 "status": c.status.value,
                 "references": c.references,
+                "attachments": c.attachments,
+                "attachments_count": len(c.attachments),
                 "next_action": c.next_action,
                 "next_follow_up_at": c.next_follow_up_at,
                 "events_count": len(c.timeline),
@@ -797,10 +812,15 @@ def create_mcp_server(
         notify_mode: Literal["auto", "email", "sms", "both", "none"] = "auto",
     ) -> dict[str, Any]:
         """Create and launch a multi-candidate Mission."""
+        effective_allowed_dirs = (
+            [*resolved_settings.attachment_allowed_dirs, resolved_settings.case_attachments_dir]
+            if resolved_settings.attachment_allowed_dirs and resolved_settings.case_attachments_dir
+            else list(resolved_settings.attachment_allowed_dirs)
+        )
         try:
             validated_attachments = validate_attachment_paths(
                 attachments,
-                allowed_dirs=resolved_settings.attachment_allowed_dirs,
+                allowed_dirs=effective_allowed_dirs,
                 extra_blocked_paths=[
                     resolved_settings.profile_path,
                     resolved_settings.recordings_dir,

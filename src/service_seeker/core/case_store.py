@@ -79,6 +79,10 @@ class ServiceCase(BaseModel):
     overall_goal: str
     status: CaseStatus = CaseStatus.OPEN
     references: dict[str, str] = Field(default_factory=dict)
+    attachments: list[str] = Field(
+        default_factory=list,
+        description="Local file paths of saved attachments (e.g. from owner-forwarded emails) linked to this case.",
+    )
     timeline: list[CaseEvent] = Field(default_factory=list)
     next_action: str = ""
     next_follow_up_at: str = ""
@@ -187,6 +191,7 @@ class CaseStore:
         overall_goal: str,
         aliases: list[str] | None = None,
         references: dict[str, str] | None = None,
+        attachments: list[str] | None = None,
         status: CaseStatus = CaseStatus.OPEN,
         initial_note: str = "",
         next_action: str = "",
@@ -205,6 +210,9 @@ class CaseStore:
                     for k, v in (references or {}).items()
                     if str(k).strip() and str(v).strip()
                 },
+                attachments=list(
+                    dict.fromkeys(str(p).strip() for p in (attachments or []) if str(p).strip())
+                ),
                 next_action=next_action.strip(),
                 next_follow_up_at=next_follow_up_at.strip(),
             )
@@ -258,6 +266,7 @@ class CaseStore:
         note: str = "",
         references: dict[str, str] | None = None,
         aliases: list[str] | None = None,
+        attachments: list[str] | None = None,
         next_action: str | None = None,
         next_follow_up_at: str | None = None,
     ) -> ServiceCase:
@@ -287,6 +296,15 @@ class CaseStore:
                     dict.fromkeys([*case.aliases, *(a.strip() for a in aliases if a.strip())])
                 )
                 case.aliases = merged
+            if attachments is not None:
+                case.attachments = list(
+                    dict.fromkeys(
+                        [
+                            *case.attachments,
+                            *(str(p).strip() for p in attachments if str(p).strip()),
+                        ]
+                    )
+                )
             if next_action is not None:
                 case.next_action = next_action.strip()
             if next_follow_up_at is not None:

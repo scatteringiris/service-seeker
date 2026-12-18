@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     scheduler_state_file: str = "~/.local/share/service-seeker/scheduled_sessions.json"
     known_callers_file: str = "~/.local/share/service-seeker/known_callers.json"
     cases_state_file: str = "~/.local/share/service-seeker/cases.json"
+    case_attachments_dir: str = "~/.local/share/service-seeker/case_attachments"
     missions_state_file: str = "~/.local/share/service-seeker/missions.json"
 
     gcal_token_file: str = "~/.config/service-seeker/gcal_token.json"
