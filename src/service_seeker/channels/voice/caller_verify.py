@@ -423,8 +423,6 @@ async def default_web_verify_caller(
     except Exception as exc:
         logger.warning(f"[CallerVerify] Tier-2 web verification failed: {exc}")
         return False, f"lookup_error: {exc}"
-    finally:
-        await client.close()
 
 
 @dataclass(slots=True)

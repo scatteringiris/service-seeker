@@ -269,6 +269,7 @@ def create_mcp_server(
                     resolved_settings.recordings_dir,
                     resolved_settings.gcal_token_file,
                 ],
+                case_attachments_dir=resolved_settings.case_attachments_dir,
             )
         except SafetyError as exc:
             raise ToolError(str(exc)) from exc
@@ -528,6 +529,7 @@ def create_mcp_server(
                     resolved_settings.recordings_dir,
                     resolved_settings.gcal_token_file,
                 ],
+                case_attachments_dir=resolved_settings.case_attachments_dir,
             )
         except SafetyError as exc:
             raise ToolError(str(exc)) from exc
@@ -826,6 +828,7 @@ def create_mcp_server(
                     resolved_settings.recordings_dir,
                     resolved_settings.gcal_token_file,
                 ],
+                case_attachments_dir=resolved_settings.case_attachments_dir,
             )
         except SafetyError as exc:
             raise ToolError(str(exc)) from exc

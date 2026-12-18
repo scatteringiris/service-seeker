@@ -954,6 +954,7 @@ class MissionRunner:
                             ),
                         )
                     )
+                    self._cancel_escalation_timers(mission.mission_id)
                     await self._end_sibling_sessions(
                         mission, exclude_session_id=cand.active_session_id
                     )

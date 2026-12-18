@@ -191,9 +191,36 @@ def _scan_text(label: str, text: str, pii_terms: list[tuple[str, str]]) -> list[
     return violations
 
 
+def _check_commit_emails_ci() -> list[str]:
+    """Ensure repo owner commits use GitHub noreply addresses rather than personal emails."""
+    violations: list[str] = []
+    try:
+        log_out = _git("log", "--format=%h\t%an\t%ae\t%ce", "-n", "50")
+    except Exception:
+        return violations
+    for line in log_out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        sha, author_name, author_email, committer_email = parts
+        if author_name.strip().lower() == "scatteringiris":
+            ae = author_email.strip().lower()
+            if ae and not ae.endswith(("@users.noreply.github.com", "@github.com")):
+                violations.append(
+                    f"commit {sha}: author email {author_email!r} is not a GitHub noreply address"
+                )
+        if (
+            committer_email.strip().lower()
+            and committer_email.strip().lower() == author_email.strip().lower()
+        ):
+            pass
+    return violations
+
+
 def _run_ci(repo_root: Path) -> int:
     tracked = [p for p in _git("ls-files").splitlines() if p.strip()]
     violations = _check_forbidden_filenames(tracked)
+    violations.extend(_check_commit_emails_ci())
     for rel in tracked:
         if rel == "uv.lock" or rel.endswith((".png", ".jpg", ".wav", ".ico", ".pdf")):
             continue
@@ -222,6 +249,16 @@ def _run_staged(repo_root: Path) -> int:
         return 0
     violations = _check_forbidden_filenames(staged)
     pii_terms = _collect_local_pii_terms(repo_root)
+    for env_key in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            violations.extend(_scan_text(env_key, val, pii_terms))
+    try:
+        cfg_email = _git("config", "user.email").strip()
+        if cfg_email:
+            violations.extend(_scan_text("git config user.email", cfg_email, pii_terms))
+    except Exception:
+        pass
     for rel in staged:
         if rel == "uv.lock":
             continue

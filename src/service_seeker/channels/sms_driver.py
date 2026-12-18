@@ -68,7 +68,9 @@ class SmsChannelDriver(ChannelDriver):
         caller = brief.caller_name or "my client"
         avail = brief.context_facts.get("availability", "").strip()
         suburb = brief.context_facts.get("suburb", "").strip()
-        has_prior_contact = bool(brief.case_id or brief.context_facts.get("prior_case_history"))
+        has_prior_contact = (
+            str(brief.context_facts.get("has_prior_outbound_contact", "")).strip().lower() == "true"
+        )
         if has_prior_contact:
             intro = f"Hi {brief.company_name}, following up for {caller} -"
         elif brief.disclose_ai:
@@ -150,29 +152,18 @@ class SmsChannelDriver(ChannelDriver):
         raw_instr = instruction.strip()
         if not raw_instr:
             return "No SMS text provided."
-        # Never forward internal mission approval tokens ("GO", "Owner replied GO via SMS")
-        # verbatim to a business; compose a natural customer confirmation reply instead.
-        is_internal_approval = bool(
-            (action_payload or {}).get("approve_binding")
-            and raw_instr.lower()
-            in (
-                "go",
-                "yes",
-                "approve",
-                "approved",
-                "proceed",
-                "confirm",
-                "owner replied go via sms",
-            )
-        )
+        # When a Mission owner approves ("GO" via SMS or MCP update_mission), never leak
+        # internal approval notes verbatim to a business; compose a natural confirmation SMS.
+        is_internal_approval = bool((action_payload or {}).get("approve_binding"))
         if is_internal_approval:
             asst_name = (self._settings.assistant_name or "Assistant").strip().split()[0]
             caller_name = (session.brief.caller_name or "my client").strip()
             body = (
                 f"Thanks for getting back to us! {caller_name} has confirmed they'd like to "
-                f"go ahead with that — please lock it in and let us know the confirmation "
+                f"go ahead with that - please lock it in and let us know the confirmation "
                 f"details. Thanks, {asst_name}"
             )
+            session.driver_context["sms_booking_confirmed"] = True
         else:
             body = raw_instr[:450]
         self._check_and_record_daily_limit(to_e164)

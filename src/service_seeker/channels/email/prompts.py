@@ -13,7 +13,9 @@ def build_email_system_instructions(
 ) -> str:
     """Build general-purpose email system instructions for an autonomous PA email agent."""
     principal_name = brief.context_facts.get("full_name") or brief.caller_name
-    has_prior_contact = bool(brief.case_id or brief.context_facts.get("prior_case_history"))
+    has_prior_contact = (
+        str(brief.context_facts.get("has_prior_outbound_contact", "")).strip().lower() == "true"
+    )
     if brief.disclose_ai:
         disclosure_rule = (
             f"Sign off as {sender_name}. On first-ever contact with {brief.company_name}, briefly "

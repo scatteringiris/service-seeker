@@ -319,14 +319,24 @@ _SENSITIVE_FILENAMES: frozenset[str] = frozenset(
 _SENSITIVE_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".p12", ".pfx", ".kdbx")
 
 
-def _is_sensitive_attachment_path(resolved_path: Any) -> str | None:
+def _is_sensitive_attachment_path(
+    resolved_path: Any,
+    *,
+    case_attachments_root: Any | None = None,
+) -> str | None:
     """Return a reason string if a resolved Path points to a sensitive/secret location."""
     norm_str = str(resolved_path)
     for prefix in _SENSITIVE_SYSTEM_PREFIXES:
         if norm_str.startswith(prefix):
             return f"system path ({prefix})"
+    in_case_attachments = bool(
+        case_attachments_root is not None and resolved_path.is_relative_to(case_attachments_root)
+    )
     parts_lower = {part.lower() for part in resolved_path.parts}
-    blocked_dir = parts_lower & _SENSITIVE_DIR_PARTS
+    dir_blocklist = (
+        _SENSITIVE_DIR_PARTS - {"service-seeker"} if in_case_attachments else _SENSITIVE_DIR_PARTS
+    )
+    blocked_dir = parts_lower & dir_blocklist
     if blocked_dir:
         return f"sensitive directory ({next(iter(blocked_dir))})"
     name_lower = resolved_path.name.lower()
@@ -350,6 +360,7 @@ def validate_attachment_paths(
     max_files: int = DEFAULT_MAX_ATTACHMENT_FILES,
     allowed_dirs: list[str] | None = None,
     extra_blocked_paths: list[str] | None = None,
+    case_attachments_dir: str | None = None,
 ) -> list[str]:
     """Validate and canonicalize user-supplied local attachment file paths."""
     from pathlib import Path
@@ -360,6 +371,15 @@ def validate_attachment_paths(
     resolved_blocked = [
         Path(b).expanduser().resolve() for b in (extra_blocked_paths or []) if str(b).strip()
     ]
+    if case_attachments_dir is None:
+        from service_seeker.config import get_settings
+
+        case_attachments_dir = get_settings().case_attachments_dir
+    resolved_case_att_root = (
+        Path(case_attachments_dir).expanduser().resolve()
+        if (case_attachments_dir or "").strip()
+        else None
+    )
 
     resolved: list[str] = []
     seen: set[str] = set()
@@ -369,7 +389,9 @@ def validate_attachment_paths(
         if not cleaned:
             continue
         p = Path(cleaned).expanduser().resolve()
-        sensitive_reason = _is_sensitive_attachment_path(p)
+        sensitive_reason = _is_sensitive_attachment_path(
+            p, case_attachments_root=resolved_case_att_root
+        )
         if sensitive_reason:
             raise SafetyError(f"Refused attachment {p.name!r}: {sensitive_reason} is blocked.")
         if any(p == b or p.is_relative_to(b) for b in resolved_blocked):

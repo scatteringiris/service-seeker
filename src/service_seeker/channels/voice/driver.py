@@ -134,6 +134,8 @@ class VoiceChannelDriver(ChannelDriver):
                     logger.warning(f"[VoiceQueue] {msg} ({session.status.session_id})")
                     session.status.error_message = msg
                     session.set_state(SessionState.FAILED, detail=msg)
+                    with contextlib.suppress(Exception):
+                        await self.end_session(session, reason=msg)
                     break
             else:
                 connecting_since = None

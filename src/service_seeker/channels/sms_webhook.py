@@ -434,6 +434,17 @@ def create_sms_webhook_router(
                                     metadata={"from": norm_from},
                                 ),
                             )
+                    if sess.driver_context.get("sms_booking_confirmed"):
+                        sess.status.pending_question = None
+                        sess.status.outcome_summary = (
+                            f"Booking confirmation SMS from {sess.brief.company_name}: "
+                            f"{safe_reply[:350]}"
+                        )
+                        sess.set_state(
+                            SessionState.RESOLVED,
+                            detail=f"Provider confirmed booking via SMS ({sess.brief.company_name})",
+                        )
+                        return Response(content="<Response/>", media_type="application/xml")
                     sess.status.pending_question = (
                         f"SMS reply from {sess.brief.company_name}: {safe_reply[:300]}"
                     )

@@ -163,6 +163,7 @@ class GmailSmtpImapTransport:
         smtp_port: int = 465,
         imap_host: str = "imap.gmail.com",
         imap_port: int = 993,
+        case_attachments_dir: str = "",
     ) -> None:
         self._username = username.strip()
         self._app_password = app_password.replace(" ", "").strip()
@@ -171,6 +172,7 @@ class GmailSmtpImapTransport:
         self._smtp_port = smtp_port
         self._imap_host = imap_host
         self._imap_port = imap_port
+        self._case_attachments_dir = case_attachments_dir.strip()
 
     async def verify_connection(self) -> dict[str, bool]:
         """Verify both SMTP and IMAP authentication succeed."""
@@ -249,6 +251,7 @@ class GmailSmtpImapTransport:
                 attachments,
                 max_bytes=DEFAULT_MAX_EMAIL_ATTACHMENT_BYTES,
                 max_total_bytes=DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES,
+                case_attachments_dir=self._case_attachments_dir or None,
             )
             total_b64_bytes = 0
             max_b64_total = 18 * 1024 * 1024
