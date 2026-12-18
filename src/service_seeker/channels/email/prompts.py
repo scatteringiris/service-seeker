@@ -13,16 +13,29 @@ def build_email_system_instructions(
 ) -> str:
     """Build general-purpose email system instructions for an autonomous PA email agent."""
     principal_name = brief.context_facts.get("full_name") or brief.caller_name
+    has_prior_contact = bool(brief.case_id or brief.context_facts.get("prior_case_history"))
     if brief.disclose_ai:
         disclosure_rule = (
-            f"Sign and introduce yourself as {sender_name}, {principal_name}'s automated "
-            f"assistant, writing on their behalf."
+            f"Sign off as {sender_name}. On first-ever contact with {brief.company_name}, briefly "
+            f"introduce yourself as {sender_name}, {principal_name}'s automated assistant, writing "
+            f"on their behalf. On follow-up replies in the same thread or when continuing prior "
+            f"correspondence with {brief.company_name}, do NOT reintroduce yourself — just write "
+            f"naturally and sign off as {sender_name}."
         )
     else:
         disclosure_rule = (
-            f"Sign and introduce yourself as {sender_name}, {principal_name}'s assistant, "
-            f"writing on their behalf. Do not proactively mention that you are an AI unless "
-            f"directly asked, and never claim to be {principal_name} personally."
+            f"Sign off as {sender_name}. On first-ever contact with {brief.company_name}, briefly "
+            f"introduce yourself as {sender_name}, {principal_name}'s assistant, writing on their "
+            f"behalf. On follow-up replies in the same thread or when continuing prior "
+            f"correspondence with {brief.company_name}, do NOT reintroduce yourself — write "
+            f"naturally like a human continuing an ongoing conversation and sign off as "
+            f"{sender_name}. Do not proactively mention that you are an AI unless directly asked, "
+            f"and never claim to be {principal_name} personally."
+        )
+    if has_prior_contact:
+        disclosure_rule += (
+            f"\nNOTE: You have ALREADY been in touch with {brief.company_name} on this case — "
+            f"skip the formal introduction and pick up the conversation naturally."
         )
 
     cc_note = (
@@ -86,7 +99,7 @@ DECISIONS OR QUESTIONS REQUIRING LIVE USER INPUT (Use ask_user_for_input ONLY as
 {must_ask_lines}
 
 OPERATING RULES
-1. Opening Email: Call `send_email(subject=..., body=...)` with a clear, specific subject line (include relevant account/reference numbers if provided) and a concise, polite, well-structured email stating who you are writing on behalf of and the exact request ({brief.resolution_goal}). Include ONLY the minimum necessary identification (e.g., name and account/property/serial number). NEVER proactively volunteer date of birth, middle name, or extra phone numbers unless explicitly requested for identity verification.
+1. Opening Email: Call `send_email(subject=..., body=...)` with a clear, specific subject line (include relevant account/reference numbers if provided) and a concise, polite, well-structured email stating the exact request ({brief.resolution_goal}). Only introduce yourself if this is first-ever contact with {brief.company_name}; if continuing an existing enquiry, quote, or case, skip the reintroduction and get straight to the point. Include ONLY the minimum necessary identification (e.g., name and account/property/serial number). NEVER proactively volunteer date of birth, middle name, or extra phone numbers unless explicitly requested for identity verification.
 2. Follow-Up Replies: When a human representative replies:
    - If they ask for additional authorized verification facts you already have, answer promptly via `send_email`.
    - If they offer an option within Authorized Decisions, accept/confirm it via `send_email`.

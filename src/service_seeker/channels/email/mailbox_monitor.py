@@ -534,8 +534,9 @@ class MailboxMonitor:
                                 self._mark_processed(msg.message_id)
                                 self._save_state()
                                 continue
-                            # Case 2: Owner replied directly to assistant on active session -> instruction
-                            instruction = (msg.body_text or "").strip()
+                            # Case 2: Owner replied/forwarded directly to assistant on active session -> instruction
+                            # Use raw_body_text so forwarded vendor emails (after "On ... wrote:") aren't stripped.
+                            instruction = (msg.raw_body_text or msg.body_text or "").strip()[:6000]
                             if instruction:
                                 await self._session_manager.send_instruction(
                                     matched_session.status.session_id,

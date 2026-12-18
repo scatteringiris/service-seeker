@@ -367,7 +367,13 @@ class EmailChannelDriver(ChannelDriver):
         if reply.message_id not in runtime.thread_message_ids:
             runtime.thread_message_ids.append(reply.message_id)
         runtime.last_activity_at = datetime.now().astimezone()
-        snippet = (reply.body_text or "").strip()[:500]
+        is_forward = (reply.subject or "").strip().lower().startswith(("fwd:", "fw:"))
+        stripped_body = (reply.body_text or "").strip()
+        raw_body = (reply.raw_body_text or "").strip()
+        if (is_forward or len(stripped_body) < 40) and len(raw_body) > len(stripped_body):
+            snippet = raw_body[:2000]
+        else:
+            snippet = stripped_body[:1000]
         session.add_transcript(
             "system",
             f"[Owner CC Reply | Subject: {reply.subject}]\n{snippet}",
@@ -461,19 +467,27 @@ class EmailChannelDriver(ChannelDriver):
                 except Exception as exc:
                     logger.warning(f"[Email] Failed saving attachment {raw_name!r}: {exc}")
 
-        ticket_ref = extract_ticket_reference(reply.subject, reply.body_text)
+        is_forward = (reply.subject or "").strip().lower().startswith(("fwd:", "fw:"))
+        stripped_reply = (reply.body_text or "").strip()
+        raw_reply = (reply.raw_body_text or "").strip()
+        effective_body = (
+            raw_reply[:4000]
+            if (is_forward or len(stripped_reply) < 20) and len(raw_reply) > len(stripped_reply)
+            else stripped_reply
+        )
+        ticket_ref = extract_ticket_reference(reply.subject, effective_body)
         if ticket_ref:
             session.record_action("ticket_logged", f"Reference: {ticket_ref}")
 
         verdict = classify_email_reply_heuristic(
             subject=reply.subject,
-            body=reply.body_text,
+            body=effective_body,
             headers=reply.headers,
         )
         if verdict == "ambiguous" and self._settings.gemini_api_key:
             verdict = await classify_email_reply_with_decisions_api(
                 subject=reply.subject,
-                body=reply.body_text,
+                body=effective_body,
                 resolution_goal=session.brief.resolution_goal,
                 api_key=self._settings.gemini_api_key,
                 model=self._settings.gemini_decision_model,
@@ -482,7 +496,7 @@ class EmailChannelDriver(ChannelDriver):
         if verdict == "auto_acknowledgement":
             session.add_transcript(
                 "remote_automation",
-                f"[Subject: {reply.subject}]\n{reply.body_text}",
+                f"[Subject: {reply.subject}]\n{effective_body}",
                 from_addr=reply.from_addr,
                 message_id=reply.message_id,
                 auto_acknowledgement=True,
@@ -499,7 +513,7 @@ class EmailChannelDriver(ChannelDriver):
         )
         session.add_transcript(
             "remote_human",
-            f"[Subject: {reply.subject}]\n{reply.body_text}",
+            f"[Subject: {reply.subject}]\n{effective_body}",
             from_addr=reply.from_addr,
             message_id=reply.message_id,
             attachments=saved_attachments,
@@ -549,7 +563,7 @@ class EmailChannelDriver(ChannelDriver):
                             channel="email",
                             direction="inbound",
                             session_id=session.status.session_id,
-                            summary=f"Email reply from {reply.from_addr} ({reply.subject}): {reply.body_text[:280]}",
+                            summary=f"Email reply from {reply.from_addr} ({reply.subject}): {effective_body[:280]}",
                             metadata=ev_meta,
                         ),
                     )
@@ -566,7 +580,7 @@ class EmailChannelDriver(ChannelDriver):
                 "content": (
                     f"[INBOUND EMAIL from {reply.from_addr}]\n"
                     f"Subject: {reply.subject}\n\n"
-                    f"{reply.body_text}{attach_note}"
+                    f"{effective_body}{attach_note}"
                 ),
             }
         )

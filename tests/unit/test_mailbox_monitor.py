@@ -1036,3 +1036,115 @@ def test_restore_persisted_email_sessions_wires_state_change_observer(tmp_path: 
     reloaded = sm2.get_session("restored_em_1")
     reloaded.set_state(SessionState.RESOLVED, detail="Replied after restart")
     assert observed == [("restored_em_1", SessionState.RESOLVED)]
+
+
+@pytest.mark.asyncio
+async def test_owner_forward_on_active_session_preserves_full_quoted_body(tmp_path: Path) -> None:
+    """Forwarding a vendor email on an active session must pass raw_body_text, not strip at 'On ... wrote:'."""
+    settings = _make_settings(tmp_path)
+    transport = _FakeTransport(inbox=[])
+    notifier = UserNotifier(settings, email_transport=transport)
+    sm = SessionManager(settings=settings, notifier=notifier)
+
+    captured_instructions: list[str] = []
+
+    class _RecordingEmailStub(_StubChannelDriver):
+        async def send_instruction(
+            self,
+            session: ManagedSession,
+            instruction: str,
+            *,
+            action_payload: dict[str, Any] | None = None,
+        ) -> str:
+            captured_instructions.append(instruction)
+            return "ok"
+
+    email_stub = _RecordingEmailStub(ChannelType.EMAIL)
+    email_driver = EmailChannelDriver(
+        settings=settings, transport=transport, enable_background_polling=False
+    )
+    sm.register_driver(email_stub)
+
+    session = ManagedSession(
+        CaseBrief(
+            session_id="em_pest_1",
+            channel=ChannelType.EMAIL,
+            target="admin@pestco.example.com",
+            company_name="Pest Co",
+            routing_goal="Termite inspection",
+            resolution_goal="Book annual termite inspection",
+        )
+    )
+    session.driver_context["email_runtime"] = _EmailRuntime(
+        messages=[],
+        subject="Termite inspection quote",
+        thread_message_ids=["<pest-open@example.com>"],
+        seen_message_ids=["<pest-open@example.com>"],
+    )
+    session.set_state(SessionState.WAITING_IN_QUEUE)
+    sm._sessions[session.status.session_id] = session
+
+    raw_fwd = (
+        "Please book the Friday 1:30 PM slot.\n\n"
+        "On Fri, 18 Dec 2026 at 9:14 am, Pest Co wrote:\n"
+        "Quote is $295 inc GST. Friday 15 Jan at 1:30 PM is available. No deposit required."
+    )
+    transport.inbox = [
+        InboundEmail(
+            uid="70",
+            message_id="<owner-fwd-pest@example.com>",
+            in_reply_to="<pest-open@example.com>",
+            references=["<pest-open@example.com>"],
+            from_addr="owner@example.com",
+            to_addr="assistant@example.com",
+            cc_addr="",
+            subject="Fwd: Termite inspection quote",
+            body_text="Please book the Friday 1:30 PM slot.",
+            raw_body_text=raw_fwd,
+            auth_results=_VALID_OWNER_AUTH,
+        )
+    ]
+
+    monitor = MailboxMonitor(
+        session_manager=sm,
+        email_driver=email_driver,
+        notifier=notifier,
+        settings=settings,
+        transport=transport,
+    )
+    res = await monitor.run_sweep(archive_noise=True, notify_digest=True)
+    assert res["owner_instructions_applied"] == 1
+    assert len(captured_instructions) == 1
+    assert "$295 inc GST" in captured_instructions[0]
+    assert "No deposit required" in captured_instructions[0]
+
+
+def test_email_prompt_skips_reintroduction_on_prior_contact() -> None:
+    from service_seeker.channels.email.prompts import build_email_system_instructions
+
+    brief_first = CaseBrief(
+        channel=ChannelType.EMAIL,
+        target="admin@pestco.example.com",
+        company_name="Pest Co",
+        caller_name="Sam",
+        routing_goal="Termite inspection",
+        resolution_goal="Request quote",
+        disclose_ai=False,
+    )
+    p1 = build_email_system_instructions(brief_first, sender_name="Alex")
+    assert "do NOT reintroduce yourself" in p1
+    assert "ALREADY been in touch" not in p1
+
+    brief_followup = CaseBrief(
+        case_id="case_12345",
+        channel=ChannelType.EMAIL,
+        target="admin@pestco.example.com",
+        company_name="Pest Co",
+        caller_name="Sam",
+        routing_goal="Termite inspection",
+        resolution_goal="Confirm Friday 15 Jan at 1:30 PM",
+        disclose_ai=False,
+    )
+    p2 = build_email_system_instructions(brief_followup, sender_name="Alex")
+    assert "ALREADY been in touch with Pest Co" in p2
+    assert "skip the formal introduction" in p2

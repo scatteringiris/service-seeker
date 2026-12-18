@@ -68,11 +68,13 @@ class SmsChannelDriver(ChannelDriver):
         caller = brief.caller_name or "my client"
         avail = brief.context_facts.get("availability", "").strip()
         suburb = brief.context_facts.get("suburb", "").strip()
-        intro = (
-            f"Hi {brief.company_name}, I'm {assistant}, an AI assistant for {caller}."
-            if brief.disclose_ai
-            else f"Hi {brief.company_name}, I'm {assistant} assisting {caller}."
-        )
+        has_prior_contact = bool(brief.case_id or brief.context_facts.get("prior_case_history"))
+        if has_prior_contact:
+            intro = f"Hi {brief.company_name}, following up for {caller} -"
+        elif brief.disclose_ai:
+            intro = f"Hi {brief.company_name}, I'm {assistant}, an AI assistant for {caller}."
+        else:
+            intro = f"Hi {brief.company_name}, I'm {assistant} assisting {caller}."
         parts = [intro, brief.resolution_goal.strip()]
         if suburb:
             parts.append(f"Location: {suburb}.")
