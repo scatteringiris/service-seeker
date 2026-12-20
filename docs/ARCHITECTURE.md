@@ -1,6 +1,6 @@
 # Architecture & Design Decisions
 
-This document captures the core architectural patterns, non-obvious telephony/Pipecat gotchas, and operational invariants behind `service-seeker`. Read this before modifying voice pipelines, conferencing, or persistent state.
+This document captures the core architectural patterns, non-obvious telephony/Pipecat gotchas, and operational invariants behind `service-seeker`. Read this alongside [docs/DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) (design principles & numbered ADR log) before modifying voice pipelines, conferencing, or persistent state.
 
 ---
 
@@ -14,26 +14,30 @@ All outbound voice transports — **Local SIP** (`InProcessServerWebSocket` in `
 
 ---
 
-## 2. Pipecat 1.16 & OpenAI Realtime Gotchas
+## 2. Pipecat 1.16, `gpt-live-1.2`, & OpenAI Realtime Gotchas
 
 These behaviours were discovered through live PSTN and synthetic E2E testing and must be preserved:
 
-1. **`LLMMessagesAppendFrame` is silently ignored by `OpenAIRealtimeLLMService`:**
+1. **Continuous clock on `OpenAILiveLLMService` (`gpt-live-*`):**
+   - `gpt-live-1.2` is continuously clocked; dropping `InputAudioRawFrame` freezes its clock and causes OpenAI to expire the session after 30s (`context_injection_incomplete`). Whenever input must be muted (only `owner_on_conference` or `realtime_refresh_in_progress`), substitute digital silence (`\x00` bytes) in `_LiveInputAudioGateProcessor` rather than dropping frames.
+   - Always configure a silent backend `system_instruction` on `ResponsesDelegation` (`gpt-6-luna`) and omit half-duplex `enter_hold_mode`/`stay_silent` tools in Live mode so delegated tool calls (`press_dtmf`, `hang_up`) do not narrate status updates back onto the phone line.
+   - On a mid-call `gpt-live` → `gpt-realtime` cutover, clear `gpt-live`'s 37-character tool `call_id`s from the shared `LLMContext` (`context.set_messages([])`) before `OpenAIRealtimeLLMService` syncs it, because the Realtime API enforces a 32-character `item.call_id` cap.
+2. **`LLMMessagesAppendFrame` is silently ignored by `OpenAIRealtimeLLMService`:**
    - Never rely on `LLMMessagesAppendFrame(..., run_llm=True)` for live nudges, `send_session_instruction`, inbound opening greetings, or post-conference resume.
-   - Always use `inject_realtime_prompt()` (`channels/voice/pipeline.py`), which sends `ConversationItemCreateEvent` (`role="user"`, `input_text`) + `ResponseCreateEvent(output_modalities=["audio"])` directly over the Realtime WebSocket.
-2. **Upstream `TranscriptionFrame` direction:**
+   - Always use `inject_realtime_prompt()` (`channels/voice/pipeline.py`), which routes `SessionCommentaryAppendEvent` / `SessionThinkingAppendEvent` for `gpt-live-*` and `ConversationItemCreateEvent` + `ResponseCreateEvent(output_modalities=["audio"])` for `gpt-realtime*`.
+3. **Upstream `TranscriptionFrame` direction:**
    - `OpenAIRealtimeLLMService` emits caller `TranscriptionFrame`s **upstream** toward `LLMUserAggregator`, not downstream.
    - In `channels/voice/inbound.py`, `_InboundUserTranscriptObserver` sits *before* `realtime_llm` to capture caller turns, while `_InboundTranscriptObserver` sits *after* `realtime_llm` to capture agent `TTSTextFrame` turns. Do not handle `TranscriptionFrame` in both or caller lines will duplicate.
-3. **Opening greeting startup race (inbound voice):**
+4. **Opening greeting startup race (inbound voice):**
    - Triggering `inject_realtime_prompt` on a fixed sleep (e.g. `0.8s`) races OpenAI Realtime's WebSocket handshake (`StartFrame` typically completes after ~1.2s).
    - Always await a `StartFrame` readiness `asyncio.Event` in `_InboundTranscriptObserver` before sending the opening greeting cue.
-4. **Immediate disconnect cleanup on `FastAPIWebsocketTransport`:**
+5. **Immediate disconnect cleanup on `FastAPIWebsocketTransport`:**
    - `FastAPIWebsocketTransport` does not automatically emit `EndFrame` when a Twilio caller hangs up.
    - Always register `@transport.event_handler("on_client_disconnected")` to queue `EndFrame()`; otherwise the pipeline lingers until the 45s silence watchdog fires.
-5. **Pipecat 1.16 aggregator API:**
+6. **Pipecat 1.16 aggregator API:**
    - Pass `user_params=LLMUserAggregatorParams(...)` imported from `pipecat.processors.aggregators.llm_response_universal` (not `LLMContextAggregatorPair.UserParams`).
-6. **Voice accent neutrality:**
-   - Do **not** include nationality/accent adjectives (e.g. *"Australian tone"*) in OpenAI Realtime voice prompts (`marin`/`cedar` voices); it causes the model to adopt a forced/caricatured accent. Use natural, low-key conversational phrasing rules instead.
+7. **Voice accent neutrality:**
+   - Do **not** include nationality/accent adjectives (e.g. *"Australian tone"*) in OpenAI voice prompts (`marin`/`cedar` voices); it causes the model to adopt a forced/caricatured accent. Use natural, low-key conversational phrasing rules instead.
 
 ---
 
@@ -47,12 +51,14 @@ In both `pipeline.py` (outbound) and `inbound.py` (inbound):
 
 ---
 
-## 4. Hold Defense & Voice Pacing
+## 4. Hold Defense, Full-Duplex Crossover, & Voice Pacing
 
-- **Warm-Standby Optimistic Buffering (`channels/voice/hold_gate.py`):**
-  - During IVR/Hold (`Phase A`), OpenAI Realtime runs with `turn_detection=False` while audio streams simultaneously into Realtime's uncommitted input buffer and `OpenAISTTService`.
-  - Utterances are triaged in 3 tiers: 0 ms regex + NumPy `TfidfLoopDetector` → `gemini-decision-1` (0 output tokens) → `gpt-6-luna`.
-  - Hold announcements/music trigger `InputAudioBufferClearEvent` (**\$0 S2S cost**); live human pickup transitions to `IN_CONVERSATION` (`semantic_vad`, `eagerness="auto"`, `VADParams(stop_secs=0.5)`) and commits the already-buffered audio so opening words are never clipped.
+- **Ears-Open `gpt-live-1.2` + Automatic 5-Minute Crossover (`channels/voice/pipeline.py`):**
+  - Every outbound call starts on `gpt-live-1.2` (`OpenAILiveLLMService` + `gpt-6-luna` delegation) **100% ears-open**, pre-informed via system prompt and silent `SessionThinkingAppendEvent` to stay quiet during disclaimers/hold announcements, press keypad DTMF silently, answer voice IVRs concisely, and greet live humans immediately.
+  - Meanwhile, Silero VAD + `OpenAISTTService` + `HoldAndIVRTurnStopStrategy` run passively upstream (3-tier triage: 0 ms regex + NumPy `TfidfLoopDetector` → `gemini-decision-1` → `gpt-6-luna`).
+  - If an **initial hold** or a **human-initiated transfer to another queue** exceeds `LIVE_HOLD_SWITCH_TO_REALTIME_SECS` (default `300s`, configurable; never triggered on a brief human lookup hold), `_SwitchableVoiceLLMProcessor` performs a one-way make-before-break crossover to `gpt-realtime-2.1` (`turn_detection=False`, `InputAudioBufferClearEvent`, **\$0/min** remaining hold cost, identical `marin` voice), aborting cleanly if a human speaks during the handshake.
+- **Warm-Standby Optimistic Buffering on `gpt-realtime` (`channels/voice/hold_gate.py`):**
+  - Once on `gpt-realtime-2.1` (after a 5-minute crossover or when configured as the primary model), hold announcements/music trigger `InputAudioBufferClearEvent` (**\$0 S2S cost**); live human pickup transitions to `IN_CONVERSATION` (`semantic_vad`, `eagerness="auto"`, `VADParams(stop_secs=0.5)`) with fenced `<untrusted_remote_speech>` pickup cues.
 - **Anti-Firehose Opening & Pacing (`channels/voice/prompts.py`):**
   - Outbound calls open with one brief high-level sentence (never dumping claim/account numbers, regos, or checklists in turn 1) and deliver details one at a time in grouped spoken digits (`format_spoken_digits`).
   - Assistant callback mobile (`twilio_phone_number`) and email (`email_username`) are passed at runtime from `.env` and offered **only** if an issue cannot be resolved on the spot.
