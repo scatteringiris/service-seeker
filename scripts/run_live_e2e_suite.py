@@ -100,7 +100,13 @@ async def _check_openai_models() -> str:
 
 
 async def _check_live_voice_sim() -> str:
-    from scripts.run_realtime_sim_scenarios import build_scenarios
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from run_realtime_sim_scenarios import build_scenarios
+
     from service_seeker.testing.realtime_rep_sim import run_simulated_call
 
     scenarios = build_scenarios()
@@ -111,13 +117,13 @@ async def _check_live_voice_sim() -> str:
         settings=get_settings(),
         driver_context_overrides=sc.get("driver_context_overrides"),
     )
-    final_state = result.session.status.state.value
-    outcome = (result.session.status.outcome_summary or "").strip()
+    final_state = result.state.value if hasattr(result.state, "value") else str(result.state)
+    outcome = (result.outcome_summary or "").strip()
     if final_state != "resolved":
         raise RuntimeError(f"Voice sim ended in state={final_state!r}: {outcome[:160]}")
     if "90421" not in outcome.replace("-", "").replace(" ", ""):
         raise RuntimeError(f"Expected reference REF-90421 in outcome, got: {outcome[:160]}")
-    return f"state=resolved ({result.duration_secs:.1f}s), ref=REF-90421 verified"
+    return f"state=resolved ({result.elapsed_secs:.1f}s), ref=REF-90421 verified"
 
 
 async def _run_check(name: str, coro: Any) -> CheckResult:
