@@ -262,6 +262,25 @@ async def run_ivr_and_hold_test(
 
 
 async def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Run live OpenAI telephony IVR & hold tests against gpt-live and gpt-realtime."
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Required opt-in flag to run paid live OpenAI TTS + voice API sessions.",
+    )
+    args = parser.parse_args()
+    if not args.live:
+        print(
+            "Refusing to run paid live OpenAI voice sessions without --live. "
+            "Re-run with --live to execute.",
+            flush=True,
+        )
+        return 2
+
     settings = get_settings()
     async with AsyncOpenAI(api_key=settings.openai_api_key, timeout=20.0) as client:
         print("Synthesizing telephony test audio clips...", flush=True)

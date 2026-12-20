@@ -14,9 +14,26 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pytest
 
 from service_seeker.channels.email.transport import InboundEmail
 from service_seeker.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def _isolate_e2e_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Prevent ambient developer env vars or ~/.config files from leaking into hermetic E2E runs."""
+    import os
+
+    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+        default_pw_cache = Path.home() / ".cache" / "ms-playwright"
+        if default_pw_cache.exists():
+            monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(default_pw_cache))
+    monkeypatch.delenv("SERVICE_SEEKER_ENV_FILE", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
 
 VALID_OWNER_AUTH = (
     "mx.google.com; dkim=pass header.i=@example.com; spf=pass "

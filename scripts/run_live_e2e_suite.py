@@ -152,7 +152,7 @@ async def main_async(args: argparse.Namespace) -> int:
         ("Google Calendar availability (7d)", _check_google_calendar()),
         ("OpenAI API model access", _check_openai_models()),
     ]
-    if not args.quick:
+    if args.full and not args.quick:
         checks.append(("Live gpt-live-1.2 voice sim", _check_live_voice_sim()))
 
     results: list[CheckResult] = []
