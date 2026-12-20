@@ -834,39 +834,102 @@ class TestRealtimeSessionRefresh:
         assert captured_ivr[1][1] is False
         assert session.driver_context["suppress_tts_for_keypad_ivr"] is False
 
-    def test_profile_per_provider_voice_engine_override(self, tmp_path: object) -> None:
-        from pathlib import Path
+    @pytest.mark.asyncio
+    async def test_switchable_voice_llm_processor_make_before_break_and_abort(self) -> None:
+        from pipecat.frames.frames import StartFrame, TextFrame
+        from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 
-        from service_seeker.core.models import CaseBrief, ChannelType
-        from service_seeker.core.profile import enrich_brief_from_profile
-
-        prof = Path(str(tmp_path)) / "profile.yaml"
-        prof.write_text(
-            "identity:\n"
-            "  full_name: Sam Taylor\n"
-            "accounts:\n"
-            "  telstra:\n"
-            "    account_number: '123456'\n"
-            "    voice_engine: realtime\n",
-            encoding="utf-8",
+        from service_seeker.channels.voice.pipeline import (
+            _TRANSFER_TO_QUEUE_RE,
+            _SwitchableVoiceLLMProcessor,
         )
 
-        brief_auto = CaseBrief(
-            channel=ChannelType.VOICE,
-            target="+61132200",
-            company_name="Telstra",
-            routing_goal="Billing",
-            resolution_goal="Check bill",
-        )
-        enriched = enrich_brief_from_profile(brief_auto, profile_path=prof)
-        assert enriched.voice_engine == "realtime"
-        assert "voice_engine" not in enriched.context_facts
-        assert enriched.context_facts["account_number"] == "123456"
+        class _FakeLLM:
+            def __init__(self, *, is_live: bool) -> None:
+                self._is_openai_live = is_live
+                self._session_started = True
+                self._websocket = object()
+                self.started = False
+                self.stopped = False
+                self.cleaned = False
+                self.events: list[object] = []
+                self.frames: list[object] = []
 
-        # Explicit brief override wins over profile default
-        brief_explicit = brief_auto.model_copy(update={"voice_engine": "live"})
-        enriched_explicit = enrich_brief_from_profile(brief_explicit, profile_path=prof)
-        assert enriched_explicit.voice_engine == "live"
+            async def setup(self, _setup: object) -> None:
+                return None
+
+            async def process_frame(
+                self, frame: object, direction: FrameDirection = FrameDirection.DOWNSTREAM
+            ) -> None:
+                self.frames.append(frame)
+                if isinstance(frame, StartFrame):
+                    self.started = True
+
+            async def send_client_event(self, event: object) -> None:
+                self.events.append(event)
+
+            async def stop(self, _frame: object) -> None:
+                self.stopped = True
+
+            async def cleanup(self) -> None:
+                self.cleaned = True
+
+            async def push_frame(
+                self, frame: object, direction: FrameDirection = FrameDirection.DOWNSTREAM
+            ) -> None:
+                return None
+
+        live = _FakeLLM(is_live=True)
+        switcher = _SwitchableVoiceLLMProcessor(live)  # type: ignore[arg-type]
+        from pipecat.clocks.system_clock import SystemClock
+        from pipecat.utils.asyncio.task_manager import TaskManager, TaskManagerParams
+
+        tm = TaskManager()
+        tm.setup(TaskManagerParams(loop=asyncio.get_running_loop()))
+        await switcher.setup(
+            FrameProcessorSetup(clock=SystemClock(), task_manager=tm, pipeline_worker=None)  # type: ignore[arg-type]
+        )
+        await switcher.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        assert switcher.is_live
+
+        # 1. If should_commit() returns False (human picked up during crossover), abort cleanly
+        standby_abort = _FakeLLM(is_live=False)
+        switched = await switcher.switch_to_realtime(
+            standby_abort,  # type: ignore[arg-type]
+            should_commit=lambda: False,
+            rehydration_prompt="Prior context",
+        )
+        assert switched is False
+        assert switcher.active_llm is live
+        assert standby_abort.stopped and standby_abort.cleaned
+        assert not live.stopped
+
+        # 2. When should_commit() is True, atomically cut over and stop old live LLM
+        standby_ok = _FakeLLM(is_live=False)
+        switched = await switcher.switch_to_realtime(
+            standby_ok,  # type: ignore[arg-type]
+            should_commit=lambda: True,
+            rehydration_prompt="Prior context",
+        )
+        assert switched is True
+        assert switcher.active_llm is standby_ok
+        assert not switcher.is_live
+        assert live.stopped and live.cleaned
+
+        # Subsequent frames route to standby_ok, and second switch is a one-way no-op
+        await switcher.process_frame(TextFrame(text="hello"), FrameDirection.DOWNSTREAM)
+        assert any(isinstance(f, TextFrame) for f in standby_ok.frames)
+        assert (
+            await switcher.switch_to_realtime(
+                _FakeLLM(is_live=False),  # type: ignore[arg-type]
+                should_commit=lambda: True,
+            )
+            is False
+        )
+
+        # Transfer-to-queue detector distinguishes queue transfers from human lookup holds
+        assert _TRANSFER_TO_QUEUE_RE.search("I'll transfer you to our NBN specialist team now.")
+        assert not _TRANSFER_TO_QUEUE_RE.search("Bear with me a second while I check your account.")
 
     async def test_live_input_audio_gate_allows_needs_user_input(self) -> None:
         from pipecat.frames.frames import InputAudioRawFrame

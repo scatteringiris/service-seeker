@@ -67,7 +67,6 @@ class CaseBrief(BaseModel):
     max_hold_minutes: int = 120
     language: str = "en"
     carrier: Literal["auto", "twilio", "sip_bridge"] = "auto"
-    voice_engine: Literal["auto", "live", "realtime"] = "auto"
     notify_mode: Literal["auto", "email", "sms", "both", "none"] = "auto"
     dry_run: bool = False
 

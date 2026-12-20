@@ -451,6 +451,11 @@ class HoldAndIVRTurnStopStrategy(BaseUserTurnStopStrategy):
                     SessionState.WAITING_IN_QUEUE,
                     detail="Hold announcement detected",
                 )
+                if self._on_enter_hold_callback is not None:
+                    try:
+                        await self._on_enter_hold_callback()
+                    except Exception as exc:
+                        logger.warning(f"[HoldGate] on_enter_hold_callback failed: {exc}")
             self._session.record_hold_filtered(text)
             self._session.add_transcript("remote_automation", text, filtered=True)
             await self._clear_buffer(f"Filtered hold announcement: {text}")

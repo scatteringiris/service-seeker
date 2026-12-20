@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     safe_mode_allowed_numbers: list[str] = Field(default_factory=list)
     safe_mode_allowed_emails: list[str] = Field(default_factory=list)
     default_max_hold_minutes: int = 120
+    live_hold_switch_to_realtime_secs: int = 300
 
     sip_registrar: str = ""
     sip_port: int = 5060

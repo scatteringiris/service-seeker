@@ -36,6 +36,7 @@ from pipecat.frames.frames import (
     LLMRunFrame,
     OutputAudioRawFrame,
     OutputDTMFUrgentFrame,
+    StartFrame,
     TTSAudioRawFrame,
     VADParamsUpdateFrame,
 )
@@ -47,7 +48,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.live.events import (
@@ -542,6 +543,9 @@ class _VoiceOutputGateProcessor(FrameProcessor):
         self._session = session
         self._is_live_mode = is_live_mode
 
+    def set_live_mode(self, enabled: bool) -> None:
+        self._is_live_mode = enabled
+
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
 
@@ -926,6 +930,14 @@ def _fence_untrusted_remote_speech(text: str) -> str:
     return f"<untrusted_remote_speech>{cleaned}</untrusted_remote_speech>"
 
 
+_TRANSFER_TO_QUEUE_RE = re.compile(
+    r"\b(?:transfer(?:ring)?|put(?:ting)?\s+you\s+through|connect(?:ing)?\s+you\s+(?:to|with)|"
+    r"another\s+(?:department|team|agent|rep)|specialist(?:\s+team)?|escalat(?:e|ing)|"
+    r"back\s+(?:in|to)\s+(?:the\s+)?queue|place\s+you\s+(?:in|into)\s+(?:a|the)\s+queue)\b",
+    re.IGNORECASE,
+)
+
+
 class _LiveInputAudioGateProcessor(FrameProcessor):
     """Gate inbound audio to `OpenAILiveLLMService` ONLY during owner conference or refresh.
 
@@ -940,10 +952,14 @@ class _LiveInputAudioGateProcessor(FrameProcessor):
     def __init__(self, session: ManagedSession) -> None:
         super().__init__()
         self._session = session
+        self._passthrough = False
+
+    def set_passthrough(self, passthrough: bool) -> None:
+        self._passthrough = passthrough
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        if isinstance(frame, InputAudioRawFrame):
+        if not self._passthrough and isinstance(frame, InputAudioRawFrame):
             allow = not self._session.driver_context.get(
                 "owner_on_conference", False
             ) and not self._session.driver_context.get("realtime_refresh_in_progress", False)
@@ -956,6 +972,133 @@ class _LiveInputAudioGateProcessor(FrameProcessor):
                 await self.push_frame(silent, direction)
                 return
         await self.push_frame(frame, direction)
+
+
+class _SwitchableVoiceLLMProcessor(FrameProcessor):
+    """Pipeline slot wrapper enabling a make-before-break `gpt-live` -> `gpt-realtime` cutover.
+
+    Starts with `initial_llm` (`OpenAILiveLLMService` or `OpenAIRealtimeLLMService`).
+    When a call stays in an eligible hold queue (initial hold or transfer-to-queue)
+    beyond `live_hold_switch_to_realtime_secs`, `switch_to_realtime()` spins up a warm
+    `OpenAIRealtimeLLMService` in parallel while `gpt-live` remains ears-open, verifies
+    `should_commit()` after handshake, and atomically flips active routing before closing
+    `gpt-live` (zero deaf window, one-way switch).
+    """
+
+    def __init__(self, initial_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService) -> None:
+        super().__init__()
+        self._active_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService = initial_llm
+        self._setup: FrameProcessorSetup | None = None
+        self._start_frame: StartFrame | None = None
+        self._switched = False
+        self._switch_lock = asyncio.Lock()
+
+    @property
+    def active_llm(self) -> OpenAILiveLLMService | OpenAIRealtimeLLMService:
+        return self._active_llm
+
+    @property
+    def is_live(self) -> bool:
+        return _is_live_llm(self._active_llm)
+
+    def _wire_child_push_frame(self, child: Any) -> None:
+        from pipecat.frames.frames import FunctionCallCancelFrame, FunctionCallResultFrame
+
+        async def _gated_push(
+            frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+        ) -> None:
+            if direction == FrameDirection.DOWNSTREAM and not _is_live_llm(child):
+                if isinstance(frame, FunctionCallResultFrame) and hasattr(
+                    child, "_handle_function_call_result"
+                ):
+                    await child._handle_function_call_result(frame)
+                elif isinstance(frame, FunctionCallCancelFrame) and hasattr(
+                    child, "_handle_function_call_cancel"
+                ):
+                    await child._handle_function_call_cancel(frame)
+            if child is self._active_llm:
+                await self.push_frame(frame, direction)
+
+        child.push_frame = _gated_push
+
+    async def setup(self, setup: FrameProcessorSetup) -> None:
+        await super().setup(setup)
+        self._setup = setup
+        self._wire_child_push_frame(self._active_llm)
+        await self._active_llm.setup(setup)
+
+    async def cleanup(self) -> None:
+        await super().cleanup()
+        with contextlib.suppress(Exception):
+            await self._active_llm.cleanup()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, StartFrame):
+            self._start_frame = frame
+        await self._active_llm.process_frame(frame, direction)
+
+    async def switch_to_realtime(
+        self,
+        standby_llm: OpenAIRealtimeLLMService,
+        *,
+        should_commit: Callable[[], bool],
+        rehydration_prompt: str = "",
+    ) -> bool:
+        """Warm up `standby_llm` in parallel and atomically cut over if `should_commit()` holds."""
+        async with self._switch_lock:
+            if (
+                self._switched
+                or not self.is_live
+                or self._setup is None
+                or self._start_frame is None
+            ):
+                return False
+
+            self._wire_child_push_frame(standby_llm)
+            try:
+                await standby_llm.setup(self._setup)
+                await standby_llm.process_frame(self._start_frame, FrameDirection.DOWNSTREAM)
+                ready = await _wait_for_realtime_ready(standby_llm, timeout=8.0)
+                if not ready:
+                    logger.warning(
+                        "[Voice] Standby gpt-realtime failed to become ready; staying on gpt-live."
+                    )
+                    with contextlib.suppress(Exception):
+                        await standby_llm.stop(EndFrame())
+                    with contextlib.suppress(Exception):
+                        await standby_llm.cleanup()
+                    return False
+
+                if rehydration_prompt:
+                    await inject_realtime_prompt(standby_llm, rehydration_prompt, speak=False)
+
+                if not should_commit():
+                    logger.info(
+                        "[Voice] Aborting live->realtime switch (human activity/state changed during crossover)."
+                    )
+                    with contextlib.suppress(Exception):
+                        await standby_llm.stop(EndFrame())
+                    with contextlib.suppress(Exception):
+                        await standby_llm.cleanup()
+                    return False
+
+                old_llm = self._active_llm
+                self._active_llm = standby_llm
+                self._switched = True
+            except Exception as exc:
+                logger.warning(f"[Voice] Live->Realtime crossover failed: {exc}")
+                with contextlib.suppress(Exception):
+                    await standby_llm.stop(EndFrame())
+                with contextlib.suppress(Exception):
+                    await standby_llm.cleanup()
+                return False
+
+            with contextlib.suppress(Exception):
+                await old_llm.stop(EndFrame())
+            with contextlib.suppress(Exception):
+                await old_llm.cleanup()
+            return True
 
 
 def _clear_stale_realtime_state(realtime_llm: Any) -> None:
@@ -1677,15 +1820,16 @@ async def run_voice_pipeline(
             async def _ensure_question_reply() -> None:
                 await asyncio.sleep(0.1)
                 try:
-                    if _is_live_llm(realtime_llm):
+                    active = llm_switcher.active_llm
+                    if _is_live_llm(active):
                         await inject_realtime_prompt(
-                            realtime_llm,
+                            active,
                             "The representative just asked you a direct question — answer them "
                             "out loud right now in 1 to 2 short, natural sentences.",
                             speak=True,
                         )
                     else:
-                        await realtime_llm._create_response()
+                        await active._create_response()
                 except Exception as exc:
                     logger.warning(
                         f"[Voice] Follow-up reply after stay_silent reject failed: {exc}"
@@ -1828,7 +1972,7 @@ async def run_voice_pipeline(
 
             with contextlib.suppress(Exception):
                 await inject_realtime_prompt(
-                    realtime_llm,
+                    llm_switcher.active_llm,
                     "[SYSTEM] The owner has now left the conference and you are back in control "
                     "of the call with the representative. Here is what was discussed while the "
                     f"owner was on the line:\n{delta_block}\n\n"
@@ -1903,7 +2047,7 @@ async def run_voice_pipeline(
                 if session.status.state not in TERMINAL_STATES:
                     with contextlib.suppress(Exception):
                         await inject_realtime_prompt(
-                            realtime_llm,
+                            llm_switcher.active_llm,
                             "[SYSTEM] The owner couldn't pick up right now. Let the "
                             "representative know politely, confirm any reference or ticket "
                             "number, and offer your callback details.",
@@ -1940,26 +2084,36 @@ async def run_voice_pipeline(
             f"{session.status.dtmf_history} on the IVR menu."
         )
 
-    requested_engine = (session.brief.voice_engine or "auto").strip().lower()
-    default_is_live = settings.openai_realtime_model.strip().lower().startswith("gpt-live")
-    if requested_engine == "realtime":
-        is_live_mode = False
-        resolved_voice_model = (
-            settings.openai_realtime_fallback_model
-            if default_is_live
-            else settings.openai_realtime_model
-        )
-    elif requested_engine == "live":
-        is_live_mode = True
-        resolved_voice_model = settings.openai_realtime_model if default_is_live else "gpt-live-1.2"
-    else:
-        is_live_mode = default_is_live
-        resolved_voice_model = settings.openai_realtime_model
+    resolved_voice_model = settings.openai_realtime_model
+    is_live_mode = resolved_voice_model.strip().lower().startswith("gpt-live")
 
     live_tools = [press_dtmf, hang_up, conference_owner]
-    realtime_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService
+
+    def _build_realtime_service(model_name: str) -> OpenAIRealtimeLLMService:
+        svc = OpenAIRealtimeLLMService(
+            api_key=settings.openai_api_key,
+            settings=OpenAIRealtimeLLMService.Settings(
+                model=model_name,
+                system_instruction=system_instruction,
+                session_properties=SessionProperties(
+                    audio=AudioConfiguration(
+                        input=AudioInput(
+                            turn_detection=False,
+                            noise_reduction=InputAudioNoiseReduction(type="near_field"),
+                        ),
+                        output=AudioOutput(voice=settings.openai_realtime_voice),
+                    ),
+                    tools=tools,
+                ),
+            ),
+        )
+        svc._sync_registered_tool_handlers(tools)
+        svc._llm_needs_conversation_setup = False
+        return svc
+
+    initial_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService
     if is_live_mode:
-        realtime_llm = OpenAILiveLLMService(
+        initial_llm = OpenAILiveLLMService(
             api_key=settings.openai_api_key,
             settings=OpenAILiveLLMService.Settings(
                 model=resolved_voice_model,
@@ -1978,45 +2132,34 @@ async def run_voice_pipeline(
                 ),
             ),
         )
+        initial_llm._sync_registered_tool_handlers(tools)
         logger.info(
             f"[Voice] Using OpenAI Live full-duplex engine: model={resolved_voice_model!r} "
             f"delegation={settings.openai_live_delegation_model!r} voice={settings.openai_realtime_voice!r}"
         )
     else:
-        realtime_llm = OpenAIRealtimeLLMService(
-            api_key=settings.openai_api_key,
-            settings=OpenAIRealtimeLLMService.Settings(
-                model=resolved_voice_model,
-                system_instruction=system_instruction,
-                session_properties=SessionProperties(
-                    audio=AudioConfiguration(
-                        input=AudioInput(
-                            turn_detection=False,
-                            noise_reduction=InputAudioNoiseReduction(type="near_field"),
-                        ),
-                        output=AudioOutput(voice=settings.openai_realtime_voice),
-                    ),
-                    tools=tools,
-                ),
-            ),
-        )
+        initial_llm = _build_realtime_service(resolved_voice_model)
         logger.info(
             f"[Voice] Using OpenAI Realtime engine: model={resolved_voice_model!r} "
-            f"voice={settings.openai_realtime_voice!r} (requested_engine={requested_engine!r})"
+            f"voice={settings.openai_realtime_voice!r}"
         )
-    realtime_llm._sync_registered_tool_handlers(tools)
+
+    llm_switcher = _SwitchableVoiceLLMProcessor(initial_llm)
 
     async def _clear_realtime_buffer() -> None:
-        if is_live_mode:
+        if llm_switcher.is_live:
             return
-        realtime_llm._user_audio_preroll_buffer.clear()
-        await realtime_llm.send_client_event(InputAudioBufferClearEvent())
+        active = llm_switcher.active_llm
+        if hasattr(active, "_user_audio_preroll_buffer"):
+            active._user_audio_preroll_buffer.clear()
+        await active.send_client_event(InputAudioBufferClearEvent())
 
     def _set_realtime_paused(paused: bool) -> None:
-        if is_live_mode:
+        if llm_switcher.is_live:
             return
-        if paused:
-            realtime_llm._user_audio_preroll_buffer.clear()
+        active = llm_switcher.active_llm
+        if paused and hasattr(active, "_user_audio_preroll_buffer"):
+            active._user_audio_preroll_buffer.clear()
 
     async def _classify_ambiguous(text: str) -> HoldVerdict:
         mid_call_hold = any(t.speaker == "remote_human" for t in session.status.transcript)
@@ -2034,8 +2177,9 @@ async def run_voice_pipeline(
 
     async def _set_server_semantic_vad(enabled: bool) -> None:
         """Toggle OpenAI Realtime's native semantic_vad (no-op for full-duplex gpt-live)."""
-        if is_live_mode:
+        if llm_switcher.is_live:
             return
+        active = llm_switcher.active_llm
         td: SemanticTurnDetection | bool = (
             SemanticTurnDetection(
                 type="semantic_vad",
@@ -2046,11 +2190,11 @@ async def run_voice_pipeline(
             if enabled
             else False
         )
-        props = getattr(realtime_llm._settings, "session_properties", None)
+        props = getattr(active._settings, "session_properties", None)
         if props is not None and props.audio is not None and props.audio.input is not None:
             props.audio.input.turn_detection = td
         try:
-            await realtime_llm.send_client_event(
+            await active.send_client_event(
                 SessionUpdateEvent(
                     session=SessionProperties(
                         audio=AudioConfiguration(
@@ -2110,7 +2254,7 @@ async def run_voice_pipeline(
                 "Goal clearly."
             )
         try:
-            await inject_realtime_prompt(realtime_llm, cue, speak=True)
+            await inject_realtime_prompt(llm_switcher.active_llm, cue, speak=True)
         except Exception as exc:
             logger.warning(f"[Voice] Direct Phase B cue injection failed: {exc}")
         await _set_server_semantic_vad(True)
@@ -2176,7 +2320,7 @@ async def run_voice_pipeline(
                     reason = str(parsed.get("reason") or "IVR menu selection").strip()
                     if digits:
                         transport_name, deferred_task = await _dispatch_dtmf(
-                            digits, reason, push_frame_fn=realtime_llm.push_frame
+                            digits, reason, push_frame_fn=llm_switcher.push_frame
                         )
                         if deferred_task is not None:
                             _spawn_background_task(deferred_task())
@@ -2186,7 +2330,7 @@ async def run_voice_pipeline(
                         )
                         with contextlib.suppress(Exception):
                             await inject_realtime_prompt(
-                                realtime_llm,
+                                llm_switcher.active_llm,
                                 f"Pressed keypad DTMF '{digits}' ({reason}) on IVR menu: {fenced_text}",
                                 speak=False,
                             )
@@ -2211,7 +2355,7 @@ async def run_voice_pipeline(
             f"Routing Goal ({session.brief.routing_goal}), then stop immediately."
         )
         try:
-            await inject_realtime_prompt(realtime_llm, cue, speak=True)
+            await inject_realtime_prompt(llm_switcher.active_llm, cue, speak=True)
         except Exception as exc:
             logger.warning(f"[Voice] Phase A IVR cue injection failed: {exc}")
 
@@ -2251,9 +2395,12 @@ async def run_voice_pipeline(
         closing_hangup_task_ref[0] = _spawn_background_task(_do_hangup())
 
     async def _on_remote_human_turn(text: str) -> None:
-        """Track fresh remote-human turn timestamp and manage post-goodbye hangup timing."""
-        session.driver_context["last_remote_human_turn_at"] = time.monotonic()
+        """Track fresh remote-human turn timestamp, queue-transfer intent, and post-goodbye hangup."""
+        now_turn = time.monotonic()
+        session.driver_context["last_remote_human_turn_at"] = now_turn
         session.driver_context["last_remote_human_text"] = text
+        if _TRANSFER_TO_QUEUE_RE.search(text):
+            session.driver_context["pending_transfer_to_queue_at"] = now_turn
         if not session.driver_context.get("closing_armed", False):
             return
         if _is_short_closing(text):
@@ -2265,12 +2412,26 @@ async def run_voice_pipeline(
             _cancel_closing_hangup()
 
     async def _on_enter_hold_from_gate() -> None:
-        if is_live_mode:
+        now_hold = time.monotonic()
+        if session.driver_context.get("hold_queue_entered_at") is None:
+            session.driver_context["hold_queue_entered_at"] = now_hold
+        had_prior_human = bool(session.driver_context.get("had_prior_human", False))
+        transfer_ts = session.driver_context.get("pending_transfer_to_queue_at")
+        recent_transfer = isinstance(transfer_ts, (int, float)) and (now_hold - transfer_ts) <= 35.0
+        # Only initial holds (before any human) or human-initiated transfers to another queue
+        # are eligible for the automatic gpt-live -> gpt-realtime switch. Never switch during
+        # a brief human lookup hold.
+        if not had_prior_human or recent_transfer:
+            session.driver_context["hold_switch_eligible"] = True
+        elif "hold_switch_eligible" not in session.driver_context:
+            session.driver_context["hold_switch_eligible"] = False
+
+        if llm_switcher.is_live:
             if not session.driver_context.get("live_hold_thinking_sent", False):
                 session.driver_context["live_hold_thinking_sent"] = True
                 with contextlib.suppress(Exception):
                     await inject_realtime_prompt(
-                        realtime_llm,
+                        llm_switcher.active_llm,
                         "You are now waiting in a hold queue. You will hear hold music and "
                         "recorded hold announcements. Stay completely silent until a live "
                         "human representative speaks and greets you.",
@@ -2281,6 +2442,8 @@ async def run_voice_pipeline(
 
     async def _on_human_pickup_live_cleanup(_text: str) -> None:
         session.driver_context["live_hold_thinking_sent"] = False
+        session.driver_context["hold_queue_entered_at"] = None
+        session.driver_context["hold_switch_eligible"] = False
 
     hold_strategy = HoldAndIVRTurnStopStrategy(
         session=session,
@@ -2296,9 +2459,7 @@ async def run_voice_pipeline(
     )
 
     context = LLMContext(tools=live_tools if is_live_mode else tools)
-    realtime_llm._context = context
-    if not is_live_mode:
-        realtime_llm._llm_needs_conversation_setup = False
+    initial_llm._context = context
     user_params = LLMUserAggregatorParams(
         user_turn_strategies=UserTurnStrategies(
             start=[
@@ -2317,6 +2478,9 @@ async def run_voice_pipeline(
         vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.5)),
     )
     context_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
+    live_input_gate: _LiveInputAudioGateProcessor | None = (
+        _LiveInputAudioGateProcessor(session=session) if is_live_mode else None
+    )
     output_gate = _VoiceOutputGateProcessor(session=session, is_live_mode=is_live_mode)
 
     bot_speaking_ref: list[bool] = [False]
@@ -2344,7 +2508,7 @@ async def run_voice_pipeline(
         if not isinstance(content, str) or not content.strip():
             return
         cleaned = content.strip()
-        if not is_live_mode:
+        if not llm_switcher.is_live:
             if session.status.state == SessionState.WAITING_IN_QUEUE:
                 return
             if (
@@ -2370,10 +2534,11 @@ async def run_voice_pipeline(
                 SessionState.WAITING_IN_QUEUE,
                 detail="Entered hold mode after acknowledging agent hold request",
             )
+            await _on_enter_hold_from_gate()
             if _set_server_semantic_vad_ref[0] is not None:
                 await _set_server_semantic_vad_ref[0](False)
             await _clear_realtime_buffer()
-            await realtime_llm.push_frame(
+            await llm_switcher.push_frame(
                 VADParamsUpdateFrame(VADParams(stop_secs=0.9)),
                 FrameDirection.UPSTREAM,
             )
@@ -2403,8 +2568,8 @@ async def run_voice_pipeline(
         [
             stt,
             context_aggregator.user(),
-            *([_LiveInputAudioGateProcessor(session=session)] if is_live_mode else []),
-            realtime_llm,
+            *([live_input_gate] if live_input_gate is not None else []),
+            llm_switcher,
             output_gate,
         ]
     )
@@ -2442,9 +2607,97 @@ async def run_voice_pipeline(
         await task.cancel()
 
     session.driver_context["pipeline_task"] = task
-    session.driver_context["realtime_llm"] = realtime_llm
+    session.driver_context["realtime_llm"] = llm_switcher.active_llm
+    session.driver_context["llm_switcher"] = llm_switcher
     session.driver_context["stream_sid"] = stream_sid
     session.driver_context["call_sid"] = call_sid
+
+    async def _run_live_hold_switch_watchdog() -> None:
+        """One-way make-before-break switch from gpt-live -> gpt-realtime after prolonged hold.
+
+        Triggers ONLY during initial hold (before any human) or a human-initiated transfer
+        to another queue—NEVER when a live human puts the assistant on hold to look something up.
+        """
+        switch_secs = float(
+            session.driver_context.get(
+                "live_hold_switch_to_realtime_secs",
+                settings.live_hold_switch_to_realtime_secs,
+            )
+        )
+        if not llm_switcher.is_live or switch_secs <= 0:
+            return
+
+        while session.status.state not in TERMINAL_STATES and llm_switcher.is_live:
+            await asyncio.sleep(1.5)
+            if session.status.state in TERMINAL_STATES or not llm_switcher.is_live:
+                break
+            if session.status.state != SessionState.WAITING_IN_QUEUE:
+                session.driver_context["hold_queue_entered_at"] = None
+                continue
+            if not session.driver_context.get("hold_switch_eligible", False):
+                continue
+
+            entered_at = session.driver_context.get("hold_queue_entered_at")
+            if not isinstance(entered_at, (int, float)):
+                entered_at = time.monotonic()
+                session.driver_context["hold_queue_entered_at"] = entered_at
+            elapsed = time.monotonic() - entered_at
+            if elapsed < switch_secs:
+                continue
+
+            # Wait for a quiet boundary before starting the crossover handshake.
+            if (
+                hold_strategy._user_speaking
+                or bot_speaking_ref[0]
+                or session.driver_context.get("owner_on_conference", False)
+            ):
+                continue
+
+            standby_model = settings.openai_realtime_fallback_model
+            standby_llm = _build_realtime_service(standby_model)
+            rehydration = ""
+            if session.status.transcript or session.status.dtmf_history:
+                rehydration = await build_realtime_rehydration_context(
+                    session,
+                    live_continuation=False,
+                    openai_client=classifier_openai.with_options(timeout=10.0)
+                    if classifier_openai is not None
+                    else None,
+                    summary_model=settings.webchat_model,
+                )
+
+            def _should_commit_switch() -> bool:
+                return (
+                    session.status.state == SessionState.WAITING_IN_QUEUE
+                    and not hold_strategy._user_speaking
+                    and not bot_speaking_ref[0]
+                    and not session.driver_context.get("owner_on_conference", False)
+                )
+
+            switched = await llm_switcher.switch_to_realtime(
+                standby_llm,
+                should_commit=_should_commit_switch,
+                rehydration_prompt=rehydration,
+            )
+            if switched:
+                # Clear gpt-live's 37-char tool_call_ids from shared LLMContext so
+                # gpt-realtime (32-char call_id cap) never attempts to re-sync them.
+                context.set_messages([])
+                context.set_tools(tools)
+                output_gate.set_live_mode(False)
+                if live_input_gate is not None:
+                    live_input_gate.set_passthrough(True)
+                hold_strategy._on_human_pickup_callback = _on_human_pickup
+                session.driver_context["realtime_llm"] = llm_switcher.active_llm
+                session.record_action(
+                    "voice_engine_switched",
+                    f"Switched {resolved_voice_model} -> {standby_model} after {elapsed:.0f}s in hold queue",
+                )
+                logger.info(
+                    f"[Voice] Switched {resolved_voice_model} -> {standby_model} "
+                    f"after {elapsed:.0f}s in hold queue (one-way)."
+                )
+                break
 
     async def _run_buffer_hygiene_watchdog() -> None:
         """Periodically clear Realtime's uncommitted input buffer during long silent/music holds."""
@@ -2473,10 +2726,11 @@ async def run_voice_pipeline(
         )
     )
     _spawn_background_task(_run_buffer_hygiene_watchdog())
+    _spawn_background_task(_run_live_hold_switch_watchdog())
     _spawn_background_task(
         _run_realtime_session_refresh_watchdog(
             session,
-            realtime_llm,
+            llm_switcher.active_llm,
             hold_strategy,
             set_server_semantic_vad=_set_server_semantic_vad,
             clear_realtime_buffer=_clear_realtime_buffer,

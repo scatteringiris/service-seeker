@@ -109,23 +109,16 @@ def enrich_brief_from_profile(
     if isinstance(identity, dict):
         merged_facts.update(_flatten_fact_dict(identity))
 
-    matched_voice_engine = ""
     accounts = profile.get("accounts")
     if isinstance(accounts, dict):
         matched_account = _find_matching_account(accounts, brief.company_name)
         if matched_account:
-            raw_ve = str(matched_account.get("voice_engine") or "").strip().lower()
-            if raw_ve in ("live", "realtime"):
-                matched_voice_engine = raw_ve
             merged_facts.update(_flatten_fact_dict(matched_account))
-            merged_facts.pop("voice_engine", None)
 
     # Explicit brief context_facts always win
     merged_facts.update(brief.context_facts)
 
     updates: dict[str, Any] = {"context_facts": merged_facts}
-    if brief.voice_engine == "auto" and matched_voice_engine:
-        updates["voice_engine"] = matched_voice_engine
 
     if isinstance(identity, dict) and not brief.caller_name.strip():
         preferred = identity.get("preferred_name") or identity.get("full_name")

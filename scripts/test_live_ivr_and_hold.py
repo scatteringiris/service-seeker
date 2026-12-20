@@ -160,12 +160,13 @@ class _LoopbackTwilioWS:
 
 async def run_ivr_and_hold_test(
     *,
-    voice_engine: str,
+    mode_label: str,
+    hold_switch_secs: float,
     clips: dict[str, bytes],
 ) -> dict[str, Any]:
     settings = get_settings()
-    stream_sid = f"MZ_{voice_engine}_test"
-    call_sid = f"CA_{voice_engine}_test"
+    stream_sid = f"MZ_{mode_label}_test"
+    call_sid = f"CA_{mode_label}_test"
     ws = _LoopbackTwilioWS(stream_sid=stream_sid, call_sid=call_sid)
 
     brief = CaseBrief(
@@ -176,10 +177,10 @@ async def run_ivr_and_hold_test(
         routing_goal="Reach Billing and Accounts",
         resolution_goal="Ask for the balance on invoice INV-4410",
         context_facts={"full_name": "Sam Taylor", "invoice_number": "INV-4410"},
-        voice_engine=voice_engine,  # type: ignore[arg-type]
     )
     session = ManagedSession(brief=brief)
     session.set_state(SessionState.CONNECTING)
+    session.driver_context["live_hold_switch_to_realtime_secs"] = hold_switch_secs
 
     # Seed Twilio start event
     await ws.push_json({"event": "connected"})
@@ -247,7 +248,7 @@ async def run_ivr_and_hold_test(
                 pass
 
     return {
-        "voice_engine": voice_engine,
+        "mode": mode_label,
         "elapsed_secs": round(time.monotonic() - t_keypad_start, 1),
         "keypad_dtmf": keypad_dtmf,
         "keypad_media_frames": keypad_media_sent,
@@ -255,6 +256,9 @@ async def run_ivr_and_hold_test(
         "hold_media_frames": hold_media_sent,
         "voice_ivr_media_frames": voice_ivr_media_sent,
         "human_media_frames": human_media_sent,
+        "switched_to_realtime": any(
+            a.action_type == "voice_engine_switched" for a in session.status.actions
+        ),
         "final_state": final_state,
         "agent_turns": agent_turns,
         "actions": [(a.action_type, a.detail) for a in session.status.actions],
@@ -305,17 +309,27 @@ async def main() -> int:
         }
 
     ok = True
-    for engine in ("live", "realtime"):
-        print(f"\n=== Testing voice_engine={engine!r} ===", flush=True)
-        res = await run_ivr_and_hold_test(voice_engine=engine, clips=clips)
+    scenarios = [
+        ("live_native", 300.0, False),
+        ("live_to_realtime_hold_switch", 4.0, True),
+    ]
+    for label, switch_secs, expect_switch in scenarios:
+        print(
+            f"\n=== Testing {label!r} (hold_switch_secs={switch_secs}) ===",
+            flush=True,
+        )
+        res = await run_ivr_and_hold_test(
+            mode_label=label, hold_switch_secs=switch_secs, clips=clips
+        )
         print(json.dumps(res, indent=2), flush=True)
         checks = {
             "keypad_dtmf_pressed_2": "2" in "".join(res["keypad_dtmf"]),
             "hold_filtered": res["hold_announcements_filtered"] >= 1,
             "voice_ivr_spoke": res["voice_ivr_media_frames"] > 10,
             "human_pickup_spoke": res["human_media_frames"] > 15,
+            "switch_matched_expectation": res["switched_to_realtime"] is expect_switch,
         }
-        print(f"Checks ({engine}): {checks}", flush=True)
+        print(f"Checks ({label}): {checks}", flush=True)
         if not all(checks.values()):
             ok = False
 
