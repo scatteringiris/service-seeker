@@ -751,17 +751,26 @@ class TestRealtimeSessionRefresh:
         audio_frame = InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=8000, num_channels=1)
         non_audio = TextFrame(text="keep")
 
-        # Hold state -> audio replaced with digital silence, non-audio passes unchanged
+        # Hold state -> ears-open native mode passes real audio through unchanged
         session.set_state(SessionState.WAITING_IN_QUEUE)
+        hold_sample = InputAudioRawFrame(audio=b"\x12\x34" * 160, sample_rate=8000, num_channels=1)
+        await gate.process_frame(hold_sample, FrameDirection.DOWNSTREAM)
+        await gate.process_frame(non_audio, FrameDirection.DOWNSTREAM)
+        assert len(pushed) == 2
+        assert pushed[0] is hold_sample
+        assert pushed[1] is non_audio
+
+        # Refresh in progress -> audio replaced with digital silence
+        pushed.clear()
+        session.driver_context["realtime_refresh_in_progress"] = True
         await gate.process_frame(
             InputAudioRawFrame(audio=b"\x12\x34" * 160, sample_rate=8000, num_channels=1),
             FrameDirection.DOWNSTREAM,
         )
-        await gate.process_frame(non_audio, FrameDirection.DOWNSTREAM)
-        assert len(pushed) == 2
+        assert len(pushed) == 1
         assert isinstance(pushed[0], InputAudioRawFrame)
         assert pushed[0].audio == b"\x00" * (2 * 160)
-        assert pushed[1] is non_audio
+        session.driver_context["realtime_refresh_in_progress"] = False
 
         # Live conversation -> real audio passes unchanged
         pushed.clear()

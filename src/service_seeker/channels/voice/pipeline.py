@@ -535,11 +535,12 @@ def _write_recorder_files(
 
 
 class _VoiceOutputGateProcessor(FrameProcessor):
-    """Gate outbound S2S speech audio during hold queues and keypad-only IVR menus."""
+    """Gate outbound S2S speech audio during hold/keypad-IVR (Realtime) or owner conference."""
 
-    def __init__(self, session: ManagedSession) -> None:
+    def __init__(self, session: ManagedSession, *, is_live_mode: bool = False) -> None:
         super().__init__()
         self._session = session
+        self._is_live_mode = is_live_mode
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -547,13 +548,14 @@ class _VoiceOutputGateProcessor(FrameProcessor):
         if direction == FrameDirection.DOWNSTREAM and isinstance(
             frame, (TTSAudioRawFrame, OutputAudioRawFrame)
         ):
-            state = self._session.status.state
-            if state == SessionState.WAITING_IN_QUEUE:
-                return
-            if state == SessionState.NAVIGATING_AUTOMATION and self._session.driver_context.get(
-                "suppress_tts_for_keypad_ivr", False
-            ):
-                return
+            if not self._is_live_mode:
+                state = self._session.status.state
+                if state == SessionState.WAITING_IN_QUEUE:
+                    return
+                if state == SessionState.NAVIGATING_AUTOMATION and self._session.driver_context.get(
+                    "suppress_tts_for_keypad_ivr", False
+                ):
+                    return
             if self._session.driver_context.get("suppress_tts_closing", False):
                 return
             if self._session.driver_context.get("owner_on_conference", False):
@@ -925,14 +927,14 @@ def _fence_untrusted_remote_speech(text: str) -> str:
 
 
 class _LiveInputAudioGateProcessor(FrameProcessor):
-    """Gate inbound audio to `OpenAILiveLLMService` during hold/IVR/owner-conference/refresh.
+    """Gate inbound audio to `OpenAILiveLLMService` ONLY during owner conference or refresh.
 
-    `OpenAILiveLLMService` (`gpt-live-*`) is a continuously clocked full-duplex model:
-    starving it of `InputAudioRawFrame` freezes its clock (blocking `session.commentary.append`
-    and causing OpenAI to close the session with `expired` after 30s). Instead of dropping frames,
-    we replace gated audio with digital silence (`\\x00` bytes) so the session clock stays alive
-    while `gpt-live` hears pure silence during hold music, keypad IVRs, owner conferences, and
-    refreshes. Upstream STT + HoldAwareStrategy still receive the real audio and classify normally.
+    `OpenAILiveLLMService` (`gpt-live-*`) is a continuously clocked full-duplex model
+    designed to stay ears-open across disclaimers, keypad/voice IVRs, hold queues, and
+    immediate human pickup (pre-informed via system prompt + `SessionThinkingAppendEvent`).
+    Only when the owner is live on the conference bridge or during a connection refresh do
+    we substitute digital silence (`\\x00` bytes) so the session clock stays alive without
+    interrupting the owner.
     """
 
     def __init__(self, session: ManagedSession) -> None:
@@ -942,12 +944,9 @@ class _LiveInputAudioGateProcessor(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if isinstance(frame, InputAudioRawFrame):
-            allow = (
-                self._session.status.state
-                in (SessionState.IN_CONVERSATION, SessionState.NEEDS_USER_INPUT)
-                and not self._session.driver_context.get("owner_on_conference", False)
-                and not self._session.driver_context.get("realtime_refresh_in_progress", False)
-            )
+            allow = not self._session.driver_context.get(
+                "owner_on_conference", False
+            ) and not self._session.driver_context.get("realtime_refresh_in_progress", False)
             if not allow:
                 silent = InputAudioRawFrame(
                     audio=b"\x00" * len(frame.audio),
@@ -1957,6 +1956,7 @@ async def run_voice_pipeline(
         is_live_mode = default_is_live
         resolved_voice_model = settings.openai_realtime_model
 
+    live_tools = [press_dtmf, hang_up, conference_owner]
     realtime_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService
     if is_live_mode:
         realtime_llm = OpenAILiveLLMService(
@@ -1969,6 +1969,12 @@ async def run_voice_pipeline(
             delegation=OpenAILiveLLMService.ResponsesDelegation(
                 settings=OpenAIResponsesLLMService.Settings(
                     model=settings.openai_live_delegation_model,
+                    system_instruction=(
+                        "You are the silent tool-execution backend for an active phone call. "
+                        "Invoke the requested tool directly. After calling `press_dtmf` or "
+                        "`hang_up`, output NOTHING (empty response, zero spoken commentary or "
+                        "status narration) so the caller stays completely silent on the line."
+                    ),
                 ),
             ),
         )
@@ -2259,20 +2265,37 @@ async def run_voice_pipeline(
             _cancel_closing_hangup()
 
     async def _on_enter_hold_from_gate() -> None:
+        if is_live_mode:
+            if not session.driver_context.get("live_hold_thinking_sent", False):
+                session.driver_context["live_hold_thinking_sent"] = True
+                with contextlib.suppress(Exception):
+                    await inject_realtime_prompt(
+                        realtime_llm,
+                        "You are now waiting in a hold queue. You will hear hold music and "
+                        "recorded hold announcements. Stay completely silent until a live "
+                        "human representative speaks and greets you.",
+                        speak=False,
+                    )
+            return
         await _set_server_semantic_vad(False)
+
+    async def _on_human_pickup_live_cleanup(_text: str) -> None:
+        session.driver_context["live_hold_thinking_sent"] = False
 
     hold_strategy = HoldAndIVRTurnStopStrategy(
         session=session,
         clear_realtime_buffer_callback=_clear_realtime_buffer,
         set_realtime_paused_callback=_set_realtime_paused,
         ambiguous_classifier_callback=_classify_ambiguous,
-        on_human_pickup_callback=_on_human_pickup,
-        on_ivr_prompt_callback=_on_ivr_prompt if is_live_mode else None,
+        on_human_pickup_callback=_on_human_pickup_live_cleanup
+        if is_live_mode
+        else _on_human_pickup,
+        on_ivr_prompt_callback=None,
         on_remote_human_turn_callback=_on_remote_human_turn,
         on_enter_hold_callback=_on_enter_hold_from_gate,
     )
 
-    context = LLMContext(tools=tools)
+    context = LLMContext(tools=live_tools if is_live_mode else tools)
     realtime_llm._context = context
     if not is_live_mode:
         realtime_llm._llm_needs_conversation_setup = False
@@ -2294,7 +2317,7 @@ async def run_voice_pipeline(
         vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.5)),
     )
     context_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
-    output_gate = _VoiceOutputGateProcessor(session=session)
+    output_gate = _VoiceOutputGateProcessor(session=session, is_live_mode=is_live_mode)
 
     bot_speaking_ref: list[bool] = [False]
     user_speaking_ref: list[bool] = [False]
@@ -2321,13 +2344,14 @@ async def run_voice_pipeline(
         if not isinstance(content, str) or not content.strip():
             return
         cleaned = content.strip()
-        if session.status.state == SessionState.WAITING_IN_QUEUE:
-            return
-        if (
-            session.status.state == SessionState.NAVIGATING_AUTOMATION
-            and session.driver_context.get("suppress_tts_for_keypad_ivr", False)
-        ):
-            return
+        if not is_live_mode:
+            if session.status.state == SessionState.WAITING_IN_QUEUE:
+                return
+            if (
+                session.status.state == SessionState.NAVIGATING_AUTOMATION
+                and session.driver_context.get("suppress_tts_for_keypad_ivr", False)
+            ):
+                return
 
         session.add_transcript("agent", cleaned)
         if session.status.state == SessionState.IN_CONVERSATION:
