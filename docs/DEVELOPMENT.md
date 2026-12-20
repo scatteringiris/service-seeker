@@ -70,15 +70,24 @@ uv run pytest -q
 
 ### Tier 1 — Fast \$0 Unit & Integration Tests (Default, CI-Friendly)
 - **Unit tests (`tests/unit/`):** Cover safety/attachments (`test_attachments.py`), hold gate (`test_voice_hardening.py`), outbound voice FIFO queuing (`test_voice_queue.py`), portal 2FA & SMS webhooks (`test_sms_otp_handoff.py`), inbound receptionist (`test_inbound_receptionist.py`), 3-tier caller verification (`test_caller_verify.py`), 3-way conference mixer & routes (`test_owner_conference.py`), `CaseStore` (`test_case_store.py`), MCP OAuth 2.1 (`test_mcp_oauth.py`), Missions & SMS (`test_mission_and_webform.py`), Google Calendar (`test_calendar.py`), MailboxMonitor FYI forwards (`test_mailbox_monitor.py`), and hardening regressions (`test_review_fixes_batch.py`).
+- **Full-Stack Hermetic E2E (`tests/e2e/`):** Boots the real FastAPI `create_app()` + `lifespan` under a realistic `<tmp>/service-seeker/` data directory (catching real startup/shutdown, restart-recovery, and path-safety bugs in ~8 seconds at **\$0 API cost** in CI):
+  - `test_daemon_lifecycle_e2e.py`: `MailboxMonitor`, `SessionScheduler`, and `MissionRunner` lifespan startup/shutdown and post-restart observer/escalation recovery.
+  - `test_email_case_attachment_mcp_e2e.py`: Owner forward-and-hold → `CaseStore` + `service-seeker/case_attachments` PDF → authenticated HTTP `/mcp` → outbound email with attachment.
+  - `test_scheduler_and_voice_queue_e2e.py`: Voice FIFO serialization, parallel email execution, inbound-voice non-blocking, and `only_if_no_case_reply` (`owner_note` vs forwarded provider FYI).
+  - `test_mission_and_sms_webhook_e2e.py`: Signed `/twilio/sms` webhook → `parallel_quotes` Mission → vendor quote → owner `GO` → provider confirmation → `COMPLETED` + sibling cancellation.
+  - `test_oauth_and_mcp_http_e2e.py`: Full OAuth 2.1 discovery, DCR, PKCE S256 authorize/token exchange, authenticated `/mcp` JSON-RPC tool calls, and refresh rotation.
+  - `test_webform_portal_playwright_e2e.py`: Real headless Playwright Chromium filling a local form, uploading a held Case PDF from `service-seeker/case_attachments/`, and verifying submission.
 - **Multi-channel Case E2E (`tests/integration/test_case_e2e.py`):** Exercises `CaseStore` persistence across 3 simulated server restarts, cross-company guards, self-verification/injection blocking, alias callbacks, signed `/twilio/sms`, and conditional follow-ups in ~2 seconds at **\$0 API cost**.
 - **Webchat Chromium E2E (`tests/integration/test_webchat_e2e.py`):** Runs real headless Chromium against `testing/webchat_sim.py` (no external sites or API keys needed).
 - **Live Webform & Mission E2E (`tests/integration/test_webform_e2e.py`, `tests/integration/test_mission_e2e.py`):** Runs real headless Chromium + `gpt-6.2-sol` (`/v1/responses`) against the 5-archetype `testing/webform_sim.py` server (quote form + validation recovery + upload, `dry_run`, multi-step iframe calendar, paid-deposit SMS `GO` approval, quote `awaiting_reply` escalation timer, CAPTCHA/500 fallback, `parallel_quotes` sibling teardown, and restart recovery). Skipped cleanly in CI when `OPENAI_API_KEY` is unset.
 
-### Tier 2 — Synthetic Voice E2E (OpenAI Realtime)
-For testing real S2S voice pacing, hold defense, anti-firehose openings, and stereo recordings without dialing a real company:
+### Tier 2 — Live-API Smoke & Synthetic Voice E2E (`gpt-live-1.2`)
+For verifying real configured integrations (local daemon `/health` + OAuth discovery, Gmail SMTP/IMAP auth, Google Calendar 7-day availability, OpenAI model access, and a live full-duplex `gpt-live-1.2` + `gpt-6-luna` simulated voice call) without contacting real businesses:
 
 ```bash
-uv run python scripts/run_realtime_sim_scenarios.py --scenario claim_followup
+uv run python scripts/run_live_e2e_suite.py --quick   # ~5s fast infra/API check
+uv run python scripts/run_live_e2e_suite.py --full    # includes live gpt-live-1.2 voice sim
+uv run python scripts/run_realtime_sim_scenarios.py --scenario live_refresh
 uv run python scripts/e2e_voice_queue.py
 ```
 
