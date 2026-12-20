@@ -351,6 +351,7 @@ async def run_inbound_voice_pipeline(
         BotStoppedSpeakingFrame,
         EndFrame,
         Frame,
+        LLMRunFrame,
         StartFrame,
         TranscriptionFrame,
         TTSTextFrame,
@@ -368,6 +369,7 @@ async def run_inbound_voice_pipeline(
     from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
     from pipecat.serializers.twilio import TwilioFrameSerializer
     from pipecat.services.llm_service import FunctionCallParams
+    from pipecat.services.openai.live.llm import OpenAILiveLLMService
     from pipecat.services.openai.realtime.events import (
         AudioConfiguration,
         AudioInput,
@@ -377,10 +379,13 @@ async def run_inbound_voice_pipeline(
         SessionProperties,
     )
     from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+    from pipecat.services.openai.responses.llm import OpenAIResponsesLLMService
     from pipecat.transports.websocket.fastapi import (
         FastAPIWebsocketParams,
         FastAPIWebsocketTransport,
     )
+
+    from service_seeker.channels.voice.pipeline import _wait_for_realtime_ready
 
     active_tasks = build_safe_active_tasks_summary(session_manager)
     owner_first, asst_first = _resolve_owner_and_assistant_names(settings)
@@ -438,26 +443,53 @@ async def run_inbound_voice_pipeline(
     )
     tools = ToolsSchema(standard_tools=[hang_up_schema, lookup_task_schema])
 
-    session_props = SessionProperties(
-        instructions=system_prompt,
-        audio=AudioConfiguration(
-            input=AudioInput(
-                transcription=InputAudioTranscription(model="gpt-4o-mini-transcribe"),
-                turn_detection=SemanticTurnDetection(eagerness="auto"),
+    inbound_model = settings.openai_realtime_model
+    is_live_mode = inbound_model.strip().lower().startswith("gpt-live")
+    realtime_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService
+    if is_live_mode:
+        realtime_llm = OpenAILiveLLMService(
+            api_key=settings.openai_api_key,
+            settings=OpenAILiveLLMService.Settings(
+                model=inbound_model,
+                system_instruction=system_prompt,
+                voice=settings.openai_realtime_voice,
             ),
-            output=AudioOutput(voice=settings.openai_realtime_voice),
-        ),
-    )
-    inbound_realtime_model = (
-        settings.openai_realtime_fallback_model
-        if settings.openai_realtime_model.strip().lower().startswith("gpt-live")
-        else settings.openai_realtime_model
-    )
-    realtime_llm = OpenAIRealtimeLLMService(
-        api_key=settings.openai_api_key,
-        model=inbound_realtime_model,
-        session_properties=session_props,
-    )
+            delegation=OpenAILiveLLMService.ResponsesDelegation(
+                settings=OpenAIResponsesLLMService.Settings(
+                    model=settings.openai_live_delegation_model,
+                    system_instruction=(
+                        "You are the tool-execution backend for an inbound personal assistant call. "
+                        "Execute `hang_up` or `lookup_task_context` directly. After `hang_up`, "
+                        "output NOTHING. After `lookup_task_context`, concisely pass only the "
+                        "verified non-PII task status/facts back to the voice assistant."
+                    ),
+                ),
+            ),
+        )
+        logger.info(
+            f"[InboundVoice] Using OpenAI Live full-duplex engine: model={inbound_model!r} "
+            f"delegation={settings.openai_live_delegation_model!r} voice={settings.openai_realtime_voice!r}"
+        )
+    else:
+        session_props = SessionProperties(
+            instructions=system_prompt,
+            audio=AudioConfiguration(
+                input=AudioInput(
+                    transcription=InputAudioTranscription(model="gpt-4o-mini-transcribe"),
+                    turn_detection=SemanticTurnDetection(eagerness="auto"),
+                ),
+                output=AudioOutput(voice=settings.openai_realtime_voice),
+            ),
+        )
+        realtime_llm = OpenAIRealtimeLLMService(
+            api_key=settings.openai_api_key,
+            model=inbound_model,
+            session_properties=session_props,
+        )
+        logger.info(
+            f"[InboundVoice] Using OpenAI Realtime engine: model={inbound_model!r} "
+            f"voice={settings.openai_realtime_voice!r}"
+        )
 
     last_activity = [time.monotonic()]
     user_speaking = [False]
@@ -525,9 +557,11 @@ async def run_inbound_voice_pipeline(
         params=PipelineParams(
             audio_in_sample_rate=8000,
             audio_out_sample_rate=8000,
-            allow_interruptions=True,
+            allow_interruptions=not is_live_mode,
         ),
     )
+    if is_live_mode:
+        await task.queue_frames([LLMRunFrame()])
 
     async def _handle_hang_up(params: FunctionCallParams) -> None:
         reason = str(params.arguments.get("reason") or "Inbound call ended").strip()
@@ -581,14 +615,15 @@ async def run_inbound_voice_pipeline(
 
     async def _inbound_watchdog() -> None:
         started = time.monotonic()
-        # Trigger assistant's immediate greeting once StartFrame has passed realtime_llm
+        # Trigger assistant's immediate greeting once StartFrame & Live/Realtime WS are ready
         try:
             await asyncio.wait_for(pipeline_ready.wait(), timeout=10.0)
+            await _wait_for_realtime_ready(realtime_llm, timeout=8.0)
             await asyncio.sleep(0.25)
             if session.status.state not in TERMINAL_STATES:
                 await inject_realtime_prompt(
                     realtime_llm,
-                    "[SYSTEM] The incoming call just connected. Greet the caller warmly and briefly ask how you can help.",
+                    "The incoming call just connected. Greet the caller warmly in 1 short sentence and ask how you can help.",
                 )
                 logger.info(
                     f"[InboundVoice] Triggered opening greeting for session {session.status.session_id}"

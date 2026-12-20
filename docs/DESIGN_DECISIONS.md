@@ -45,10 +45,10 @@ This document records the core design principles and architectural decision reco
   - *Disconnecting `gpt-live` on hold and reconnecting on pickup*: Created a deaf/reconnect window on pickup and re-triggered minimum session billing on short holds.
 - **Rationale:** Caps unexpected long-hold Live spend at ~\$0.25 (5 min × \$0.05/min) with zero manual config. Because Silero VAD + Whisper STT + `HoldAndIVRTurnStopStrategy` run continuously upstream, `_SwitchableVoiceLLMProcessor` warms `gpt-realtime-2.1` in parallel while `gpt-live-1.2` stays ears-open (aborting if a human speaks during handshake), clears `gpt-live`'s 37-char tool `call_id`s from the shared `LLMContext` (avoiding OpenAI Realtime's 32-char `item.call_id` cap), seeds pre-hold context, and cuts over atomically with a 0 ms deaf window.
 
-### ADR-004: Keep Inbound Receptionist on `gpt-realtime`
-- **Decision:** Run the inbound voice receptionist (`channels/voice/inbound.py`) on `openai_realtime_fallback_model` (`gpt-realtime-2.1`) even when outbound defaults to `gpt-live-1.2`.
-- **Alternatives Rejected:** Running inbound on `gpt-live-1.2`.
-- **Rationale:** Inbound calls are short triage/message-taking interactions (typically 30–90s) that rely on explicit `StartFrame`-synchronized opening greetings, `TranscriptionFrame` upstream observers, and 3-tier caller-ID verification already hardened on `OpenAIRealtimeLLMService`.
+### ADR-004: Full-Duplex `gpt-live-1.2` for Inbound Receptionist Too
+- **Decision:** Run the inbound voice receptionist (`channels/voice/inbound.py`) on the same primary voice model (`gpt-live-1.2` + `gpt-6-luna` `ResponsesDelegation` when `OPENAI_REALTIME_MODEL` starts with `gpt-live`, falling back to `OpenAIRealtimeLLMService` otherwise). Wait for both `StartFrame` and `_wait_for_realtime_ready` before triggering the opening greeting.
+- **Alternatives Rejected:** Keeping inbound on `gpt-realtime-2.1` after moving outbound to `gpt-live-1.2`.
+- **Rationale:** Real-world PSTN replays showed `gpt-live-1.2` is dramatically more natural and responsive on human greetings and concurrent tool lookups (`lookup_task_context` runs in `gpt-6-luna` delegation while Imogen naturally acknowledges the caller with zero dead air). Inbound calls are short (capped at 5 minutes), so Live billing is negligible and there is no hold-queue cost concern.
 
 ### ADR-005: Recording-First-In-`finally` Invariant
 - **Decision:** Persist stereo WAV recordings (`Left` = remote/owner, `Right` = agent/ringback) and the initial `.json` sidecar at the top of `finally:` before running post-call summarization, triage, or notifications.
