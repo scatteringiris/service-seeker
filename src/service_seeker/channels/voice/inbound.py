@@ -448,9 +448,14 @@ async def run_inbound_voice_pipeline(
             output=AudioOutput(voice=settings.openai_realtime_voice),
         ),
     )
+    inbound_realtime_model = (
+        "gpt-realtime"
+        if settings.openai_realtime_model.strip().lower().startswith("gpt-live")
+        else settings.openai_realtime_model
+    )
     realtime_llm = OpenAIRealtimeLLMService(
         api_key=settings.openai_api_key,
-        model=settings.openai_realtime_model,
+        model=inbound_realtime_model,
         session_properties=session_props,
     )
 

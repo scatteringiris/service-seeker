@@ -24,7 +24,8 @@ class Settings(BaseSettings):
     twilio_edge: str = "sydney"
 
     openai_api_key: str = ""
-    openai_realtime_model: str = "gpt-realtime"
+    openai_realtime_model: str = "gpt-live-1.2"
+    openai_live_delegation_model: str = "gpt-6-luna"
     openai_realtime_voice: str = "marin"
     openai_stt_model: str = "gpt-transcribe"
     openai_classifier_model: str = "gpt-6-luna"

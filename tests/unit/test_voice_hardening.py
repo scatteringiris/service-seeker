@@ -687,3 +687,84 @@ class TestRealtimeSessionRefresh:
         assert len(sent_events) == 2
         assert isinstance(sent_events[0], ConversationItemCreateEvent)
         assert isinstance(sent_events[1], ResponseCreateEvent)
+
+    @pytest.mark.asyncio
+    async def test_gpt_live_inject_prompt_and_input_audio_gate(self) -> None:
+        from pipecat.frames.frames import InputAudioRawFrame, TextFrame
+        from pipecat.processors.frame_processor import FrameDirection
+        from pipecat.services.openai.live.events import (
+            SessionCommentaryAppendEvent,
+            SessionThinkingAppendEvent,
+        )
+
+        from service_seeker.channels.voice.pipeline import (
+            _LiveInputAudioGateProcessor,
+            inject_realtime_prompt,
+        )
+        from service_seeker.config import Settings
+        from service_seeker.core.models import CaseBrief, ChannelType, SessionState
+        from service_seeker.core.session_manager import ManagedSession
+
+        # 1. Verify default models use gpt-live-1.2 + gpt-6-luna delegation
+        s = Settings(_env_file=None)  # type: ignore[call-arg]
+        assert s.openai_realtime_model == "gpt-live-1.2"
+        assert s.openai_live_delegation_model == "gpt-6-luna"
+
+        # 2. Verify inject_realtime_prompt emits Live commentary/thinking events
+        live_events: list[object] = []
+
+        class _FakeLiveLLM:
+            _is_openai_live = True
+
+            async def send_client_event(self, event: object) -> None:
+                live_events.append(event)
+
+        fake_live = _FakeLiveLLM()
+        await inject_realtime_prompt(fake_live, "Greet the rep.", speak=True)
+        await inject_realtime_prompt(fake_live, "Silent hold context.", speak=False)
+        assert len(live_events) == 2
+        assert isinstance(live_events[0], SessionCommentaryAppendEvent)
+        assert live_events[0].content == "Greet the rep."
+        assert live_events[0].delegation_id is None
+        assert isinstance(live_events[1], SessionThinkingAppendEvent)
+        assert live_events[1].content == "Silent hold context."
+
+        # 3. Verify _LiveInputAudioGateProcessor drops audio during hold/conference/refresh
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Example Co",
+            routing_goal="Support",
+            resolution_goal="Ask question",
+        )
+        session = ManagedSession(brief=brief)
+        gate = _LiveInputAudioGateProcessor(session=session)
+        pushed: list[object] = []
+
+        async def _capture_push(
+            frame: object, direction: FrameDirection = FrameDirection.DOWNSTREAM
+        ) -> None:
+            pushed.append(frame)
+
+        gate.push_frame = _capture_push  # type: ignore[method-assign]
+
+        audio_frame = InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=8000, num_channels=1)
+        non_audio = TextFrame(text="keep")
+
+        # Hold state -> audio dropped, non-audio passes
+        session.set_state(SessionState.WAITING_IN_QUEUE)
+        await gate.process_frame(audio_frame, FrameDirection.DOWNSTREAM)
+        await gate.process_frame(non_audio, FrameDirection.DOWNSTREAM)
+        assert pushed == [non_audio]
+
+        # Live conversation -> audio passes
+        pushed.clear()
+        session.set_state(SessionState.IN_CONVERSATION)
+        await gate.process_frame(audio_frame, FrameDirection.DOWNSTREAM)
+        assert pushed == [audio_frame]
+
+        # Owner on conference -> audio dropped again
+        pushed.clear()
+        session.driver_context["owner_on_conference"] = True
+        await gate.process_frame(audio_frame, FrameDirection.DOWNSTREAM)
+        assert pushed == []

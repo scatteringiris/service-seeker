@@ -33,6 +33,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterruptionFrame,
     KeypadEntry,
+    LLMRunFrame,
     OutputAudioRawFrame,
     OutputDTMFUrgentFrame,
     TTSAudioRawFrame,
@@ -49,6 +50,11 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.services.llm_service import FunctionCallParams
+from pipecat.services.openai.live.events import (
+    SessionCommentaryAppendEvent,
+    SessionThinkingAppendEvent,
+)
+from pipecat.services.openai.live.llm import OpenAILiveLLMService
 from pipecat.services.openai.realtime.events import (
     AudioConfiguration,
     AudioInput,
@@ -65,6 +71,7 @@ from pipecat.services.openai.realtime.events import (
     SessionUpdateEvent,
 )
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from pipecat.services.openai.responses.llm import OpenAIResponsesLLMService
 from pipecat.services.openai.stt import OpenAISTTService
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
@@ -906,8 +913,42 @@ async def build_realtime_rehydration_context(
     return "\n".join(header_parts) + "\n\n" + history_block + "\n\n" + footer
 
 
+def _is_live_llm(llm: Any) -> bool:
+    """Return True if `llm` is an OpenAI Live full-duplex service (`gpt-live-*`)."""
+    return isinstance(llm, OpenAILiveLLMService) or bool(getattr(llm, "_is_openai_live", False))
+
+
+class _LiveInputAudioGateProcessor(FrameProcessor):
+    """Gate inbound audio to `OpenAILiveLLMService` during hold/IVR/owner-conference/refresh.
+
+    Unlike `OpenAIRealtimeLLMService` (which supports `turn_detection=False`), `OpenAILiveLLMService`
+    is continuously full-duplex whenever it receives `InputAudioRawFrame`. Dropping audio here while
+    not in `IN_CONVERSATION` keeps `gpt-live` completely silent during hold music, keypad IVRs,
+    3-way owner conferences, and session refreshes, while upstream STT + HoldAwareStrategy continue
+    to hear and classify everything normally.
+    """
+
+    def __init__(self, session: ManagedSession) -> None:
+        super().__init__()
+        self._session = session
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, InputAudioRawFrame):
+            allow = (
+                self._session.status.state == SessionState.IN_CONVERSATION
+                and not self._session.driver_context.get("owner_on_conference", False)
+                and not self._session.driver_context.get("realtime_refresh_in_progress", False)
+            )
+            if not allow:
+                return
+        await self.push_frame(frame, direction)
+
+
 def _clear_stale_realtime_state(realtime_llm: Any) -> None:
     """Clear old-WebSocket item IDs so Pipecat never sends stale truncate/retrieve events."""
+    if _is_live_llm(realtime_llm):
+        return
     realtime_llm._llm_needs_conversation_setup = False
     for attr in ("_current_assistant_response", "_current_audio_response"):
         if hasattr(realtime_llm, attr):
@@ -929,20 +970,21 @@ def _clear_stale_realtime_state(realtime_llm: Any) -> None:
 
 
 async def _wait_for_realtime_ready(realtime_llm: Any, timeout: float = 5.0) -> bool:
-    """Wait for `realtime_llm._api_session_ready` to become True after reconnecting."""
-    if not hasattr(realtime_llm, "_api_session_ready"):
+    """Wait for the OpenAI Realtime/Live session to report ready after reconnecting."""
+    ready_attr = "_session_started" if _is_live_llm(realtime_llm) else "_api_session_ready"
+    if not hasattr(realtime_llm, ready_attr):
         logger.warning(
-            "[Voice] Pipecat Realtime missing '_api_session_ready' attribute; "
+            f"[Voice] Pipecat LLM missing {ready_attr!r} attribute; "
             "falling back to brief settle delay."
         )
         await asyncio.sleep(0.3)
         return True
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if getattr(realtime_llm, "_api_session_ready", False):
+        if getattr(realtime_llm, ready_attr, False):
             return True
         await asyncio.sleep(0.05)
-    return bool(getattr(realtime_llm, "_api_session_ready", False))
+    return bool(getattr(realtime_llm, ready_attr, False))
 
 
 async def _run_realtime_session_refresh_watchdog(
@@ -1023,15 +1065,7 @@ async def _run_realtime_session_refresh_watchdog(
                 await clear_realtime_buffer()
                 await set_server_semantic_vad(False)
                 if rehydration:
-                    await realtime_llm.send_client_event(
-                        ConversationItemCreateEvent(
-                            item=ConversationItem(
-                                type="message",
-                                role="user",
-                                content=[ItemContent(type="input_text", text=rehydration)],
-                            )
-                        )
-                    )
+                    await inject_realtime_prompt(realtime_llm, rehydration, speak=False)
                 ws_opened_at = time.monotonic()
                 consecutive_failures = 0
                 retry_after = 0.0
@@ -1112,18 +1146,7 @@ async def _run_realtime_session_refresh_watchdog(
                     "needs a quick five-second reset—please stay on the line and I'll be right "
                     "back.' Do NOT say goodbye or hang up."
                 )
-                await realtime_llm.send_client_event(
-                    ConversationItemCreateEvent(
-                        item=ConversationItem(
-                            type="message",
-                            role="user",
-                            content=[ItemContent(type="input_text", text=heads_up_cue)],
-                        )
-                    )
-                )
-                await realtime_llm.send_client_event(
-                    ResponseCreateEvent(response=ResponseProperties(output_modalities=["audio"]))
-                )
+                await inject_realtime_prompt(realtime_llm, heads_up_cue, speak=True)
 
                 # Wait briefly for the heads-up response to start, then finish playing out.
                 start_deadline = time.monotonic() + 2.5
@@ -1170,21 +1193,7 @@ async def _run_realtime_session_refresh_watchdog(
                     "acknowledgement ('Thanks for bearing with me, I'm back.') and continue "
                     "naturally."
                 )
-                await realtime_llm.send_client_event(
-                    ConversationItemCreateEvent(
-                        item=ConversationItem(
-                            type="message",
-                            role="user",
-                            content=[ItemContent(type="input_text", text=resume_cue)],
-                        )
-                    )
-                )
-                if still_live:
-                    await realtime_llm.send_client_event(
-                        ResponseCreateEvent(
-                            response=ResponseProperties(output_modalities=["audio"])
-                        )
-                    )
+                await inject_realtime_prompt(realtime_llm, resume_cue, speak=still_live)
                 ws_opened_at = time.monotonic()
                 consecutive_failures = 0
                 retry_after = 0.0
@@ -1209,20 +1218,30 @@ async def _run_realtime_session_refresh_watchdog(
                 session.driver_context["realtime_refresh_in_progress"] = False
 
 
-async def inject_realtime_prompt(realtime_llm: Any, text: str) -> bool:
-    """Inject a text cue directly into OpenAIRealtimeLLMService and trigger an audio reply.
+async def inject_realtime_prompt(
+    realtime_llm: Any,
+    text: str,
+    *,
+    speak: bool = True,
+) -> bool:
+    """Inject a text cue directly into OpenAI Live or Realtime LLM services.
 
-    `LLMMessagesAppendFrame(..., run_llm=True)` is silently ignored by Pipecat's
-    `OpenAIRealtimeLLMService`, so live nudges and `send_session_instruction` must send
-    `ConversationItemCreateEvent` + `ResponseCreateEvent` directly.
+    - For `OpenAILiveLLMService` (`gpt-live-*`): sends `SessionCommentaryAppendEvent`
+      when `speak=True` (to speak aloud in its own words) or `SessionThinkingAppendEvent`
+      when `speak=False` (silent context injection).
+    - For `OpenAIRealtimeLLMService` (`gpt-realtime*`): sends `ConversationItemCreateEvent`
+      plus `ResponseCreateEvent` when `speak=True`.
     """
-    from pipecat.services.openai.realtime.events import (
-        ConversationItem,
-        ConversationItemCreateEvent,
-        ItemContent,
-        ResponseCreateEvent,
-        ResponseProperties,
-    )
+    if _is_live_llm(realtime_llm):
+        if speak:
+            await realtime_llm.send_client_event(
+                SessionCommentaryAppendEvent(delegation_id=None, content=text)
+            )
+        else:
+            await realtime_llm.send_client_event(
+                SessionThinkingAppendEvent(delegation_id=None, content=text)
+            )
+        return True
 
     await realtime_llm.send_client_event(
         ConversationItemCreateEvent(
@@ -1233,13 +1252,14 @@ async def inject_realtime_prompt(realtime_llm: Any, text: str) -> bool:
             )
         )
     )
-    await realtime_llm.send_client_event(
-        ResponseCreateEvent(
-            response=ResponseProperties(
-                output_modalities=["audio"],
+    if speak:
+        await realtime_llm.send_client_event(
+            ResponseCreateEvent(
+                response=ResponseProperties(
+                    output_modalities=["audio"],
+                )
             )
         )
-    )
     return True
 
 
@@ -1547,8 +1567,7 @@ async def run_voice_pipeline(
         session.set_state(SessionState.WAITING_IN_QUEUE, detail=reason)
         if _set_server_semantic_vad_ref[0] is not None:
             await _set_server_semantic_vad_ref[0](False)
-        realtime_llm._user_audio_preroll_buffer.clear()
-        await realtime_llm.send_client_event(InputAudioBufferClearEvent())
+        await _clear_realtime_buffer()
         await params.llm.push_frame(
             VADParamsUpdateFrame(VADParams(stop_secs=0.9)),
             FrameDirection.UPSTREAM,
@@ -1629,7 +1648,15 @@ async def run_voice_pipeline(
             async def _ensure_question_reply() -> None:
                 await asyncio.sleep(0.1)
                 try:
-                    await realtime_llm._create_response()
+                    if _is_live_llm(realtime_llm):
+                        await inject_realtime_prompt(
+                            realtime_llm,
+                            "The representative just asked you a direct question — answer them "
+                            "out loud right now in 1 to 2 short, natural sentences.",
+                            speak=True,
+                        )
+                    else:
+                        await realtime_llm._create_response()
                 except Exception as exc:
                     logger.warning(
                         f"[Voice] Follow-up reply after stay_silent reject failed: {exc}"
@@ -1723,7 +1750,7 @@ async def run_voice_pipeline(
             with contextlib.suppress(Exception):
                 await _set_server_semantic_vad(False)
             with contextlib.suppress(Exception):
-                await realtime_llm.send_client_event(InputAudioBufferClearEvent())
+                await _clear_realtime_buffer()
 
         async def _on_owner_left(_unused: str = "") -> None:
             session.driver_context.pop("owner_conference", None)
@@ -1764,7 +1791,7 @@ async def run_voice_pipeline(
                     )
 
                 with contextlib.suppress(Exception):
-                    await realtime_llm.send_client_event(InputAudioBufferClearEvent())
+                    await _clear_realtime_buffer()
                 with contextlib.suppress(Exception):
                     await _set_server_semantic_vad(True)
             finally:
@@ -1884,30 +1911,55 @@ async def run_voice_pipeline(
             f"{session.status.dtmf_history} on the IVR menu."
         )
 
-    realtime_llm = OpenAIRealtimeLLMService(
-        api_key=settings.openai_api_key,
-        settings=OpenAIRealtimeLLMService.Settings(
-            model=settings.openai_realtime_model,
-            system_instruction=system_instruction,
-            session_properties=SessionProperties(
-                audio=AudioConfiguration(
-                    input=AudioInput(
-                        turn_detection=False,
-                        noise_reduction=InputAudioNoiseReduction(type="near_field"),
-                    ),
-                    output=AudioOutput(voice=settings.openai_realtime_voice),
-                ),
-                tools=tools,
+    is_live_mode = settings.openai_realtime_model.strip().lower().startswith("gpt-live")
+    realtime_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService
+    if is_live_mode:
+        realtime_llm = OpenAILiveLLMService(
+            api_key=settings.openai_api_key,
+            settings=OpenAILiveLLMService.Settings(
+                model=settings.openai_realtime_model,
+                system_instruction=system_instruction,
+                voice=settings.openai_realtime_voice,
             ),
-        ),
-    )
+            delegation=OpenAILiveLLMService.ResponsesDelegation(
+                settings=OpenAIResponsesLLMService.Settings(
+                    model=settings.openai_live_delegation_model,
+                ),
+            ),
+        )
+        logger.info(
+            f"[Voice] Using OpenAI Live full-duplex engine: model={settings.openai_realtime_model!r} "
+            f"delegation={settings.openai_live_delegation_model!r} voice={settings.openai_realtime_voice!r}"
+        )
+    else:
+        realtime_llm = OpenAIRealtimeLLMService(
+            api_key=settings.openai_api_key,
+            settings=OpenAIRealtimeLLMService.Settings(
+                model=settings.openai_realtime_model,
+                system_instruction=system_instruction,
+                session_properties=SessionProperties(
+                    audio=AudioConfiguration(
+                        input=AudioInput(
+                            turn_detection=False,
+                            noise_reduction=InputAudioNoiseReduction(type="near_field"),
+                        ),
+                        output=AudioOutput(voice=settings.openai_realtime_voice),
+                    ),
+                    tools=tools,
+                ),
+            ),
+        )
     realtime_llm._sync_registered_tool_handlers(tools)
 
     async def _clear_realtime_buffer() -> None:
+        if is_live_mode:
+            return
         realtime_llm._user_audio_preroll_buffer.clear()
         await realtime_llm.send_client_event(InputAudioBufferClearEvent())
 
     def _set_realtime_paused(paused: bool) -> None:
+        if is_live_mode:
+            return
         if paused:
             realtime_llm._user_audio_preroll_buffer.clear()
 
@@ -1926,7 +1978,9 @@ async def run_voice_pipeline(
         )
 
     async def _set_server_semantic_vad(enabled: bool) -> None:
-        """Toggle OpenAI Realtime's native semantic_vad (ON in Phase B, OFF in Phase A/Hold)."""
+        """Toggle OpenAI Realtime's native semantic_vad (no-op for full-duplex gpt-live)."""
+        if is_live_mode:
+            return
         td: SemanticTurnDetection | bool = (
             SemanticTurnDetection(
                 type="semantic_vad",
@@ -1963,14 +2017,9 @@ async def run_voice_pipeline(
     _set_server_semantic_vad_ref[0] = _set_server_semantic_vad
 
     async def _on_human_pickup(text: str) -> None:
-        """Clear stale hold buffer, inject human greeting as a conversation item
-        (preserving full session.instructions), fire immediate ResponseCreateEvent,
-        and hand Phase B turn-taking over to OpenAI native semantic_vad."""
-        realtime_llm._user_audio_preroll_buffer.clear()
-        try:
-            await realtime_llm.send_client_event(InputAudioBufferClearEvent())
-        except Exception:
-            pass
+        """Clear stale hold buffer, inject human greeting cue, and open Phase B conversation."""
+        with contextlib.suppress(Exception):
+            await _clear_realtime_buffer()
         already_introduced = bool(session.driver_context.get("introduced_for_current_human", False))
         had_prior_human = bool(session.driver_context.get("had_prior_human", False))
         if already_introduced:
@@ -1998,29 +2047,9 @@ async def run_voice_pipeline(
                 "Goal clearly."
             )
         try:
-            await realtime_llm.send_client_event(
-                ConversationItemCreateEvent(
-                    item=ConversationItem(
-                        type="message",
-                        role="user",
-                        content=[
-                            ItemContent(
-                                type="input_text",
-                                text=cue,
-                            )
-                        ],
-                    )
-                )
-            )
-            await realtime_llm.send_client_event(
-                ResponseCreateEvent(
-                    response=ResponseProperties(
-                        output_modalities=["audio"],
-                    )
-                )
-            )
+            await inject_realtime_prompt(realtime_llm, cue, speak=True)
         except Exception as exc:
-            logger.warning(f"[Voice] Direct Phase B ResponseCreateEvent failed: {exc}")
+            logger.warning(f"[Voice] Direct Phase B cue injection failed: {exc}")
         await _set_server_semantic_vad(True)
 
     closing_hangup_task_ref: list[asyncio.Task[None] | None] = [None]
@@ -2087,7 +2116,8 @@ async def run_voice_pipeline(
 
     context = LLMContext(tools=tools)
     realtime_llm._context = context
-    realtime_llm._llm_needs_conversation_setup = False
+    if not is_live_mode:
+        realtime_llm._llm_needs_conversation_setup = False
     user_params = LLMUserAggregatorParams(
         user_turn_strategies=UserTurnStrategies(
             start=[
@@ -2160,8 +2190,7 @@ async def run_voice_pipeline(
             )
             if _set_server_semantic_vad_ref[0] is not None:
                 await _set_server_semantic_vad_ref[0](False)
-            realtime_llm._user_audio_preroll_buffer.clear()
-            await realtime_llm.send_client_event(InputAudioBufferClearEvent())
+            await _clear_realtime_buffer()
             await realtime_llm.push_frame(
                 VADParamsUpdateFrame(VADParams(stop_secs=0.9)),
                 FrameDirection.UPSTREAM,
@@ -2192,6 +2221,7 @@ async def run_voice_pipeline(
         [
             stt,
             context_aggregator.user(),
+            *([_LiveInputAudioGateProcessor(session=session)] if is_live_mode else []),
             realtime_llm,
             output_gate,
         ]
@@ -2214,11 +2244,14 @@ async def run_voice_pipeline(
         params=PipelineParams(
             audio_in_sample_rate=8000,
             audio_out_sample_rate=8000,
-            allow_interruptions=True,
+            allow_interruptions=not is_live_mode,
         ),
         idle_timeout_secs=None,
         cancel_on_idle_timeout=False,
     )
+    if is_live_mode:
+        # OpenAILiveLLMService starts its WebSocket session upon receiving the first LLMContextFrame.
+        await task.queue_frames([LLMRunFrame()])
 
     @transport.event_handler("on_client_disconnected")
     async def _on_client_disconnected(_transport: object, _ws: object) -> None:
