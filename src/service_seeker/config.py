@@ -25,6 +25,7 @@ class Settings(BaseSettings):
 
     openai_api_key: str = ""
     openai_realtime_model: str = "gpt-live-1.2"
+    openai_realtime_fallback_model: str = "gpt-realtime-2.1"
     openai_live_delegation_model: str = "gpt-6-luna"
     openai_realtime_voice: str = "marin"
     openai_stt_model: str = "gpt-transcribe"

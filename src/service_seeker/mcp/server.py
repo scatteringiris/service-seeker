@@ -234,6 +234,7 @@ def create_mcp_server(
         disclose_ai: bool = True,
         max_hold_minutes: int | None = None,
         carrier: Literal["auto", "twilio", "sip_bridge"] = "auto",
+        voice_engine: Literal["auto", "live", "realtime"] = "auto",
         scheduled_for: str = "",
         notify_mode: Literal["auto", "email", "sms", "both", "none"] = "auto",
         case_id: str = "",
@@ -299,6 +300,7 @@ def create_mcp_server(
                 disclose_ai=disclose_ai,
                 max_hold_minutes=resolved_max_hold,
                 carrier=carrier,
+                voice_engine=voice_engine,
                 notify_mode=notify_mode,
             )
             try:
@@ -353,6 +355,7 @@ def create_mcp_server(
                     "disclose_ai": disclose_ai,
                     "max_hold_minutes": resolved_max_hold,
                     "carrier": carrier,
+                    "voice_engine": voice_engine,
                 }
                 remote_res = await resolved_forwarder.call_tool(
                     "start_service_session", forward_args
@@ -376,6 +379,7 @@ def create_mcp_server(
             disclose_ai=disclose_ai,
             max_hold_minutes=resolved_max_hold,
             carrier=carrier,
+            voice_engine=voice_engine,
             notify_mode=notify_mode,
         )
 

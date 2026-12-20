@@ -449,7 +449,7 @@ async def run_inbound_voice_pipeline(
         ),
     )
     inbound_realtime_model = (
-        "gpt-realtime"
+        settings.openai_realtime_fallback_model
         if settings.openai_realtime_model.strip().lower().startswith("gpt-live")
         else settings.openai_realtime_model
     )

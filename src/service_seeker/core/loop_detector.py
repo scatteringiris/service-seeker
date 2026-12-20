@@ -94,6 +94,7 @@ IVR_MENU_PATTERNS: tuple[re.Pattern[str], ...] = (
         rf"\b(?:for|to|if you) [^.,;]{{1,70}},?\s*(?:please\s+)?press {_KEYPAD_TOKEN}\b",
         re.IGNORECASE,
     ),
+    re.compile(rf"\b(?:please\s+)?press\s+{_KEYPAD_TOKEN}\b", re.IGNORECASE),
 )
 
 MID_CALL_HOLD_REQUEST_PATTERNS: tuple[re.Pattern[str], ...] = tuple(

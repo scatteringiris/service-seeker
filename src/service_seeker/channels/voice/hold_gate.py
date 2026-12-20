@@ -78,6 +78,7 @@ class HoldAndIVRTurnStopStrategy(BaseUserTurnStopStrategy):
         set_realtime_paused_callback: Callable[[bool], None] | None = None,
         ambiguous_classifier_callback: Callable[[str], Awaitable[HoldVerdict]] | None = None,
         on_human_pickup_callback: Callable[[str], Awaitable[None]] | None = None,
+        on_ivr_prompt_callback: Callable[[str, bool], Awaitable[None]] | None = None,
         on_remote_human_turn_callback: Callable[[str], Awaitable[None]] | None = None,
         on_enter_hold_callback: Callable[[], Awaitable[None]] | None = None,
         stt_wait_timeout: float = 4.0,
@@ -89,6 +90,7 @@ class HoldAndIVRTurnStopStrategy(BaseUserTurnStopStrategy):
         self._set_realtime_paused_callback = set_realtime_paused_callback
         self._ambiguous_classifier_callback = ambiguous_classifier_callback
         self._on_human_pickup_callback = on_human_pickup_callback
+        self._on_ivr_prompt_callback = on_ivr_prompt_callback
         self._on_remote_human_turn_callback = on_remote_human_turn_callback
         self._on_enter_hold_callback = on_enter_hold_callback
         self._stt_wait_timeout = stt_wait_timeout
@@ -377,14 +379,17 @@ class HoldAndIVRTurnStopStrategy(BaseUserTurnStopStrategy):
             return
 
         if verdict == "ivr_menu":
-            self._session.driver_context["suppress_tts_for_keypad_ivr"] = any(
-                p.search(text) for p in IVR_MENU_PATTERNS
-            )
+            is_keypad = any(p.search(text) for p in IVR_MENU_PATTERNS)
+            self._session.driver_context["suppress_tts_for_keypad_ivr"] = is_keypad
             self._session.add_transcript("remote_automation", text)
             self._session.set_state(
                 SessionState.NAVIGATING_AUTOMATION,
                 detail="Queue IVR prompt detected",
             )
+            if self._on_ivr_prompt_callback is not None:
+                await self._on_ivr_prompt_callback(text, is_keypad)
+                await self.report_user_turn_stopped(enable_user_speaking_frames=False)
+                return
             await self.report_user_turn_stopped(enable_user_speaking_frames=True)
             return
 
@@ -474,8 +479,11 @@ class HoldAndIVRTurnStopStrategy(BaseUserTurnStopStrategy):
                 SessionState.NAVIGATING_AUTOMATION,
                 detail="Initial automated prompt detected",
             )
-        self._session.driver_context["suppress_tts_for_keypad_ivr"] = any(
-            p.search(text) for p in IVR_MENU_PATTERNS
-        )
+        is_keypad = any(p.search(text) for p in IVR_MENU_PATTERNS)
+        self._session.driver_context["suppress_tts_for_keypad_ivr"] = is_keypad
         self._session.add_transcript("remote_automation", text)
+        if self._on_ivr_prompt_callback is not None:
+            await self._on_ivr_prompt_callback(text, is_keypad)
+            await self.report_user_turn_stopped(enable_user_speaking_frames=False)
+            return
         await self.report_user_turn_stopped(enable_user_speaking_frames=True)

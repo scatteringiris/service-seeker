@@ -751,20 +751,110 @@ class TestRealtimeSessionRefresh:
         audio_frame = InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=8000, num_channels=1)
         non_audio = TextFrame(text="keep")
 
-        # Hold state -> audio dropped, non-audio passes
+        # Hold state -> audio replaced with digital silence, non-audio passes unchanged
         session.set_state(SessionState.WAITING_IN_QUEUE)
-        await gate.process_frame(audio_frame, FrameDirection.DOWNSTREAM)
+        await gate.process_frame(
+            InputAudioRawFrame(audio=b"\x12\x34" * 160, sample_rate=8000, num_channels=1),
+            FrameDirection.DOWNSTREAM,
+        )
         await gate.process_frame(non_audio, FrameDirection.DOWNSTREAM)
-        assert pushed == [non_audio]
+        assert len(pushed) == 2
+        assert isinstance(pushed[0], InputAudioRawFrame)
+        assert pushed[0].audio == b"\x00" * (2 * 160)
+        assert pushed[1] is non_audio
 
-        # Live conversation -> audio passes
+        # Live conversation -> real audio passes unchanged
         pushed.clear()
         session.set_state(SessionState.IN_CONVERSATION)
         await gate.process_frame(audio_frame, FrameDirection.DOWNSTREAM)
         assert pushed == [audio_frame]
 
-        # Owner on conference -> audio dropped again
+        # Owner on conference -> audio replaced with digital silence again
         pushed.clear()
         session.driver_context["owner_on_conference"] = True
-        await gate.process_frame(audio_frame, FrameDirection.DOWNSTREAM)
-        assert pushed == []
+        await gate.process_frame(
+            InputAudioRawFrame(audio=b"\x56\x78" * 160, sample_rate=8000, num_channels=1),
+            FrameDirection.DOWNSTREAM,
+        )
+        assert len(pushed) == 1
+        assert isinstance(pushed[0], InputAudioRawFrame)
+        assert pushed[0].audio == b"\x00" * (2 * 160)
+
+    @pytest.mark.asyncio
+    async def test_hold_gate_invokes_on_ivr_prompt_callback_for_keypad_and_voice_ivr(self) -> None:
+        from service_seeker.channels.voice.hold_gate import HoldAndIVRTurnStopStrategy
+        from service_seeker.core.models import CaseBrief, ChannelType, SessionState
+        from service_seeker.core.session_manager import ManagedSession
+
+        brief = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61280001234",
+            company_name="Example Co",
+            routing_goal="Reach Billing",
+            resolution_goal="Check invoice",
+        )
+        session = ManagedSession(brief=brief)
+        session.set_state(SessionState.CONNECTING)
+
+        captured_ivr: list[tuple[str, bool]] = []
+
+        async def _noop_clear() -> None:
+            return None
+
+        async def _on_ivr(text: str, is_keypad: bool) -> None:
+            captured_ivr.append((text, is_keypad))
+
+        strat = HoldAndIVRTurnStopStrategy(
+            session=session,
+            clear_realtime_buffer_callback=_noop_clear,
+            on_ivr_prompt_callback=_on_ivr,
+        )
+
+        # 1. Keypad DTMF IVR menu -> is_keypad=True
+        await strat._evaluate_automation_utterance("For sales press 1. For billing press 2.")
+        assert len(captured_ivr) == 1
+        assert captured_ivr[0][1] is True
+        assert session.status.state == SessionState.NAVIGATING_AUTOMATION
+        assert session.driver_context["suppress_tts_for_keypad_ivr"] is True
+
+        # 2. Natural-language speech IVR prompt -> is_keypad=False
+        await strat._evaluate_automation_utterance(
+            "In a few words, tell me why you are calling today."
+        )
+        assert len(captured_ivr) == 2
+        assert captured_ivr[1][1] is False
+        assert session.driver_context["suppress_tts_for_keypad_ivr"] is False
+
+    def test_profile_per_provider_voice_engine_override(self, tmp_path: object) -> None:
+        from pathlib import Path
+
+        from service_seeker.core.models import CaseBrief, ChannelType
+        from service_seeker.core.profile import enrich_brief_from_profile
+
+        prof = Path(str(tmp_path)) / "profile.yaml"
+        prof.write_text(
+            "identity:\n"
+            "  full_name: Sam Taylor\n"
+            "accounts:\n"
+            "  telstra:\n"
+            "    account_number: '123456'\n"
+            "    voice_engine: realtime\n",
+            encoding="utf-8",
+        )
+
+        brief_auto = CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+61132200",
+            company_name="Telstra",
+            routing_goal="Billing",
+            resolution_goal="Check bill",
+        )
+        enriched = enrich_brief_from_profile(brief_auto, profile_path=prof)
+        assert enriched.voice_engine == "realtime"
+        assert "voice_engine" not in enriched.context_facts
+        assert enriched.context_facts["account_number"] == "123456"
+
+        # Explicit brief override wins over profile default
+        brief_explicit = brief_auto.model_copy(update={"voice_engine": "live"})
+        enriched_explicit = enrich_brief_from_profile(brief_explicit, profile_path=prof)
+        assert enriched_explicit.voice_engine == "live"

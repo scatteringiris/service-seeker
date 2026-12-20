@@ -921,11 +921,12 @@ def _is_live_llm(llm: Any) -> bool:
 class _LiveInputAudioGateProcessor(FrameProcessor):
     """Gate inbound audio to `OpenAILiveLLMService` during hold/IVR/owner-conference/refresh.
 
-    Unlike `OpenAIRealtimeLLMService` (which supports `turn_detection=False`), `OpenAILiveLLMService`
-    is continuously full-duplex whenever it receives `InputAudioRawFrame`. Dropping audio here while
-    not in `IN_CONVERSATION` keeps `gpt-live` completely silent during hold music, keypad IVRs,
-    3-way owner conferences, and session refreshes, while upstream STT + HoldAwareStrategy continue
-    to hear and classify everything normally.
+    `OpenAILiveLLMService` (`gpt-live-*`) is a continuously clocked full-duplex model:
+    starving it of `InputAudioRawFrame` freezes its clock (blocking `session.commentary.append`
+    and causing OpenAI to close the session with `expired` after 30s). Instead of dropping frames,
+    we replace gated audio with digital silence (`\\x00` bytes) so the session clock stays alive
+    while `gpt-live` hears pure silence during hold music, keypad IVRs, owner conferences, and
+    refreshes. Upstream STT + HoldAwareStrategy still receive the real audio and classify normally.
     """
 
     def __init__(self, session: ManagedSession) -> None:
@@ -941,6 +942,12 @@ class _LiveInputAudioGateProcessor(FrameProcessor):
                 and not self._session.driver_context.get("realtime_refresh_in_progress", False)
             )
             if not allow:
+                silent = InputAudioRawFrame(
+                    audio=b"\x00" * len(frame.audio),
+                    sample_rate=frame.sample_rate,
+                    num_channels=frame.num_channels,
+                )
+                await self.push_frame(silent, direction)
                 return
         await self.push_frame(frame, direction)
 
@@ -1233,6 +1240,16 @@ async def inject_realtime_prompt(
       plus `ResponseCreateEvent` when `speak=True`.
     """
     if _is_live_llm(realtime_llm):
+        if (
+            hasattr(realtime_llm, "_session_started")
+            and not getattr(realtime_llm, "_session_started", False)
+            and hasattr(realtime_llm, "reset_conversation")
+        ):
+            logger.warning(
+                "[Voice] OpenAI Live session not active; reconnecting before prompt injection."
+            )
+            await realtime_llm.reset_conversation()
+            await _wait_for_realtime_ready(realtime_llm, timeout=5.0)
         if speak:
             await realtime_llm.send_client_event(
                 SessionCommentaryAppendEvent(delegation_id=None, content=text)
@@ -1447,6 +1464,82 @@ async def run_voice_pipeline(
     stt._push_empty_transcripts = True
     _set_server_semantic_vad_ref: list[Any] = [None]
 
+    async def _dispatch_dtmf(
+        cleaned: str,
+        reason: str,
+        *,
+        push_frame_fn: Callable[[Any], Awaitable[None]],
+    ) -> tuple[str, Callable[[], Awaitable[None]] | None]:
+        """Record and send DTMF digits via the active transport (SIP RFC2833, Twilio TwiML, or frame)."""
+        session.record_dtmf(cleaned)
+        if reason:
+            session.record_action("dtmf_reason", f"{cleaned}: {reason}")
+
+        local_sip_call = session.driver_context.get("local_sip_call")
+        if call_sid.startswith("SIP_") and local_sip_call is not None:
+            await local_sip_call.send_dtmf(cleaned)
+            return "local_sip_rfc2833", None
+
+        sip_bridge_hub = session.driver_context.get("sip_bridge_hub")
+        if call_sid.startswith("SIP_") and sip_bridge_hub is not None:
+            await sip_bridge_hub.send_dtmf(session.brief.session_id, cleaned)
+            return "sip_rfc2833", None
+
+        has_twilio_creds = bool(
+            settings.twilio_account_sid
+            and (
+                settings.twilio_auth_token
+                or (settings.twilio_api_key_sid and settings.twilio_api_key_secret)
+            )
+        )
+        use_twilio_rfc2833 = bool(_REAL_TWILIO_CALL_SID_RE.match(call_sid) and has_twilio_creds)
+
+        if not use_twilio_rfc2833:
+            for idx, ch in enumerate(cleaned):
+                if ch.lower() == "w":
+                    await asyncio.sleep(0.5)
+                    continue
+                await push_frame_fn(OutputDTMFUrgentFrame(button=KeypadEntry(ch)))
+                if idx < len(cleaned) - 1:
+                    await asyncio.sleep(0.4)
+            return "frame", None
+
+        async def _send_rfc2833_dtmf_via_twiml() -> None:
+            if session.status.state in TERMINAL_STATES:
+                return
+            base = settings.public_base_url.rstrip("/")
+            parsed = urlparse(base)
+            scheme = "wss" if parsed.scheme in ("https", "wss", "") else "ws"
+            netloc = parsed.netloc or parsed.path
+            path = parsed.path if parsed.netloc else ""
+            wss_url = f"{scheme}://{netloc}{path}/ws/{session.brief.session_id}"
+            escaped_url = xml_escape(wss_url, {'"': "&quot;"})
+            escaped_token = xml_escape(session.ws_token, {'"': "&quot;"})
+            escaped_call_sid = xml_escape(call_sid, {'"': "&quot;"})
+            escaped_digits = xml_escape(cleaned, {'"': "&quot;"})
+            twiml = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                "<Response>\n"
+                f'  <Play digits="{escaped_digits}"/>\n'
+                "  <Connect>\n"
+                f'    <Stream url="{escaped_url}">\n'
+                f'      <Parameter name="token" value="{escaped_token}" />\n'
+                f'      <Parameter name="call_sid" value="{escaped_call_sid}" />\n'
+                "    </Stream>\n"
+                "  </Connect>\n"
+                "</Response>"
+            )
+            try:
+                client = create_twilio_client(settings)
+                await asyncio.to_thread(lambda: client.calls(call_sid).update(twiml=twiml))
+            except Exception as exc:
+                logger.warning(f"[Voice] Twilio TwiML DTMF failed for {cleaned}: {exc}")
+                session.record_action(
+                    "dtmf_error", f"Twilio TwiML DTMF failed for {cleaned}: {exc}"
+                )
+
+        return "twilio_rfc2833", _send_rfc2833_dtmf_via_twiml
+
     async def press_dtmf(
         params: FunctionCallParams,
         digits: str,
@@ -1465,88 +1558,18 @@ async def run_voice_pipeline(
             )
             return
 
-        session.record_dtmf(cleaned)
-        if reason:
-            session.record_action("dtmf_reason", f"{cleaned}: {reason}")
-
-        local_sip_call = session.driver_context.get("local_sip_call")
-        if call_sid.startswith("SIP_") and local_sip_call is not None:
-            await local_sip_call.send_dtmf(cleaned)
-            await params.result_callback(
-                {"status": "sent", "digits": cleaned, "transport": "local_sip_rfc2833"},
-                properties=FunctionCallResultProperties(run_llm=False),
-            )
-            return
-
-        sip_bridge_hub = session.driver_context.get("sip_bridge_hub")
-        if call_sid.startswith("SIP_") and sip_bridge_hub is not None:
-            await sip_bridge_hub.send_dtmf(session.brief.session_id, cleaned)
-            await params.result_callback(
-                {"status": "sent", "digits": cleaned, "transport": "sip_rfc2833"},
-                properties=FunctionCallResultProperties(run_llm=False),
-            )
-            return
-
-        has_twilio_creds = bool(
-            settings.twilio_account_sid
-            and (
-                settings.twilio_auth_token
-                or (settings.twilio_api_key_sid and settings.twilio_api_key_secret)
-            )
+        transport_name, deferred_task = await _dispatch_dtmf(
+            cleaned, reason, push_frame_fn=params.llm.push_frame
         )
-        use_twilio_rfc2833 = bool(_REAL_TWILIO_CALL_SID_RE.match(call_sid) and has_twilio_creds)
-
-        if not use_twilio_rfc2833:
-            for idx, ch in enumerate(cleaned):
-                if ch.lower() == "w":
-                    await asyncio.sleep(0.5)
-                    continue
-                await params.llm.push_frame(OutputDTMFUrgentFrame(button=KeypadEntry(ch)))
-                if idx < len(cleaned) - 1:
-                    await asyncio.sleep(0.4)
-
+        result_payload: dict[str, Any] = {"status": "sent", "digits": cleaned}
+        if transport_name in ("local_sip_rfc2833", "sip_rfc2833"):
+            result_payload["transport"] = transport_name
         await params.result_callback(
-            {"status": "sent", "digits": cleaned},
+            result_payload,
             properties=FunctionCallResultProperties(run_llm=False),
         )
-
-        if use_twilio_rfc2833:
-
-            async def _send_rfc2833_dtmf_via_twiml() -> None:
-                if session.status.state in TERMINAL_STATES:
-                    return
-                base = settings.public_base_url.rstrip("/")
-                parsed = urlparse(base)
-                scheme = "wss" if parsed.scheme in ("https", "wss", "") else "ws"
-                netloc = parsed.netloc or parsed.path
-                path = parsed.path if parsed.netloc else ""
-                wss_url = f"{scheme}://{netloc}{path}/ws/{session.brief.session_id}"
-                escaped_url = xml_escape(wss_url, {'"': "&quot;"})
-                escaped_token = xml_escape(session.ws_token, {'"': "&quot;"})
-                escaped_call_sid = xml_escape(call_sid, {'"': "&quot;"})
-                escaped_digits = xml_escape(cleaned, {'"': "&quot;"})
-                twiml = (
-                    '<?xml version="1.0" encoding="UTF-8"?>\n'
-                    "<Response>\n"
-                    f'  <Play digits="{escaped_digits}"/>\n'
-                    "  <Connect>\n"
-                    f'    <Stream url="{escaped_url}">\n'
-                    f'      <Parameter name="token" value="{escaped_token}" />\n'
-                    f'      <Parameter name="call_sid" value="{escaped_call_sid}" />\n'
-                    "    </Stream>\n"
-                    "  </Connect>\n"
-                    "</Response>"
-                )
-                try:
-                    client = create_twilio_client(settings)
-                    await asyncio.to_thread(lambda: client.calls(call_sid).update(twiml=twiml))
-                except Exception as exc:
-                    logger.warning(f"[Voice] Twilio TwiML DTMF failed for {cleaned}: {exc}")
-                    session.record_action(
-                        "dtmf_error", f"Twilio TwiML DTMF failed for {cleaned}: {exc}"
-                    )
-
-            _spawn_background_task(_send_rfc2833_dtmf_via_twiml())
+        if deferred_task is not None:
+            _spawn_background_task(deferred_task())
 
     async def enter_hold_mode(
         params: FunctionCallParams,
@@ -1911,13 +1934,28 @@ async def run_voice_pipeline(
             f"{session.status.dtmf_history} on the IVR menu."
         )
 
-    is_live_mode = settings.openai_realtime_model.strip().lower().startswith("gpt-live")
+    requested_engine = (session.brief.voice_engine or "auto").strip().lower()
+    default_is_live = settings.openai_realtime_model.strip().lower().startswith("gpt-live")
+    if requested_engine == "realtime":
+        is_live_mode = False
+        resolved_voice_model = (
+            settings.openai_realtime_fallback_model
+            if default_is_live
+            else settings.openai_realtime_model
+        )
+    elif requested_engine == "live":
+        is_live_mode = True
+        resolved_voice_model = settings.openai_realtime_model if default_is_live else "gpt-live-1.2"
+    else:
+        is_live_mode = default_is_live
+        resolved_voice_model = settings.openai_realtime_model
+
     realtime_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService
     if is_live_mode:
         realtime_llm = OpenAILiveLLMService(
             api_key=settings.openai_api_key,
             settings=OpenAILiveLLMService.Settings(
-                model=settings.openai_realtime_model,
+                model=resolved_voice_model,
                 system_instruction=system_instruction,
                 voice=settings.openai_realtime_voice,
             ),
@@ -1928,14 +1966,14 @@ async def run_voice_pipeline(
             ),
         )
         logger.info(
-            f"[Voice] Using OpenAI Live full-duplex engine: model={settings.openai_realtime_model!r} "
+            f"[Voice] Using OpenAI Live full-duplex engine: model={resolved_voice_model!r} "
             f"delegation={settings.openai_live_delegation_model!r} voice={settings.openai_realtime_voice!r}"
         )
     else:
         realtime_llm = OpenAIRealtimeLLMService(
             api_key=settings.openai_api_key,
             settings=OpenAIRealtimeLLMService.Settings(
-                model=settings.openai_realtime_model,
+                model=resolved_voice_model,
                 system_instruction=system_instruction,
                 session_properties=SessionProperties(
                     audio=AudioConfiguration(
@@ -1948,6 +1986,10 @@ async def run_voice_pipeline(
                     tools=tools,
                 ),
             ),
+        )
+        logger.info(
+            f"[Voice] Using OpenAI Realtime engine: model={resolved_voice_model!r} "
+            f"voice={settings.openai_realtime_voice!r} (requested_engine={requested_engine!r})"
         )
     realtime_llm._sync_registered_tool_handlers(tools)
 
@@ -2052,6 +2094,87 @@ async def run_voice_pipeline(
             logger.warning(f"[Voice] Direct Phase B cue injection failed: {exc}")
         await _set_server_semantic_vad(True)
 
+    async def _on_ivr_prompt(text: str, is_keypad: bool) -> None:
+        """Route Phase A IVR prompts in OpenAI Live mode.
+
+        - Keypad DTMF menus: resolve digits directly via `openai_live_delegation_model`
+          (`gpt-6-luna`) and push `OutputDTMFUrgentFrame` immediately (since `gpt-live`'s
+          `session.commentary.append` prefers speaking over delegating DTMF tool calls).
+        - Natural-language voice IVRs: inject a `SessionCommentaryAppendEvent` so
+          `gpt-live` speaks the concise 2-4 word answer directly.
+        """
+        if is_keypad:
+            if classifier_openai is not None:
+                try:
+                    recent_ivr = [
+                        t.text.strip()
+                        for t in session.status.transcript[-6:]
+                        if t.speaker == "remote_automation"
+                        and t.text.strip()
+                        and not t.metadata.get("filtered")
+                    ]
+                    if text.strip() and (not recent_ivr or recent_ivr[-1] != text.strip()):
+                        recent_ivr.append(text.strip())
+                    combined_menu = " ".join(recent_ivr)
+                    dtmf_prompt = (
+                        f"You are navigating a phone keypad IVR menu for {session.brief.company_name}.\n"
+                        f"Routing Goal: {session.brief.routing_goal}\n"
+                        f"Resolution Goal: {session.brief.resolution_goal}\n"
+                        f"Already pressed DTMF: {session.status.dtmf_history}\n"
+                        f'IVR Menu Transcript: "{combined_menu}"\n\n'
+                        'Return STRICT JSON: {"digits": "<0-9*# or empty string if no option matches yet or already pressed>", '
+                        '"reason": "<short reason>"}'
+                    )
+                    dtmf_kwargs: dict[str, Any] = {
+                        "model": settings.openai_live_delegation_model,
+                        "messages": [{"role": "user", "content": dtmf_prompt}],
+                        "response_format": {"type": "json_object"},
+                    }
+                    if settings.openai_live_delegation_model.startswith(("gpt-5", "gpt-6")):
+                        dtmf_kwargs["reasoning_effort"] = "none"
+                    resp = await classifier_openai.with_options(
+                        timeout=4.0
+                    ).chat.completions.create(**dtmf_kwargs)
+                    raw_json = (resp.choices[0].message.content or "{}").strip()
+                    parsed = json.loads(raw_json)
+                    digits = "".join(
+                        ch
+                        for ch in str(parsed.get("digits") or "").strip()
+                        if ch in _VALID_DTMF_CHARS
+                    )
+                    reason = str(parsed.get("reason") or "IVR menu selection").strip()
+                    if digits:
+                        transport_name, deferred_task = await _dispatch_dtmf(
+                            digits, reason, push_frame_fn=realtime_llm.push_frame
+                        )
+                        if deferred_task is not None:
+                            _spawn_background_task(deferred_task())
+                        logger.info(
+                            f"[Voice] Live keypad IVR pressed DTMF {digits!r} "
+                            f"({reason}) via {transport_name}"
+                        )
+                        with contextlib.suppress(Exception):
+                            await inject_realtime_prompt(
+                                realtime_llm,
+                                f"Pressed keypad DTMF '{digits}' ({reason}) on IVR menu: {text}",
+                                speak=False,
+                            )
+                        return
+                except Exception as exc:
+                    logger.warning(f"[Voice] Direct keypad DTMF resolver failed: {exc}")
+            return
+
+        cue = (
+            f'[AUTOMATED VOICE IVR PROMPT]: "{text}"\n'
+            f"You are in Phase A (NAVIGATING_AUTOMATION). Respond out loud with ONLY the "
+            f"concise 2 to 4 word phrase requested by the automated system toward your "
+            f"Routing Goal ({session.brief.routing_goal}), then stop immediately."
+        )
+        try:
+            await inject_realtime_prompt(realtime_llm, cue, speak=True)
+        except Exception as exc:
+            logger.warning(f"[Voice] Phase A IVR cue injection failed: {exc}")
+
     closing_hangup_task_ref: list[asyncio.Task[None] | None] = [None]
 
     def _cancel_closing_hangup() -> None:
@@ -2110,6 +2233,7 @@ async def run_voice_pipeline(
         set_realtime_paused_callback=_set_realtime_paused,
         ambiguous_classifier_callback=_classify_ambiguous,
         on_human_pickup_callback=_on_human_pickup,
+        on_ivr_prompt_callback=_on_ivr_prompt if is_live_mode else None,
         on_remote_human_turn_callback=_on_remote_human_turn,
         on_enter_hold_callback=_on_enter_hold_from_gate,
     )
