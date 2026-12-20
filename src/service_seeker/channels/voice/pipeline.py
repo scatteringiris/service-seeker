@@ -2319,6 +2319,13 @@ async def run_voice_pipeline(
                     speak_phrase = str(parsed.get("speak_phrase") or "").strip()
                     reason = str(parsed.get("reason") or "IVR menu selection").strip()
                     if digits:
+                        now_dtmf = time.monotonic()
+                        last_d = session.driver_context.get("last_fallback_dtmf")
+                        last_t = session.driver_context.get("last_fallback_dtmf_at", 0.0)
+                        if digits == last_d and (now_dtmf - float(last_t)) < 10.0:
+                            return
+                        session.driver_context["last_fallback_dtmf"] = digits
+                        session.driver_context["last_fallback_dtmf_at"] = now_dtmf
                         transport_name, deferred_task = await _dispatch_dtmf(
                             digits, reason, push_frame_fn=llm_switcher.push_frame
                         )
@@ -2445,6 +2452,24 @@ async def run_voice_pipeline(
         session.driver_context["hold_queue_entered_at"] = None
         session.driver_context["hold_switch_eligible"] = False
 
+    async def _on_live_keypad_ivr_fallback(text: str, is_keypad: bool) -> None:
+        """Fallback keypad DTMF resolver if ears-open gpt-live doesn't press within 1.8s."""
+        if not is_keypad or not llm_switcher.is_live:
+            return
+        dtmf_before = len(session.status.dtmf_history)
+
+        async def _delayed_check() -> None:
+            await asyncio.sleep(1.8)
+            if (
+                not llm_switcher.is_live
+                or session.status.state != SessionState.NAVIGATING_AUTOMATION
+                or len(session.status.dtmf_history) != dtmf_before
+            ):
+                return
+            await _on_ivr_prompt(text, True)
+
+        _spawn_background_task(_delayed_check())
+
     hold_strategy = HoldAndIVRTurnStopStrategy(
         session=session,
         clear_realtime_buffer_callback=_clear_realtime_buffer,
@@ -2453,7 +2478,7 @@ async def run_voice_pipeline(
         on_human_pickup_callback=_on_human_pickup_live_cleanup
         if is_live_mode
         else _on_human_pickup,
-        on_ivr_prompt_callback=None,
+        on_ivr_prompt_callback=_on_live_keypad_ivr_fallback if is_live_mode else None,
         on_remote_human_turn_callback=_on_remote_human_turn,
         on_enter_hold_callback=_on_enter_hold_from_gate,
     )
@@ -2627,14 +2652,34 @@ async def run_voice_pipeline(
         if not llm_switcher.is_live or switch_secs <= 0:
             return
 
+        last_dtmf_count = len(session.status.dtmf_history)
         while session.status.state not in TERMINAL_STATES and llm_switcher.is_live:
             await asyncio.sleep(1.5)
             if session.status.state in TERMINAL_STATES or not llm_switcher.is_live:
                 break
-            if session.status.state != SessionState.WAITING_IN_QUEUE:
+
+            had_prior_human = bool(session.driver_context.get("had_prior_human", False))
+            state = session.status.state
+            cur_dtmf_count = len(session.status.dtmf_history)
+            if cur_dtmf_count != last_dtmf_count:
+                # Reset pre-human hold clock after an active keypad IVR selection.
+                last_dtmf_count = cur_dtmf_count
                 session.driver_context["hold_queue_entered_at"] = None
-                continue
-            if not session.driver_context.get("hold_switch_eligible", False):
+
+            # Before any human has answered, pure instrumental hold music or promo announcements
+            # may keep the state in NAVIGATING_AUTOMATION without triggering a hold-phrase match.
+            # Count both WAITING_IN_QUEUE and post-IVR NAVIGATING_AUTOMATION as initial hold.
+            in_eligible_initial_hold = (not had_prior_human) and state in (
+                SessionState.WAITING_IN_QUEUE,
+                SessionState.NAVIGATING_AUTOMATION,
+            )
+            in_eligible_transfer_hold = (
+                had_prior_human
+                and state == SessionState.WAITING_IN_QUEUE
+                and bool(session.driver_context.get("hold_switch_eligible", False))
+            )
+            if not (in_eligible_initial_hold or in_eligible_transfer_hold):
+                session.driver_context["hold_queue_entered_at"] = None
                 continue
 
             entered_at = session.driver_context.get("hold_queue_entered_at")
@@ -2667,8 +2712,19 @@ async def run_voice_pipeline(
                 )
 
             def _should_commit_switch() -> bool:
+                now_had_human = bool(session.driver_context.get("had_prior_human", False))
+                now_state = session.status.state
+                still_eligible = (
+                    (not now_had_human)
+                    and now_state
+                    in (SessionState.WAITING_IN_QUEUE, SessionState.NAVIGATING_AUTOMATION)
+                ) or (
+                    now_had_human
+                    and now_state == SessionState.WAITING_IN_QUEUE
+                    and bool(session.driver_context.get("hold_switch_eligible", False))
+                )
                 return (
-                    session.status.state == SessionState.WAITING_IN_QUEUE
+                    still_eligible
                     and not hold_strategy._user_speaking
                     and not bot_speaking_ref[0]
                     and not session.driver_context.get("owner_on_conference", False)
