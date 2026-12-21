@@ -67,6 +67,8 @@ DEFAULT_ALLOWED_REDIRECT_HOSTS: frozenset[str] = frozenset(
         "gemini.google.com",
         "vertexaisearch.cloud.google.com",
         "oauth-redirect.googleusercontent.com",
+        "oauth-redirect-sandbox.googleusercontent.com",
+        "oauth-redirect-test.googleusercontent.com",
     }
 )
 
@@ -573,6 +575,9 @@ def create_oauth_router(
                 extra_allowed_hosts=resolved.mcp_oauth_allowed_redirect_hosts,
                 allow_localhost=resolved.allow_unauthenticated_http,
             ):
+                logger.warning(
+                    f"[OAuth] Rejected DCR redirect_uri from {ip}: {_clean_log_text(s, max_len=200)!r}"
+                )
                 raise HTTPException(
                     status_code=400,
                     detail=f"redirect_uri is not in the allowed MCP client list: {s!r}",
