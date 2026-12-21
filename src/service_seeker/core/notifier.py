@@ -111,11 +111,6 @@ class UserNotifier:
             username=self._settings.email_username,
             app_password=self._settings.email_app_password,
             sender_name=self._settings.email_sender_name,
-            attachment_allowed_dirs=(
-                [*self._settings.attachment_allowed_dirs, self._settings.case_attachments_dir]
-                if self._settings.attachment_allowed_dirs and self._settings.case_attachments_dir
-                else list(self._settings.attachment_allowed_dirs)
-            ),
             case_attachments_dir=self._settings.case_attachments_dir,
         )
         return self._email_transport
