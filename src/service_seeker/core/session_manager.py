@@ -207,6 +207,14 @@ class SessionManager:
                 or f"{session.brief.channel.value} session ended ({new_state.value})"
             )
             try:
+                downloaded = [
+                    str(p) for p in (session.driver_context.get("downloaded_files") or []) if p
+                ]
+                if downloaded:
+                    self._case_store.update_case(
+                        session.brief.case_id,
+                        attachments=downloaded,
+                    )
                 self._case_store.record_event(
                     session.brief.case_id,
                     CaseEvent(
@@ -216,7 +224,10 @@ class SessionManager:
                         session_id=session.status.session_id,
                         summary=summary[:500],
                         recording_path=session.status.recording_path or "",
-                        metadata={"final_state": new_state.value},
+                        metadata={
+                            "final_state": new_state.value,
+                            **({"attachments": downloaded} if downloaded else {}),
+                        },
                     ),
                 )
             except CaseNotFoundError:

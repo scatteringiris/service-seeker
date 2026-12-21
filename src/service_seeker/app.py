@@ -235,7 +235,9 @@ def create_app(
             settings=resolved_settings,
         )
 
-    attachment_token_store = AttachmentTokenStore()
+    attachment_token_store = AttachmentTokenStore(
+        secret=resolved_settings.mcp_oauth_passphrase or resolved_settings.mcp_bearer_token
+    )
 
     mcp_server = create_mcp_server(
         session_manager=session_manager,
@@ -308,6 +310,7 @@ def create_app(
             headers={
                 "Cache-Control": "no-store, private",
                 "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
             },
         )
 

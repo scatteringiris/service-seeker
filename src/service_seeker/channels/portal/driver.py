@@ -1200,7 +1200,15 @@ class PortalChannelDriver(ChannelDriver):
         profile_stack = contextlib.AsyncExitStack()
         use_headless = bool(self._settings.webchat_headless)
         if (self._settings.case_attachments_dir or "").strip():
-            downloads_dir = Path(self._settings.case_attachments_dir).expanduser() / "portal"
+            safe_sub = (
+                "".join(
+                    ch if (ch.isalnum() or ch in "_-") else "_"
+                    for ch in session.brief.case_id.strip()
+                )
+                if session.brief.case_id.strip()
+                else "portal"
+            )
+            downloads_dir = Path(self._settings.case_attachments_dir).expanduser() / safe_sub
         elif self._settings.email_state_file:
             downloads_dir = Path(self._settings.email_state_file).expanduser().parent / "downloads"
         else:
@@ -1318,10 +1326,32 @@ class PortalChannelDriver(ChannelDriver):
                             facts.get("account_email")
                             or facts.get("email")
                             or facts.get("username")
-                            or self._settings.notify_email
-                            or self._settings.email_cc_address
                             or ""
                         ).strip()
+                        if not acct_email:
+                            # Only fall back to owner's personal email when caller_name is empty
+                            # or matches the owner's profile name (never leak on third-party calls).
+                            caller_norm = (session.brief.caller_name or "").strip().lower()
+                            owner_names: set[str] = set()
+                            if (self._settings.profile_path or "").strip():
+                                with contextlib.suppress(Exception):
+                                    from service_seeker.core.profile import load_profile
+
+                                    prof = load_profile(self._settings.profile_path)
+                                    pname = (
+                                        str(prof.get("personal", {}).get("full_name") or "")
+                                        .strip()
+                                        .lower()
+                                    )
+                                    if pname:
+                                        owner_names.add(pname)
+                                        owner_names.add(pname.split()[0])
+                            if not caller_norm or not owner_names or caller_norm in owner_names:
+                                acct_email = (
+                                    self._settings.notify_email
+                                    or self._settings.email_cc_address
+                                    or ""
+                                ).strip()
                         auto_logged_in = await try_saved_password_login(
                             page,
                             account_email=acct_email,
@@ -1591,6 +1621,13 @@ class PortalChannelDriver(ChannelDriver):
         if name == "save_page_pdf":
             import base64
 
+            payment_reason = await detect_payment_screen(page)
+            if payment_reason:
+                return (
+                    f"GUARDRAIL BLOCKED: Cannot save PDF while on a payment/card screen "
+                    f"({payment_reason}). Hand off for payment first."
+                )
+
             raw_hint = str(args.get("filename_hint") or "statement.pdf").strip()
             safe_name = "".join(
                 ch if (ch.isalnum() or ch in "._-") else "_" for ch in Path(raw_hint).name
@@ -1605,7 +1642,12 @@ class PortalChannelDriver(ChannelDriver):
                 else Path.home() / ".local" / "share" / "service-seeker" / "downloads"
             )
             target_dir.mkdir(parents=True, exist_ok=True)
-            dest = target_dir / f"{session.status.session_id}_{safe_name}"
+            base_stem = Path(safe_name).stem
+            dest = target_dir / f"{session.status.session_id}_{base_stem}.pdf"
+            suffix_idx = 1
+            while dest.exists():
+                dest = target_dir / f"{session.status.session_id}_{base_stem}_{suffix_idx}.pdf"
+                suffix_idx += 1
             cdp = None
             try:
                 cdp = await page.context.new_cdp_session(page)
@@ -1619,7 +1661,7 @@ class PortalChannelDriver(ChannelDriver):
                 pdf_bytes = base64.b64decode(pdf_res.get("data", ""))
                 if not pdf_bytes:
                     return "Error saving PDF: Chromium returned empty PDF payload."
-                fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as fh:
                     fh.write(pdf_bytes)
                 with contextlib.suppress(OSError):

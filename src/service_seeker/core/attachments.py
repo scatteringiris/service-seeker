@@ -7,8 +7,12 @@ saved under `case_attachments_dir` (forwarded email attachments, portal download
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
+import hmac
 import mimetypes
+import re
 import secrets
 import shutil
 import subprocess
@@ -24,51 +28,82 @@ _MAX_ACTIVE_TOKENS = 200
 
 
 class AttachmentTokenStore:
-    """In-memory store of short-lived, unguessable download tokens for case attachments."""
+    """Stateless HMAC-SHA256 signed download tokens (with per-process fallback secret).
 
-    def __init__(self, *, max_tokens: int = _MAX_ACTIVE_TOKENS) -> None:
+    When initialized with a shared `secret` (e.g. `mcp_oauth_passphrase` or `mcp_bearer_token`),
+    download tokens survive daemon restarts and work seamlessly across separate `stdio` and
+    HTTP MCP processes with zero shared memory.
+    """
+
+    def __init__(self, *, secret: str = "", max_tokens: int = _MAX_ACTIVE_TOKENS) -> None:
         self._max_tokens = max_tokens
-        self._tokens: dict[str, tuple[Path, float]] = {}
-
-    def _prune(self, now: float) -> None:
-        expired = [tok for tok, (_p, exp) in self._tokens.items() if exp <= now]
-        for tok in expired:
-            self._tokens.pop(tok, None)
-        if len(self._tokens) > self._max_tokens:
-            # Evict oldest-expiring entries first
-            by_exp = sorted(self._tokens.items(), key=lambda kv: kv[1][1])
-            for tok, _ in by_exp[: len(self._tokens) - self._max_tokens]:
-                self._tokens.pop(tok, None)
+        raw_secret = (secret or "").strip()
+        self._key = (
+            hashlib.sha256(f"ss-attach-v1:{raw_secret}".encode()).digest()
+            if raw_secret
+            else secrets.token_bytes(32)
+        )
 
     def issue_token(
-        self, file_path: Path, *, ttl_secs: float = _DEFAULT_TOKEN_TTL_SECS
+        self,
+        file_path: Path,
+        *,
+        case_attachments_dir: str = "",
+        ttl_secs: float = _DEFAULT_TOKEN_TTL_SECS,
     ) -> tuple[str, int]:
-        """Issue a random URL-safe download token valid for `ttl_secs` seconds."""
-        now = time.monotonic()
-        self._prune(now)
-        token = secrets.token_urlsafe(24)
-        self._tokens[token] = (file_path.resolve(), now + max(30.0, float(ttl_secs)))
-        return token, int(max(30.0, float(ttl_secs)))
+        """Issue a signed URL-safe download token valid for `ttl_secs` seconds."""
+        ttl_int = int(max(30.0, float(ttl_secs)))
+        exp = int(time.time()) + ttl_int
+        resolved = file_path.resolve()
+        if (case_attachments_dir or "").strip():
+            root = Path(case_attachments_dir).expanduser().resolve()
+            rel = str(resolved.relative_to(root))
+        else:
+            rel = str(resolved)
+        payload = f"{exp}:{rel}".encode()
+        payload_b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+        sig = hmac.new(self._key, payload_b64.encode("ascii"), hashlib.sha256).digest()[:18]
+        sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+        return f"{payload_b64}.{sig_b64}", ttl_int
 
     def resolve_token(self, token: str, *, case_attachments_dir: str) -> Path | None:
-        """Resolve a valid, non-expired token back to a verified path inside `case_attachments_dir`."""
+        """Verify HMAC signature & expiry and resolve back to a path inside `case_attachments_dir`."""
         cleaned = (token or "").strip()
-        if not cleaned:
+        if not cleaned or "." not in cleaned:
             return None
-        now = time.monotonic()
-        self._prune(now)
-        entry = self._tokens.get(cleaned)
-        if entry is None:
-            return None
-        path, exp = entry
-        if exp <= now:
-            self._tokens.pop(cleaned, None)
+        payload_b64, sig_b64 = cleaned.split(".", 1)
+        expected_sig = hmac.new(self._key, payload_b64.encode("ascii"), hashlib.sha256).digest()[
+            :18
+        ]
+        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(sig_b64, expected_b64):
             return None
         try:
-            return resolve_safe_case_attachment(str(path), case_attachments_dir)
-        except SafetyError:
-            self._tokens.pop(cleaned, None)
+            pad = "=" * (-len(payload_b64) % 4)
+            decoded = base64.urlsafe_b64decode(payload_b64 + pad).decode("utf-8")
+            exp_str, rel_path = decoded.split(":", 1)
+            exp = int(exp_str)
+        except Exception:
             return None
+        if exp <= int(time.time()):
+            return None
+        try:
+            return resolve_safe_case_attachment(rel_path, case_attachments_dir)
+        except SafetyError:
+            return None
+
+
+def fence_untrusted_attachment_text(text: str) -> str:
+    """Wrap extracted attachment text in an untrusted fence safe for MCP/LLM consumption."""
+    if not text:
+        return ""
+    safe = re.sub(
+        r"</untrusted_attachment_text>",
+        r"<\/untrusted_attachment_text>",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return f"<untrusted_attachment_text>\n{safe}\n</untrusted_attachment_text>"
 
 
 def resolve_safe_case_attachment(path_or_name: str, case_attachments_dir: str) -> Path:

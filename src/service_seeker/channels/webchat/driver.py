@@ -350,7 +350,6 @@ class WebchatChannelDriver(ChannelDriver):
 
         max_hold_secs = max(60.0, float(session.brief.max_hold_minutes) * 60.0)
         loop = asyncio.get_running_loop()
-        session_deadline = loop.time() + max_hold_secs
 
         try:
             if self._settings.webchat_user_data_dir:
@@ -360,6 +359,8 @@ class WebchatChannelDriver(ChannelDriver):
                 acquired_user_data_dir = await profile_stack.enter_async_context(
                     acquire_browser_profile(resolved_dir, session, runtime.stop_event)
                 )
+            # Start deadline AFTER acquiring the browser profile lock so queue wait doesn't eat session time
+            session_deadline = loop.time() + max_hold_secs
 
             launch_kwargs: dict[str, Any] = {"headless": self._settings.webchat_headless}
             if not self._settings.webchat_headless:

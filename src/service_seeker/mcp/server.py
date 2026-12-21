@@ -1,5 +1,6 @@
 """MCP Server exposing autonomous customer service session tools."""
 
+import asyncio
 import json
 from typing import Any, Literal
 
@@ -21,6 +22,7 @@ from service_seeker.config import Settings, get_settings
 from service_seeker.core.attachments import (
     AttachmentTokenStore,
     extract_attachment_text,
+    fence_untrusted_attachment_text,
     list_safe_case_attachments,
     resolve_safe_case_attachment,
 )
@@ -1046,7 +1048,9 @@ def create_mcp_server(
         except Exception as exc:
             raise ToolError(f"Failed creating Google Calendar event: {exc}") from exc
 
-    resolved_attachment_tokens = attachment_token_store or AttachmentTokenStore()
+    resolved_attachment_tokens = attachment_token_store or AttachmentTokenStore(
+        secret=resolved_settings.mcp_oauth_passphrase or resolved_settings.mcp_bearer_token,
+    )
 
     @mcp.tool(
         name="list_case_attachments",
@@ -1098,8 +1102,11 @@ def create_mcp_server(
         download_url = ""
         expires_in = 0
         pub_base = (resolved_settings.public_base_url or "").strip().rstrip("/")
-        if pub_base.startswith(("https://", "http://")):
-            tok, expires_in = resolved_attachment_tokens.issue_token(resolved_path)
+        if pub_base.startswith(("https://", "http://")) and "example.com" not in pub_base.lower():
+            tok, expires_in = resolved_attachment_tokens.issue_token(
+                resolved_path,
+                case_attachments_dir=resolved_settings.case_attachments_dir,
+            )
             download_url = f"{pub_base}/attachments/{tok}/{quote(resolved_path.name)}"
 
         result: dict[str, Any] = {
@@ -1111,16 +1118,16 @@ def create_mcp_server(
             "download_url_expires_in_secs": expires_in,
         }
         if include_text:
-            result["extracted_text"] = extract_attachment_text(resolved_path)
+            raw_text = await asyncio.to_thread(extract_attachment_text, resolved_path)
+            result["extracted_text"] = fence_untrusted_attachment_text(raw_text)
         if include_base64:
             if st.st_size > 2_000_000:
                 result["base64_omitted_reason"] = (
                     "File exceeds 2 MB inline base64 limit; use download_url."
                 )
             else:
-                result["content_base64"] = base64.b64encode(resolved_path.read_bytes()).decode(
-                    "ascii"
-                )
+                raw_bytes = await asyncio.to_thread(resolved_path.read_bytes)
+                result["content_base64"] = base64.b64encode(raw_bytes).decode("ascii")
         return result
 
     return mcp
