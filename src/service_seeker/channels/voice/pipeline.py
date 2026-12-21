@@ -2247,7 +2247,7 @@ async def run_voice_pipeline(
                 ),
             ),
         )
-        initial_llm._sync_registered_tool_handlers(tools)
+        initial_llm._sync_registered_tool_handlers(live_tools)
         logger.info(
             f"[Voice] Using OpenAI Live full-duplex engine: model={resolved_voice_model!r} "
             f"delegation={settings.openai_live_delegation_model!r} voice={settings.openai_realtime_voice!r}"
