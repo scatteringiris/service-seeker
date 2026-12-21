@@ -1568,17 +1568,8 @@ class SipCallSession:
         return next_tick
 
     async def _queue_to_rtp_loop(self) -> None:
-        """Send 20ms-paced PCMU RTP packets and RFC 2833 DTMF packets to the remote SIP SBC.
-
-        Uses a 120ms (6-frame) playout jitter cushion on speech onset so 1x real-time
-        streams like `gpt-live-1.2` (200ms WebSocket frames) absorb trans-Pacific network
-        jitter without audible mid-sentence dropouts.
-        """
+        """Send 20ms-paced PCMU RTP packets and RFC 2833 DTMF packets to the remote SIP SBC."""
         next_tick = time.monotonic()
-        jitter_target_frames = 6  # 120ms @ 20ms/frame
-        playing_burst = False
-        priming_ticks = 0
-        silent_ticks = 0
 
         while not self._stop_event.is_set():
             if self._rtp_transport is None or self._remote_rtp_addr is None:
@@ -1643,28 +1634,7 @@ class SipCallSession:
                         next_tick = await self._pace_next_tick(next_tick)
                 continue
 
-            if not self._outbound_audio:
-                silent_ticks += 1
-                if silent_ticks >= 10:  # 200ms of silence -> re-prime on next speech burst
-                    playing_burst = False
-                    priming_ticks = 0
-                payload = _ULAW_SILENCE_20MS
-            elif not playing_burst:
-                if (
-                    len(self._outbound_audio) >= jitter_target_frames
-                    or priming_ticks >= jitter_target_frames
-                ):
-                    playing_burst = True
-                    priming_ticks = 0
-                    silent_ticks = 0
-                    payload = self._outbound_audio.popleft()
-                else:
-                    priming_ticks += 1
-                    payload = _ULAW_SILENCE_20MS
-            else:
-                silent_ticks = 0
-                payload = self._outbound_audio.popleft()
-
+            payload = self._outbound_audio.popleft() if self._outbound_audio else _ULAW_SILENCE_20MS
             pkt = build_rtp_packet(
                 payload_type=0,
                 seq=self._rtp_seq,

@@ -27,6 +27,7 @@ from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnal
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
+    CancelFrame,
     EndFrame,
     Frame,
     FunctionCallResultProperties,
@@ -38,6 +39,7 @@ from pipecat.frames.frames import (
     OutputDTMFUrgentFrame,
     StartFrame,
     TTSAudioRawFrame,
+    TTSStoppedFrame,
     VADParamsUpdateFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
@@ -533,6 +535,104 @@ def _write_recorder_files(
         session.status.recording_path = str(wav_path)
         session.record_action("call_recorded", str(wav_path))
     return wav_path
+
+
+class _OutputJitterBufferProcessor(FrameProcessor):
+    """Non-blocking onset jitter cushion for 1x real-time S2S audio (e.g. `gpt-live-1.2`).
+
+    Delays the start of each new speech burst by `delay_ms` (default 120 ms) while
+    continuing to buffer incoming frames non-blockingly, building a wall-clock playout
+    cushion before `transport.output()` and `_AudioTapProcessor` so trans-Pacific
+    WebSocket jitter (~80-120 ms) does not cause audible mid-sentence dropouts on
+    Twilio inbound, Twilio outbound, or Local SIP outbound calls.
+    """
+
+    def __init__(
+        self,
+        *,
+        delay_ms: float = 120.0,
+        burst_reset_gap_secs: float = 0.35,
+    ) -> None:
+        super().__init__()
+        self._delay_secs = max(0.0, delay_ms / 1000.0)
+        self._burst_reset_gap_secs = burst_reset_gap_secs
+        self._pending: list[tuple[Frame, FrameDirection]] = []
+        self._priming = False
+        self._playing = False
+        self._last_audio_at = 0.0
+        self._flush_task: asyncio.Task[None] | None = None
+
+    def _cancel_flush_task(self) -> None:
+        if self._flush_task is not None and not self._flush_task.done():
+            self._flush_task.cancel()
+        self._flush_task = None
+
+    async def _flush_pending(self) -> None:
+        if not self._pending:
+            return
+        batch = list(self._pending)
+        self._pending.clear()
+        for f, d in batch:
+            await self.push_frame(f, d)
+
+    async def _flush_after_delay(self) -> None:
+        try:
+            await asyncio.sleep(self._delay_secs)
+            self._priming = False
+            self._playing = True
+            await self._flush_pending()
+        except asyncio.CancelledError:
+            pass
+
+    async def cleanup(self) -> None:
+        self._cancel_flush_task()
+        self._pending.clear()
+        await super().cleanup()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, (InterruptionFrame, CancelFrame)):
+            self._cancel_flush_task()
+            self._pending.clear()
+            self._priming = False
+            self._playing = False
+            await self.push_frame(frame, direction)
+            return
+
+        if isinstance(frame, (TTSStoppedFrame, EndFrame)):
+            self._cancel_flush_task()
+            self._priming = False
+            self._playing = False
+            await self._flush_pending()
+            await self.push_frame(frame, direction)
+            return
+
+        if (
+            self._delay_secs > 0.0
+            and direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, (TTSAudioRawFrame, OutputAudioRawFrame))
+        ):
+            now = time.monotonic()
+            if (
+                self._playing
+                and self._last_audio_at > 0.0
+                and (now - self._last_audio_at) >= self._burst_reset_gap_secs
+            ):
+                self._playing = False
+            self._last_audio_at = now
+
+            if self._playing:
+                await self.push_frame(frame, direction)
+                return
+
+            self._pending.append((frame, direction))
+            if not self._priming:
+                self._priming = True
+                self._flush_task = asyncio.create_task(self._flush_after_delay())
+            return
+
+        await self.push_frame(frame, direction)
 
 
 class _VoiceOutputGateProcessor(FrameProcessor):
@@ -2596,6 +2696,7 @@ async def run_voice_pipeline(
             *([live_input_gate] if live_input_gate is not None else []),
             llm_switcher,
             output_gate,
+            _OutputJitterBufferProcessor(delay_ms=120.0),
         ]
     )
     if recorder is not None:

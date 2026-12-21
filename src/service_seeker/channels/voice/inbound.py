@@ -385,7 +385,10 @@ async def run_inbound_voice_pipeline(
         FastAPIWebsocketTransport,
     )
 
-    from service_seeker.channels.voice.pipeline import _wait_for_realtime_ready
+    from service_seeker.channels.voice.pipeline import (
+        _OutputJitterBufferProcessor,
+        _wait_for_realtime_ready,
+    )
 
     active_tasks = build_safe_active_tasks_summary(session_manager)
     owner_first, asst_first = _resolve_owner_and_assistant_names(settings)
@@ -546,7 +549,15 @@ async def run_inbound_voice_pipeline(
     processors: list[FrameProcessor] = [transport.input()]
     if recorder is not None:
         processors.append(_AudioTapProcessor(recorder, side="remote"))
-    processors.extend([context_agg.user(), user_observer, realtime_llm, observer])
+    processors.extend(
+        [
+            context_agg.user(),
+            user_observer,
+            realtime_llm,
+            observer,
+            _OutputJitterBufferProcessor(delay_ms=120.0),
+        ]
+    )
     if recorder is not None:
         processors.append(_AudioTapProcessor(recorder, side="agent"))
     processors.extend([transport.output(), context_agg.assistant()])

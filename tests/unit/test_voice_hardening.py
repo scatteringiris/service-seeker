@@ -993,3 +993,64 @@ class TestRealtimeSessionRefresh:
         assert not await _classify_sms_booking_confirmation(
             "What is the gate code?", "Coastal Plumbing", settings
         )
+
+    @pytest.mark.asyncio
+    async def test_output_jitter_buffer_delays_onset_flushes_on_stop_and_clears_on_interrupt(
+        self,
+    ) -> None:
+        from pipecat.clocks.system_clock import SystemClock
+        from pipecat.frames.frames import (
+            InterruptionFrame,
+            TTSAudioRawFrame,
+            TTSStoppedFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+        from pipecat.utils.asyncio.task_manager import TaskManager, TaskManagerParams
+
+        from service_seeker.channels.voice.pipeline import _OutputJitterBufferProcessor
+
+        jb = _OutputJitterBufferProcessor(delay_ms=60.0)
+        tm = TaskManager()
+        tm.setup(TaskManagerParams(loop=asyncio.get_running_loop()))
+        await jb.setup(
+            FrameProcessorSetup(clock=SystemClock(), task_manager=tm, pipeline_worker=None)  # type: ignore[arg-type]
+        )
+        pushed: list[object] = []
+
+        async def _capture(
+            frame: object, direction: FrameDirection = FrameDirection.DOWNSTREAM
+        ) -> None:
+            pushed.append(frame)
+
+        jb.push_frame = _capture  # type: ignore[method-assign]
+        f1 = TTSAudioRawFrame(audio=b"\x01\x02" * 80, sample_rate=8000, num_channels=1)
+        f2 = TTSAudioRawFrame(audio=b"\x03\x04" * 80, sample_rate=8000, num_channels=1)
+        f3 = TTSAudioRawFrame(audio=b"\x05\x06" * 80, sample_rate=8000, num_channels=1)
+
+        # 1. Speech onset buffers non-blockingly for delay_ms, then flushes in order
+        await jb.process_frame(f1, FrameDirection.DOWNSTREAM)
+        await jb.process_frame(f2, FrameDirection.DOWNSTREAM)
+        assert pushed == []
+        await asyncio.sleep(0.09)
+        assert pushed == [f1, f2]
+
+        # 2. Subsequent frames during active burst pass through immediately
+        await jb.process_frame(f3, FrameDirection.DOWNSTREAM)
+        assert pushed == [f1, f2, f3]
+
+        # 3. TTSStoppedFrame resets burst and flushes short buffered utterances immediately
+        pushed.clear()
+        await jb.process_frame(TTSStoppedFrame(), FrameDirection.DOWNSTREAM)
+        pushed.clear()
+        await jb.process_frame(f1, FrameDirection.DOWNSTREAM)
+        assert pushed == []
+        await jb.process_frame(TTSStoppedFrame(), FrameDirection.DOWNSTREAM)
+        assert len(pushed) == 2 and pushed[0] is f1
+
+        # 4. InterruptionFrame discards buffered frames without playing them
+        pushed.clear()
+        await jb.process_frame(f2, FrameDirection.DOWNSTREAM)
+        assert pushed == []
+        await jb.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await asyncio.sleep(0.09)
+        assert len(pushed) == 1 and isinstance(pushed[0], InterruptionFrame)
