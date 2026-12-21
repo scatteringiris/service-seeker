@@ -397,6 +397,17 @@ def test_sdp_supports_pcmu() -> None:
     assert sdp_supports_pcmu("v=0\r\nm=audio 24500 RTP/AVP 8 101\r\n") is False
 
 
+def test_extract_via_nat_address_parses_received_and_rport() -> None:
+    from service_seeker.channels.voice.sip_bridge import extract_via_nat_address
+
+    via = "SIP/2.0/UDP 192.168.1.42:34796;branch=z9hG4bKabc;received=203.0.113.55;rport=41234"
+    assert extract_via_nat_address(via) == ("203.0.113.55", 41234)
+
+    # Reject invalid IP / out-of-range port
+    bad = "SIP/2.0/UDP 192.168.1.42:34796;received=999.999.1.1;rport=99999"
+    assert extract_via_nat_address(bad) == ("", 0)
+
+
 @pytest.mark.asyncio
 async def test_sip_call_session_udp_lifecycle_ignores_spoof_and_sends_bye() -> None:
     import asyncio

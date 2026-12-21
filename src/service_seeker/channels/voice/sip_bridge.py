@@ -629,6 +629,28 @@ class InProcessWebSocketPair:
         self.client = InProcessClientWebSocket(c2s=c2s, s2c=s2c)
 
 
+def extract_via_nat_address(via_header: str) -> tuple[str, int]:
+    """Parse RFC 3581 `received=<ip>` and `rport=<port>` NAT mapping from a SIP Via header."""
+    ip_str = ""
+    port = 0
+    m_ip = re.search(r";\s*received=([0-9a-fA-F:.]+)", via_header or "", re.IGNORECASE)
+    if m_ip:
+        cand = m_ip.group(1).strip()
+        try:
+            ip_str = str(ipaddress.ip_address(cand))
+        except ValueError:
+            ip_str = ""
+    m_port = re.search(r";\s*rport=(\d+)", via_header or "", re.IGNORECASE)
+    if m_port:
+        try:
+            cand_port = int(m_port.group(1))
+            if 1 <= cand_port <= 65535:
+                port = cand_port
+        except ValueError:
+            port = 0
+    return ip_str, port
+
+
 def apply_sip_call_status(session: ManagedSession, call_status: str, detail: str = "") -> None:
     """Apply a SIP call lifecycle status update to a ManagedSession."""
     normalized_status = call_status.lower()
@@ -711,6 +733,8 @@ class SipCallSession:
         self._cseq = 1
         self._invite_cseq = 1
         self._local_ip = ""
+        self._public_sip_ip = ""
+        self._public_sip_port = 0
         self._remote_sip_ip = ""
         self._allowed_sip_ips: set[str] = set()
         self._dialog_dest: tuple[str, int] | None = None
@@ -776,8 +800,27 @@ class SipCallSession:
             return f"{base};tag={self._to_tag}"
         return base
 
+    def _learn_nat_contact(self, via_header: str) -> None:
+        """Update advertised Contact IP:port from SBC Via received=/rport= parameters."""
+        pub_ip, pub_port = extract_via_nat_address(via_header)
+        changed = False
+        if pub_ip and pub_ip != self._public_sip_ip:
+            self._public_sip_ip = pub_ip
+            changed = True
+        if pub_port and pub_port != self._public_sip_port:
+            self._public_sip_port = pub_port
+            changed = True
+        if changed:
+            logger.info(
+                f"[SIP {self.session_id}] Learned NAT Contact "
+                f"{self._public_sip_ip or self._local_ip}:"
+                f"{self._public_sip_port or self._local_sip_port} from Via"
+            )
+
     def _contact_header(self) -> str:
-        return f"<sip:{self._settings.sip_username}@{self._local_ip}:{self._local_sip_port}>"
+        ip = self._public_sip_ip or self._local_ip
+        port = self._public_sip_port or self._local_sip_port
+        return f"<sip:{self._settings.sip_username}@{ip}:{port}>"
 
     def _send_sip(self, raw_text: str, dest: tuple[str, int] | None = None) -> None:
         if self._sip_transport is None:
@@ -1331,6 +1374,7 @@ class SipCallSession:
 
                 if code in (401, 407) and resp_method == "INVITE" and auth_attempts < 2:
                     auth_attempts += 1
+                    self._learn_nat_contact(msg.header("via"))
                     # Send ACK for the 401/407 using the same branch and CSeq
                     ack_pkt = self._build_ack(
                         cseq=self._cseq,
