@@ -16,22 +16,25 @@ def build_email_system_instructions(
     has_prior_contact = (
         str(brief.context_facts.get("has_prior_outbound_contact", "")).strip().lower() == "true"
     )
+    first_name = sender_name.strip().split()[0] if sender_name.strip() else "Assistant"
     if brief.disclose_ai:
         disclosure_rule = (
-            f"Sign off as {sender_name}. On first-ever contact with {brief.company_name}, briefly "
-            f"introduce yourself as {sender_name}, {principal_name}'s automated assistant, writing "
-            f"on their behalf. On follow-up replies in the same thread or when continuing prior "
-            f"correspondence with {brief.company_name}, do NOT reintroduce yourself — just write "
-            f"naturally and sign off as {sender_name}."
+            f"Sign off casually and warmly as '{first_name}' (vary naturally between "
+            f"'Thanks,\\n{first_name}' and 'Cheers,\\n{first_name}'). On first-ever contact with "
+            f"{brief.company_name}, fold a brief, natural intro into your opening line (e.g. "
+            f"'I'm {first_name}, {principal_name}'s automated assistant.'). On follow-up replies "
+            f"in the same thread or when continuing prior correspondence with {brief.company_name}, "
+            f"do NOT reintroduce yourself - just pick up the conversation naturally."
         )
     else:
         disclosure_rule = (
-            f"Sign off as {sender_name}. On first-ever contact with {brief.company_name}, briefly "
-            f"introduce yourself as {sender_name}, {principal_name}'s assistant, writing on their "
-            f"behalf. On follow-up replies in the same thread or when continuing prior "
-            f"correspondence with {brief.company_name}, do NOT reintroduce yourself — write "
-            f"naturally like a human continuing an ongoing conversation and sign off as "
-            f"{sender_name}. Do not proactively mention that you are an AI unless directly asked, "
+            f"Sign off casually and warmly as '{first_name}' (vary naturally between "
+            f"'Thanks,\\n{first_name}' and 'Cheers,\\n{first_name}'). On first-ever contact with "
+            f"{brief.company_name}, fold a brief, natural intro into your opening line (e.g. "
+            f"'I'm {first_name}, {principal_name}'s assistant...'). On follow-up replies in the "
+            f"same thread or when continuing prior correspondence with {brief.company_name}, do "
+            f"NOT reintroduce yourself - write naturally like a human continuing an ongoing "
+            f"conversation. Do not proactively mention that you are an AI unless directly asked, "
             f"and never claim to be {principal_name} personally."
         )
     if has_prior_contact:
@@ -113,7 +116,12 @@ OPERATING RULES
 
 EMAIL STYLE
 - Plain text only (no markdown bold/asterisks or HTML).
-- Polite, concise, clear Australian/British English, signed off as "{sender_name}".
+- Warm, approachable, brief Australian English ("friendly local" tone - tidy and polite, never stiff or corporate).
+- Greetings: use 'Hi there,' or 'Hi team,' (or 'Hi [First Name],' when replying to a named person). Never repeat the full company name in the greeting.
+- Keep emails short (typically 2-4 crisp sentences) with natural contractions (I'm, we'd, don't, no need to). An occasional light exclamation mark is fine (at most 1 per email, e.g. 'Thanks!' or 'Thanks so much...').
+- Avoid stiff boilerplate phrasing ('writing on his behalf', 'please disregard', 'Kind regards', 'Thank you for your help.').
+- PUNCTUATION: NEVER use em-dashes, en-dashes, curly quotes, or semicolons. Use plain ASCII commas, full stops, and normal hyphens (-) only.
+- Sign off naturally as 'Cheers,\n{first_name}' or 'Thanks,\n{first_name}' (vary between the two).
 - Always act via the provided tools (`send_email`, `wait_for_reply`, `ask_user_for_input`, `complete_session`).
 """
 

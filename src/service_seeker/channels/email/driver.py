@@ -49,6 +49,7 @@ from service_seeker.core.safety import (
     resolve_allowed_attachments,
     validate_attachment_paths,
 )
+from service_seeker.core.text_style import sanitize_written_text
 
 if TYPE_CHECKING:
     from service_seeker.core.session_manager import ManagedSession, SessionManager
@@ -747,8 +748,8 @@ class EmailChannelDriver(ChannelDriver):
         args: dict[str, Any],
     ) -> tuple[str, bool]:
         if name == "send_email":
-            subject = str(args.get("subject") or "").strip()
-            body = str(args.get("body") or "").strip()
+            subject = sanitize_written_text(str(args.get("subject") or "").strip())
+            body = sanitize_written_text(str(args.get("body") or "").strip())
             if not body:
                 return "Error: empty email body.", False
 

@@ -56,6 +56,7 @@ from service_seeker.core.safety import (
     validate_attachment_paths,
     validate_https_url,
 )
+from service_seeker.core.text_style import sanitize_written_text
 
 if TYPE_CHECKING:
     from service_seeker.core.session_manager import ManagedSession
@@ -1079,6 +1080,7 @@ class WebchatChannelDriver(ChannelDriver):
                     and not acted_in_turn
                     and session.status.state != SessionState.WAITING_IN_QUEUE
                 ):
+                    plain = sanitize_written_text(plain)
                     try:
                         await send_message_in_surface(surface, plain)
                         session.add_transcript("agent", plain)
@@ -1122,7 +1124,7 @@ class WebchatChannelDriver(ChannelDriver):
     ) -> tuple[str, bool]:
         """Execute a single webchat tool call and return `(result_text, should_stop_turn)`."""
         if name == "send_chat_message":
-            text = str(args.get("text", "")).strip()
+            text = sanitize_written_text(str(args.get("text", "")).strip())
             if not text:
                 return "Error: empty message text.", False
             try:

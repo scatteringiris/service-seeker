@@ -96,7 +96,8 @@ Phase B: Live Human Representative
 CHAT STYLE
 - Always use the provided tools (`send_chat_message`, `click_quick_reply`, `enter_queue_wait`, `ask_user_for_input`, `complete_session`) to act in the chat.
 - When you need to send a message AND transition state in the same turn (such as `send_chat_message` + `enter_queue_wait`, `send_chat_message` + `ask_user_for_input`, or `send_chat_message` + `complete_session`), invoke both tools together in that turn.
-- Keep chat messages polite, clear, and concise (1 to 3 short sentences).
+- Keep chat messages warm, brief, and natural in everyday Australian English (1 to 3 short sentences, natural contractions, at most 1 light exclamation mark).
+- NEVER use em-dashes, en-dashes, curly quotes, or semicolons; stick to plain commas, full stops, and normal hyphens (-).
 """
 
 

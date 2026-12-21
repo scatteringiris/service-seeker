@@ -19,6 +19,7 @@ from service_seeker.channels.base import ChannelDriver
 from service_seeker.config import Settings, get_settings
 from service_seeker.core.models import TERMINAL_STATES, ChannelType, SessionState
 from service_seeker.core.safety import validate_voice_target
+from service_seeker.core.text_style import sanitize_written_text
 
 if TYPE_CHECKING:
     from service_seeker.core.session_manager import ManagedSession
@@ -64,7 +65,8 @@ class SmsChannelDriver(ChannelDriver):
 
     def _build_initial_sms(self, session: ManagedSession) -> str:
         brief = session.brief
-        assistant = (self._settings.assistant_name or "an assistant").strip()
+        raw_assistant = (self._settings.assistant_name or "an assistant").strip()
+        assistant = raw_assistant.split()[0] if raw_assistant else "Assistant"
         caller = brief.caller_name or "my client"
         avail = brief.context_facts.get("availability", "").strip()
         suburb = brief.context_facts.get("suburb", "").strip()
@@ -72,20 +74,18 @@ class SmsChannelDriver(ChannelDriver):
             str(brief.context_facts.get("has_prior_outbound_contact", "")).strip().lower() == "true"
         )
         if has_prior_contact:
-            intro = f"Hi {brief.company_name}, following up for {caller} -"
+            intro = f"Hi there, following up for {caller} -"
         elif brief.disclose_ai:
-            intro = f"Hi {brief.company_name}, I'm {assistant}, an AI assistant for {caller}."
+            intro = f"Hi there, I'm {assistant}, {caller}'s automated assistant."
         else:
-            intro = f"Hi {brief.company_name}, I'm {assistant} assisting {caller}."
+            intro = f"Hi there, I'm {assistant} helping {caller}."
         parts = [intro, brief.resolution_goal.strip()]
         if suburb:
             parts.append(f"Location: {suburb}.")
         if avail:
             parts.append(f"Availability: {avail}.")
-        parts.append(
-            "Could you please let us know your availability & estimate? (Reply STOP to opt out.)"
-        )
-        return " ".join(parts)[:450]
+        parts.append("Any chance you could share a rough quote and your next availability? Thanks!")
+        return sanitize_written_text(" ".join(parts))[:450]
 
     def _send_twilio_sms_sync(self, to_e164: str, body: str) -> str:
         if not self._settings.twilio_phone_number:
@@ -116,9 +116,10 @@ class SmsChannelDriver(ChannelDriver):
             safe_mode=self._settings.safe_mode,
             allowed_numbers=self._settings.safe_mode_allowed_numbers,
         )
-        body = session.brief.context_facts.get(
-            "initial_sms_body", ""
-        ).strip() or self._build_initial_sms(session)
+        body = sanitize_written_text(
+            session.brief.context_facts.get("initial_sms_body", "").strip()
+            or self._build_initial_sms(session)
+        )
         self._check_and_record_daily_limit(to_e164)
         session.set_state(SessionState.CONNECTING, detail=f"Sending SMS to {to_e164}")
         sid = await asyncio.to_thread(self._send_twilio_sms_sync, to_e164, body)
@@ -179,7 +180,7 @@ class SmsChannelDriver(ChannelDriver):
             session.driver_context["sms_awaiting_payment"] = False
             session.driver_context["sms_booking_confirmed"] = True
         else:
-            body = raw_instr[:450]
+            body = sanitize_written_text(raw_instr)[:450]
         self._check_and_record_daily_limit(to_e164)
         sid = await asyncio.to_thread(self._send_twilio_sms_sync, to_e164, body)
         session.driver_context["sms_sent_count"] = sent_count + 1
