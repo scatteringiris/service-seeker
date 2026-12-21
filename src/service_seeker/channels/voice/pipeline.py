@@ -154,7 +154,8 @@ _FAREWELL_RE = re.compile(
 _SHORT_CLOSING_RE = re.compile(
     r"\b(?:goodbye|bye|bye[- ]bye|you'?re welcome|no worries|no problem|my pleasure|"
     r"have a (?:great|good|wonderful|lovely|nice) (?:day|one|rest of your day|weekend)|"
-    r"take care|thank you|thanks|cheers|all good|anytime)\b",
+    r"take care|thank you|thanks|cheers|all good|anytime|"
+    r"okay|ok|alright|all right|sure|yep|yeah|sounds good|see ya|see you|talk soon|later|ta)\b",
     re.IGNORECASE,
 )
 

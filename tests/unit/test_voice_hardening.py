@@ -1054,3 +1054,12 @@ class TestRealtimeSessionRefresh:
         await jb.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
         await asyncio.sleep(0.09)
         assert len(pushed) == 1 and isinstance(pushed[0], InterruptionFrame)
+
+    def test_short_closing_matches_brief_acknowledgments_but_not_continuations(self) -> None:
+        from service_seeker.channels.voice.pipeline import _is_short_closing
+
+        assert _is_short_closing("Okay")
+        assert _is_short_closing("Alright, see ya.")
+        assert _is_short_closing("Sure, thanks!")
+        assert not _is_short_closing("Okay, wait one second.")
+        assert not _is_short_closing("Sure, can I confirm your postcode?")
