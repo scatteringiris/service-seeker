@@ -677,3 +677,243 @@ async def test_rtp_to_ws_loop_emits_comfort_silence_during_gap_after_initial_aud
     call_empty._stop_event.set()
     await asyncio.wait_for(empty_task, timeout=1.5)
     assert ws_empty.messages == []
+
+
+@pytest.mark.asyncio
+async def test_sip_keepalive_and_options_481_terminates_call() -> None:
+    """Answered SIP call sends CRLF NAT keepalives and hangs up if OPTIONS probe gets 481."""
+    import asyncio
+    import socket
+
+    sbc_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sbc_sock.bind(("127.0.0.1", 0))
+    sbc_sock.setblocking(False)
+    sbc_port = sbc_sock.getsockname()[1]
+
+    settings = Settings(
+        sip_registrar="127.0.0.1",
+        sip_port=sbc_port,
+        sip_username="testuser",
+        sip_password="secret",
+    )
+    statuses: list[dict[str, object]] = []
+
+    async def _on_status(payload: dict[str, object]) -> None:
+        statuses.append(payload)
+
+    call = SipCallSession(
+        session_id="sip_opt_481",
+        target="+61285038000",
+        call_sid="SIP_OPT_481",
+        settings=settings,
+        status_callback=_on_status,
+        ring_timeout_secs=2.0,
+    )
+    # Speed up timers for unit test and skip real WS connection
+    call.SIP_KEEPALIVE_INTERVAL_SECS = 0.04
+    call.RTP_INACTIVITY_PROBE_SECS = 0.12
+    call.RTP_LIVENESS_TIMEOUT_SECS = 0.2
+    call._start_media_bridge = lambda: None  # type: ignore[method-assign]
+
+    loop = asyncio.get_running_loop()
+    saw_keepalive = False
+    saw_options = False
+
+    async def _mock_sbc() -> None:
+        nonlocal saw_keepalive, saw_options
+        raw1, client_addr = await loop.sock_recvfrom(sbc_sock, 4096)
+        inv = parse_sip_message(raw1)
+        call_id = inv.header("call-id")
+        sdp = (
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\n"
+            "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+        )
+        ok_200 = (
+            "SIP/2.0 200 OK\r\n"
+            f"Via: {inv.header('via')}\r\n"
+            f"From: {inv.header('from')}\r\n"
+            "To: <sip:0285038000@127.0.0.1>;tag=srv1\r\n"
+            f"Call-ID: {call_id}\r\n"
+            f"CSeq: {inv.header('cseq')}\r\n"
+            f"Contact: <sip:0285038000@127.0.0.1:{sbc_port}>\r\n"
+            "Content-Type: application/sdp\r\n"
+            f"Content-Length: {len(sdp)}\r\n\r\n{sdp}"
+        ).encode()
+        await loop.sock_sendto(sbc_sock, ok_200, client_addr)
+
+        # Expect ACK, then CRLF keepalive(s), then OPTIONS
+        for _ in range(10):
+            raw, addr = await loop.sock_recvfrom(sbc_sock, 4096)
+            if raw == b"\r\n\r\n":
+                saw_keepalive = True
+                # Echo CRLF pong back to verify client ignores it cleanly
+                await loop.sock_sendto(sbc_sock, b"\r\n", addr)
+                continue
+            msg = parse_sip_message(raw)
+            if msg.method == "ACK":
+                continue
+            if msg.method == "OPTIONS":
+                saw_options = True
+                resp_481 = (
+                    "SIP/2.0 481 Call/Transaction Does Not Exist\r\n"
+                    f"Via: {msg.header('via')}\r\n"
+                    f"From: {msg.header('from')}\r\n"
+                    f"To: {msg.header('to')}\r\n"
+                    f"Call-ID: {call_id}\r\n"
+                    f"CSeq: {msg.header('cseq')}\r\n"
+                    "Content-Length: 0\r\n\r\n"
+                ).encode()
+                await loop.sock_sendto(sbc_sock, resp_481, addr)
+                return
+
+    try:
+        sbc_task = asyncio.create_task(_mock_sbc())
+        call_task = asyncio.create_task(call.run())
+        await asyncio.wait_for(asyncio.gather(sbc_task, call_task), timeout=3.0)
+        assert saw_keepalive is True
+        assert saw_options is True
+        assert any(
+            s.get("status") == "completed" and "481" in str(s.get("detail", "")) for s in statuses
+        )
+    finally:
+        sbc_sock.close()
+
+
+@pytest.mark.asyncio
+async def test_sip_options_200_ok_keeps_alive_then_timeout_terminates() -> None:
+    """200 OK to in-dialog OPTIONS keeps the call alive; subsequent unanswered probe hangs up."""
+    import asyncio
+    import socket
+
+    sbc_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sbc_sock.bind(("127.0.0.1", 0))
+    sbc_sock.setblocking(False)
+    sbc_port = sbc_sock.getsockname()[1]
+
+    settings = Settings(
+        sip_registrar="127.0.0.1",
+        sip_port=sbc_port,
+        sip_username="testuser",
+        sip_password="secret",
+    )
+    statuses: list[dict[str, object]] = []
+
+    async def _on_status(payload: dict[str, object]) -> None:
+        statuses.append(payload)
+
+    call = SipCallSession(
+        session_id="sip_opt_to",
+        target="+61285038000",
+        call_sid="SIP_OPT_TO",
+        settings=settings,
+        status_callback=_on_status,
+        ring_timeout_secs=2.0,
+    )
+    call.SIP_KEEPALIVE_INTERVAL_SECS = 10.0
+    call.RTP_INACTIVITY_PROBE_SECS = 0.06
+    call.RTP_LIVENESS_COOLDOWN_SECS = 0.06
+    call.RTP_LIVENESS_TIMEOUT_SECS = 0.1
+    call._start_media_bridge = lambda: None  # type: ignore[method-assign]
+
+    loop = asyncio.get_running_loop()
+    options_seen = 0
+
+    async def _mock_sbc() -> None:
+        nonlocal options_seen
+        raw1, client_addr = await loop.sock_recvfrom(sbc_sock, 4096)
+        inv = parse_sip_message(raw1)
+        call_id = inv.header("call-id")
+        sdp = (
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\n"
+            "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+        )
+        ok_200 = (
+            "SIP/2.0 200 OK\r\n"
+            f"Via: {inv.header('via')}\r\n"
+            f"From: {inv.header('from')}\r\n"
+            "To: <sip:0285038000@127.0.0.1>;tag=srv2\r\n"
+            f"Call-ID: {call_id}\r\n"
+            f"CSeq: {inv.header('cseq')}\r\n"
+            f"Contact: <sip:0285038000@127.0.0.1:{sbc_port}>\r\n"
+            "Content-Type: application/sdp\r\n"
+            f"Content-Length: {len(sdp)}\r\n\r\n{sdp}"
+        ).encode()
+        await loop.sock_sendto(sbc_sock, ok_200, client_addr)
+
+        for _ in range(10):
+            raw, addr = await loop.sock_recvfrom(sbc_sock, 4096)
+            if not raw.strip():
+                continue
+            msg = parse_sip_message(raw)
+            if msg.method == "ACK":
+                continue
+            if msg.method == "OPTIONS":
+                options_seen += 1
+                if options_seen == 1:
+                    # First probe: dialog still alive
+                    resp_200 = (
+                        "SIP/2.0 200 OK\r\n"
+                        f"Via: {msg.header('via')}\r\n"
+                        f"From: {msg.header('from')}\r\n"
+                        f"To: {msg.header('to')}\r\n"
+                        f"Call-ID: {call_id}\r\n"
+                        f"CSeq: {msg.header('cseq')}\r\n"
+                        "Content-Length: 0\r\n\r\n"
+                    ).encode()
+                    await loop.sock_sendto(sbc_sock, resp_200, addr)
+                else:
+                    # Second probe: drop silently to test timeout teardown
+                    return
+
+    try:
+        sbc_task = asyncio.create_task(_mock_sbc())
+        call_task = asyncio.create_task(call.run())
+        await asyncio.wait_for(asyncio.gather(sbc_task, call_task), timeout=3.0)
+        assert options_seen == 2
+        assert any(
+            s.get("status") == "completed" and "RTP inactivity" in str(s.get("detail", ""))
+            for s in statuses
+        )
+    finally:
+        sbc_sock.close()
+
+
+def test_sip_in_dialog_inactive_hold_pauses_rtp_liveness_flag() -> None:
+    call = SipCallSession(
+        session_id="sip_hold_flag",
+        target="+61285038000",
+        call_sid="SIP_HOLD_01",
+        settings=Settings(),
+    )
+    call._local_ip = "127.0.0.1"
+    call._local_sip_port = 5060
+    call._local_rtp_port = 40000
+    call._send_sip = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    hold_invite = parse_sip_message(
+        b"INVITE sip:test@127.0.0.1:5060 SIP/2.0\r\n"
+        b"Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK1\r\n"
+        b"From: <sip:remote@127.0.0.1>;tag=r1\r\n"
+        b"To: <sip:test@127.0.0.1>;tag=l1\r\n"
+        b"Call-ID: c1\r\n"
+        b"CSeq: 2 INVITE\r\n"
+        b"Content-Type: application/sdp\r\n\r\n"
+        b"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\n"
+        b"t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=inactive\r\n"
+    )
+    call._handle_in_dialog_refresh(hold_invite, ("127.0.0.1", 5060))
+    assert call._rtp_hold_inactive is True
+
+    resume_invite = parse_sip_message(
+        b"INVITE sip:test@127.0.0.1:5060 SIP/2.0\r\n"
+        b"Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK2\r\n"
+        b"From: <sip:remote@127.0.0.1>;tag=r1\r\n"
+        b"To: <sip:test@127.0.0.1>;tag=l1\r\n"
+        b"Call-ID: c1\r\n"
+        b"CSeq: 3 INVITE\r\n"
+        b"Content-Type: application/sdp\r\n\r\n"
+        b"v=0\r\no=- 1 3 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\n"
+        b"t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=sendrecv\r\n"
+    )
+    call._handle_in_dialog_refresh(resume_invite, ("127.0.0.1", 5060))
+    assert call._rtp_hold_inactive is False

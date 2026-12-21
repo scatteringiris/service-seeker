@@ -662,6 +662,13 @@ def apply_sip_call_status(session: ManagedSession, call_status: str, detail: str
 class SipCallSession:
     """Manages a single outbound SIP/RTP call bridged to a Twilio Media Stream WebSocket."""
 
+    # Keep NAT UDP pinhole open for in-dialog SIP BYE/re-INVITE from carrier SBCs
+    SIP_KEEPALIVE_INTERVAL_SECS: float = 20.0
+    # Fallback liveness probe when inbound RTP stops completely (e.g. lost BYE)
+    RTP_INACTIVITY_PROBE_SECS: float = 12.0
+    RTP_LIVENESS_TIMEOUT_SECS: float = 4.0
+    RTP_LIVENESS_COOLDOWN_SECS: float = 15.0
+
     def __init__(
         self,
         *,
@@ -724,6 +731,13 @@ class SipCallSession:
         self._rtp_ts = random.getrandbits(32)
         self._sdp_session_id = int(time.time())
         self._sdp_version = self._sdp_session_id
+        self._answered_at: float = 0.0
+        self._last_sip_keepalive_at: float = 0.0
+        self._last_rtp_rx_at: float = 0.0
+        self._rtp_hold_inactive: bool = False
+        self._liveness_probe_cseq: int | None = None
+        self._liveness_probe_sent_at: float = 0.0
+        self._liveness_probe_cooldown_until: float = 0.0
 
     async def _emit_status(self, status: str, detail: str = "") -> None:
         if self._status_callback is not None:
@@ -844,6 +858,25 @@ class SipCallSession:
         lines.extend(["Content-Length: 0", "", ""])
         return "\r\n".join(lines)
 
+    def _build_options(self) -> str:
+        self._cseq += 1
+        branch = f"z9hG4bK{secrets.token_hex(8)}"
+        request_uri = self._remote_contact_uri or self._last_invite_uri
+        lines = [
+            f"OPTIONS {request_uri} SIP/2.0",
+            f"Via: SIP/2.0/UDP {self._local_ip}:{self._local_sip_port};branch={branch};rport",
+            "Max-Forwards: 70",
+            f"From: {self._from_header()}",
+            f"To: {self._to_header()}",
+            f"Call-ID: {self._sip_call_id}",
+            f"CSeq: {self._cseq} OPTIONS",
+            f"Contact: {self._contact_header()}",
+        ]
+        for route in self._route_set:
+            lines.append(f"Route: {route}")
+        lines.extend(["Content-Length: 0", "", ""])
+        return "\r\n".join(lines)
+
     def _build_cancel(self) -> str:
         lines = [
             f"CANCEL {self._last_invite_uri} SIP/2.0",
@@ -897,6 +930,12 @@ class SipCallSession:
         answer_dir = "sendrecv"
         if msg.body:
             answer_dir = _sdp_answer_direction(msg.body)
+            # If the remote explicitly placed the stream on hold (no remote RTP expected),
+            # pause RTP-inactivity probing until media resumes.
+            was_inactive = self._rtp_hold_inactive
+            self._rtp_hold_inactive = answer_dir in ("inactive", "sendonly")
+            if was_inactive and not self._rtp_hold_inactive:
+                self._last_rtp_rx_at = time.monotonic()
             try:
                 rtp_ip, rtp_port, dtmf_pt = parse_sdp_remote_rtp(msg.body)
                 if rtp_ip and rtp_ip != "0.0.0.0" and rtp_port > 0:
@@ -953,6 +992,9 @@ class SipCallSession:
         self._stop_event.set()
 
     def _is_valid_sip_datagram(self, raw: bytes, addr: tuple[str, int]) -> SipMessage | None:
+        if not raw.strip():
+            # Ignore RFC 5626 CRLF keepalive pongs
+            return None
         if self._allowed_sip_ips and addr[0] not in self._allowed_sip_ips:
             logger.debug(f"[SIP {self.session_id}] Ignoring packet from untrusted peer {addr[0]}")
             return None
@@ -1107,7 +1149,53 @@ class SipCallSession:
                         break
                     timeout = min(1.0 if not got_any_response else 2.0, remaining_ring)
                 else:
-                    timeout = 2.0
+                    # 1. Keep NAT UDP pinhole open so carrier SIP BYE / re-INVITE arrives immediately
+                    if (now - self._last_sip_keepalive_at) >= self.SIP_KEEPALIVE_INTERVAL_SECS:
+                        self._send_sip("\r\n\r\n", dest=self._dialog_dest)
+                        self._last_sip_keepalive_at = now
+
+                    # 2. Fallback liveness probe when inbound RTP stops completely
+                    if self._liveness_probe_cseq is not None:
+                        if (now - self._last_rtp_rx_at) < self.RTP_INACTIVITY_PROBE_SECS:
+                            # RTP resumed while probe was in flight
+                            self._liveness_probe_cseq = None
+                        elif (now - self._liveness_probe_sent_at) >= self.RTP_LIVENESS_TIMEOUT_SECS:
+                            logger.warning(
+                                f"[SIP {self.session_id}] Remote RTP lost for "
+                                f"{now - self._last_rtp_rx_at:.1f}s and in-dialog OPTIONS probe "
+                                "timed out — terminating call"
+                            )
+                            await self._emit_status(
+                                "completed",
+                                "Remote party disconnected (RTP inactivity timeout)",
+                            )
+                            self._stop_event.set()
+                            self._hangup_done.set()
+                            break
+                    elif (
+                        not self._rtp_hold_inactive
+                        and now >= self._liveness_probe_cooldown_until
+                        and (now - self._last_rtp_rx_at) >= self.RTP_INACTIVITY_PROBE_SECS
+                    ):
+                        options_pkt = self._build_options()
+                        self._liveness_probe_cseq = self._cseq
+                        self._liveness_probe_sent_at = now
+                        self._last_sip_keepalive_at = now
+                        logger.info(
+                            f"[SIP {self.session_id}] No inbound RTP for "
+                            f"{now - self._last_rtp_rx_at:.1f}s; sending in-dialog OPTIONS "
+                            f"liveness probe (CSeq {self._cseq})"
+                        )
+                        self._send_sip(options_pkt, dest=self._dialog_dest)
+
+                    timeout = min(
+                        2.0,
+                        max(0.01, self.SIP_KEEPALIVE_INTERVAL_SECS),
+                        max(0.01, self.RTP_INACTIVITY_PROBE_SECS),
+                        max(0.01, self.RTP_LIVENESS_TIMEOUT_SECS / 2.0)
+                        if self._liveness_probe_cseq is not None
+                        else 2.0,
+                    )
 
                 get_task = asyncio.create_task(self._sip_queue.get())
                 hangup_task = asyncio.create_task(self._hangup_requested.wait())
@@ -1166,6 +1254,33 @@ class SipCallSession:
                     continue
 
                 resp_cseq, resp_method = _parse_cseq_header(msg.header("cseq"))
+                if resp_method == "OPTIONS":
+                    if (
+                        self._liveness_probe_cseq is not None
+                        and resp_cseq == self._liveness_probe_cseq
+                    ):
+                        self._liveness_probe_cseq = None
+                        if msg.status_code in (481, 404, 408, 410):
+                            logger.info(
+                                f"[SIP {self.session_id}] In-dialog OPTIONS returned "
+                                f"SIP {msg.status_code} {msg.reason} — remote party hung up"
+                            )
+                            await self._emit_status(
+                                "completed",
+                                f"Remote party hung up (OPTIONS SIP {msg.status_code})",
+                            )
+                            self._stop_event.set()
+                            self._hangup_done.set()
+                            break
+                        logger.debug(
+                            f"[SIP {self.session_id}] In-dialog OPTIONS returned "
+                            f"SIP {msg.status_code} {msg.reason}; call dialog still active"
+                        )
+                        self._liveness_probe_cooldown_until = (
+                            time.monotonic() + self.RTP_LIVENESS_COOLDOWN_SECS
+                        )
+                    continue
+
                 if resp_method == "INVITE" and resp_cseq != self._invite_cseq:
                     logger.debug(
                         f"[SIP {self.session_id}] Ignoring stale INVITE CSeq={resp_cseq} "
@@ -1289,6 +1404,10 @@ class SipCallSession:
 
                     if not self._answered:
                         self._answered = True
+                        now_ans = time.monotonic()
+                        self._answered_at = now_ans
+                        self._last_sip_keepalive_at = now_ans
+                        self._last_rtp_rx_at = now_ans
                         prev_rtp_addr = self._remote_rtp_addr
                         if msg.body:
                             if not sdp_supports_pcmu(msg.body):
@@ -1491,6 +1610,7 @@ class SipCallSession:
             if raw_pkt is not None:
                 parsed = strip_rtp_header(raw_pkt)
                 if parsed is not None:
+                    self._last_rtp_rx_at = time.monotonic()
                     pt, pkt_payload = parsed
                     if pt == 0 and pkt_payload:
                         payload = pkt_payload
