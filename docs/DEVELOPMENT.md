@@ -25,10 +25,10 @@ src/service_seeker/
 │   ├── sms_webhook.py         # Dual-mode /twilio/sms (owner commands/intake + external SMS receptionist)
 │   ├── voice/
 │   │   ├── driver.py          # Outbound voice driver (Local SIP / Twilio / SIP bridge)
-│   │   ├── sip_bridge.py      # Direct UDP SIP + RTP + RFC 2833 DTMF + InProcessWebSocketPair
-│   │   ├── pipeline.py        # Outbound Pipecat + OpenAI Realtime pipeline + conference_owner
+│   │   ├── sip_bridge.py      # Direct UDP SIP (180 pre-warm, NAT keepalive, OPTIONS probe) + RTP + RFC 2833 DTMF
+│   │   ├── pipeline.py        # Outbound Pipecat + gpt-live-1.2 / 5-min crossover + jitter buffer + conference_owner
 │   │   ├── conference.py      # ConferenceBridgeWebSocket (3-way PCM16 mixer + AU ringback)
-│   │   ├── inbound.py         # Inbound voice receptionist + owner-conference whisper/Press-1 routes
+│   │   ├── inbound.py         # Inbound gpt-live-1.2 receptionist + jitter buffer + owner-conference routes
 │   │   ├── caller_verify.py   # 3-tier inbound caller verification + KnownCallersStore
 │   │   ├── hold_gate.py       # 3-tier zero-token-burn Hold/IVR gate
 │   │   └── prompts.py         # Outbound voice prompt builder + grouped spoken-digit formatter
@@ -77,6 +77,7 @@ uv run pytest -q
   - `test_mission_and_sms_webhook_e2e.py`: Signed `/twilio/sms` webhook → `parallel_quotes` Mission → vendor quote → owner `GO` → provider confirmation → `COMPLETED` + sibling cancellation.
   - `test_oauth_and_mcp_http_e2e.py`: Full OAuth 2.1 discovery, DCR, PKCE S256 authorize/token exchange, authenticated `/mcp` JSON-RPC tool calls, and refresh rotation.
   - `test_webform_portal_playwright_e2e.py`: Real headless Playwright Chromium filling a local form, uploading a held Case PDF from `service-seeker/case_attachments/`, and verifying submission.
+  - `test_voice_sip_pipeline_e2e.py`: Real UDP loopback SIP/RTP → `VoiceChannelDriver` → `SipCallSession` → `InProcessMediaWebSocket` → Pipecat (`FastAPIWebsocketTransport`, `_OutputJitterBufferProcessor`, `_StereoCallRecorder`), verifying `180 Ringing` pre-warm, CRLF NAT keepalive, remote `SIP BYE` + stereo WAV, and RTP-loss `OPTIONS` → `481` teardown.
 - **Multi-channel Case E2E (`tests/integration/test_case_e2e.py`):** Exercises `CaseStore` persistence across 3 simulated server restarts, cross-company guards, self-verification/injection blocking, alias callbacks, signed `/twilio/sms`, and conditional follow-ups in ~2 seconds at **\$0 API cost**.
 - **Webchat Chromium E2E (`tests/integration/test_webchat_e2e.py`):** Runs real headless Chromium against `testing/webchat_sim.py` (no external sites or API keys needed).
 - **Live Webform & Mission E2E (`tests/integration/test_webform_e2e.py`, `tests/integration/test_mission_e2e.py`):** Runs real headless Chromium + `gpt-6.2-sol` (`/v1/responses`) against the 5-archetype `testing/webform_sim.py` server (quote form + validation recovery + upload, `dry_run`, multi-step iframe calendar, paid-deposit SMS `GO` approval, quote `awaiting_reply` escalation timer, CAPTCHA/500 fallback, `parallel_quotes` sibling teardown, and restart recovery). Skipped cleanly in CI when `OPENAI_API_KEY` is unset.
@@ -85,9 +86,10 @@ uv run pytest -q
 For verifying real configured integrations (local daemon `/health` + OAuth discovery, Gmail SMTP/IMAP auth, Google Calendar 7-day availability, OpenAI model access, and a live full-duplex `gpt-live-1.2` + `gpt-6-luna` simulated voice call) without contacting real businesses:
 
 ```bash
-uv run python scripts/run_live_e2e_suite.py --quick   # ~5s fast infra/API check
-uv run python scripts/run_live_e2e_suite.py --full    # includes live gpt-live-1.2 voice sim
-uv run python scripts/run_realtime_sim_scenarios.py --scenario live_refresh
+uv run python scripts/run_live_e2e_suite.py --quick        # ~5s fast infra/API check
+uv run python scripts/run_live_e2e_suite.py --full         # includes live gpt-live-1.2 voice sim
+uv run python scripts/test_live_ivr_and_hold.py --live     # 5 live IVR, hold, & 5-min crossover tests
+uv run python scripts/replay_pstn_fixtures.py              # local real-PSTN recording replays (private fixtures)
 uv run python scripts/e2e_voice_queue.py
 ```
 

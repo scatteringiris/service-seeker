@@ -28,12 +28,13 @@ These behaviours were discovered through live PSTN and synthetic E2E testing and
 3. **Upstream `TranscriptionFrame` direction:**
    - `OpenAIRealtimeLLMService` emits caller `TranscriptionFrame`s **upstream** toward `LLMUserAggregator`, not downstream.
    - In `channels/voice/inbound.py`, `_InboundUserTranscriptObserver` sits *before* `realtime_llm` to capture caller turns, while `_InboundTranscriptObserver` sits *after* `realtime_llm` to capture agent `TTSTextFrame` turns. Do not handle `TranscriptionFrame` in both or caller lines will duplicate.
-4. **Opening greeting startup race (inbound voice):**
-   - Triggering `inject_realtime_prompt` on a fixed sleep (e.g. `0.8s`) races OpenAI Realtime's WebSocket handshake (`StartFrame` typically completes after ~1.2s).
-   - Always await a `StartFrame` readiness `asyncio.Event` in `_InboundTranscriptObserver` before sending the opening greeting cue.
-5. **Immediate disconnect cleanup on `FastAPIWebsocketTransport`:**
-   - `FastAPIWebsocketTransport` does not automatically emit `EndFrame` when a Twilio caller hangs up.
-   - Always register `@transport.event_handler("on_client_disconnected")` to queue `EndFrame()`; otherwise the pipeline lingers until the 45s silence watchdog fires.
+4. **Opening greeting & pickup startup latency (outbound & inbound):**
+   - **Outbound Local SIP (`sip_bridge.py`):** Pre-warms `InProcessMediaWebSocket` with 20ms silence frames during `SIP 180 Ringing` so `gpt-live-1.2` finishes its WebSocket handshake and `session.started` *before* `200 OK` answer, eliminating pickup lag.
+   - **Inbound (`inbound.py`):** Runs on `gpt-live-1.2` + `gpt-6-luna` delegation (falling back to `OpenAIRealtimeLLMService` for non-live models) and awaits both `StartFrame` and `_wait_for_realtime_ready` before triggering the opening greeting cue.
+5. **120ms onset jitter buffer (`_OutputJitterBufferProcessor`) & immediate disconnect cleanup:**
+   - Both outbound (`pipeline.py`) and inbound (`inbound.py`) pipelines run a shared 120ms non-blocking onset jitter buffer ahead of `_AudioTapProcessor` and `transport.output()`, eliminating audible mid-sentence micro-gaps from trans-Pacific WebSocket jitter while flushing cleanly on `TTSStoppedFrame` and clearing immediately on `InterruptionFrame`.
+   - `FastAPIWebsocketTransport` does not automatically emit `EndFrame` when a caller hangs up; always register `@transport.event_handler("on_client_disconnected")` to queue `EndFrame()`.
+   - Local SIP (`sip_bridge.py`) sends RFC 5626 `\r\n\r\n` UDP NAT keepalives every 20s during answered calls so carrier `SIP BYE` packets are never dropped by home router NAT conntrack, backed by a 12s RTP-inactivity in-dialog `OPTIONS` liveness probe (`481`/timeout teardown, paused on explicit remote `a=inactive`/`a=recvonly` holds).
 6. **Pipecat 1.16 aggregator API:**
    - Pass `user_params=LLMUserAggregatorParams(...)` imported from `pipecat.processors.aggregators.llm_response_universal` (not `LLMContextAggregatorPair.UserParams`).
 7. **Voice accent neutrality:**
