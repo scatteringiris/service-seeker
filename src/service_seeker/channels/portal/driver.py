@@ -667,14 +667,15 @@ async def try_saved_password_login(
                             const txt = (b.innerText || b.value || '').trim().toLowerCase();
                             return !/^(edit|show|hide|back|cancel|forgot)/.test(txt);
                         });
-                        // Prefer an explicit Continue / Sign in / Log in button over hidden/dummy submit buttons.
-                        // When outside a <form>, require an explicit login button label.
+                        // Prefer an explicit Continue / Sign in / Log in / Send code button over hidden/dummy submit buttons.
+                        // When outside a <form>, require an explicit login or email-OTP button label.
+                        const loginBtnRe = /^(sign in|log in|login|continue|next|send (?:a )?(?:login |sign-in |verification |one-time )?code|email (?:me )?(?:a )?(?:login )?code|get (?:a )?(?:login |verification )?code|request (?:a )?code)$/;
                         const submitBtn = form ? (
-                            formBtns.find((b) => /^(sign in|log in|login|continue|next)$/.test((b.innerText || b.value || '').trim().toLowerCase()))
+                            formBtns.find((b) => loginBtnRe.test((b.innerText || b.value || '').trim().toLowerCase()))
                             || formBtns.find((b) => (b.type || '').toLowerCase() === 'submit' && (b.innerText || b.value || '').trim().length > 0)
                             || formBtns.find((b) => (b.type || '').toLowerCase() === 'submit')
                         ) : (
-                            formBtns.find((b) => /^(sign in|log in|login|continue|next)$/.test((b.innerText || b.value || '').trim().toLowerCase()))
+                            formBtns.find((b) => loginBtnRe.test((b.innerText || b.value || '').trim().toLowerCase()))
                         );
                         if (!submitBtn) {
                             return { ready: false, reason: 'no_submit_btn', kind, btnCount: formBtns.length, pwDiag };
@@ -1317,8 +1318,10 @@ class PortalChannelDriver(ChannelDriver):
                             facts.get("account_email")
                             or facts.get("email")
                             or facts.get("username")
+                            or self._settings.notify_email
+                            or self._settings.email_cc_address
                             or ""
-                        )
+                        ).strip()
                         auto_logged_in = await try_saved_password_login(
                             page,
                             account_email=acct_email,
