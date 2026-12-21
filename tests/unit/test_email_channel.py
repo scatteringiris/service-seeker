@@ -189,9 +189,17 @@ class _ScriptedEmailLLM:
 
     async def _create(self, *, messages: list[dict[str, Any]], **_kwargs: Any) -> Any:
         self.call_count += 1
+        if (
+            messages
+            and messages[-1].get("role") == "tool"
+            and "Email sent" in str(messages[-1].get("content", ""))
+        ):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[]))]
+            )
         last_user = ""
         for msg in reversed(messages):
-            if msg.get("role") == "user":
+            if msg.get("role") in ("user", "developer"):
                 last_user = str(msg.get("content", ""))
                 break
         lower = last_user.lower()
@@ -483,3 +491,99 @@ async def test_email_bounce_fails_fast_and_attachments_saved(tmp_path) -> None:
     saved_actions = [a.detail for a in s2.status.actions if a.action_type == "attachment_saved"]
     assert len(saved_actions) == 1
     assert saved_actions[0].endswith("confirmation.pdf")
+
+
+@pytest.mark.asyncio
+async def test_email_send_instruction_uses_developer_role_and_allows_post_send_close(
+    tmp_path,
+) -> None:
+    """Live owner instructions must arrive as role='developer' and allow send_email + complete_session."""
+    captured_messages: list[list[dict]] = []
+
+    class _ClosingScriptedLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.chat = self
+            self.completions = self
+
+        async def create(self, **kwargs):
+            self.calls += 1
+            msgs = list(kwargs.get("messages") or [])
+            captured_messages.append(msgs)
+            if self.calls == 1:
+                return _make_tool_resp(
+                    [
+                        (
+                            "send_email",
+                            {
+                                "subject": "FY25-26 receipt request",
+                                "body": "Please send my receipt.",
+                            },
+                        )
+                    ]
+                )
+            if self.calls == 2:
+                # Must see the live instruction as role='developer' (matching system prompt boundary)
+                live_msgs = [
+                    m for m in msgs if "[LIVE USER INSTRUCTION" in str(m.get("content") or "")
+                ]
+                assert live_msgs and live_msgs[-1]["role"] == "developer"
+                return _make_tool_resp(
+                    [
+                        (
+                            "send_email",
+                            {
+                                "subject": "Re: FY25-26 receipt request",
+                                "body": "Thanks, retrieved from portal — please disregard.",
+                            },
+                        )
+                    ]
+                )
+            return _make_tool_resp(
+                [
+                    (
+                        "complete_session",
+                        {
+                            "outcome": "resolved",
+                            "summary": "Sent closing email on thread and closed.",
+                        },
+                    )
+                ]
+            )
+
+    settings = Settings(
+        email_username="assistant@example.com",
+        email_app_password="test-app-password",
+        email_sender_name="Alex Morgan",
+        email_cc_address="owner@example.com",
+        email_state_file=str(tmp_path / "email_instr.json"),
+        profile_path="",
+    )
+    transport = _FakeEmailTransport()
+    driver = EmailChannelDriver(
+        settings=settings,
+        transport=transport,
+        llm_client=_ClosingScriptedLLM(),
+        enable_background_polling=False,
+    )
+    mgr = SessionManager(settings=settings)
+    mgr.register_driver(driver)
+
+    brief = CaseBrief(
+        channel=ChannelType.EMAIL,
+        target="supporter@example.org",
+        company_name="Example Charity",
+        routing_goal="Receipts",
+        resolution_goal="Get FY25-26 receipt",
+    )
+    session = await mgr.create_and_start_session(brief)
+    assert session.status.state == SessionState.WAITING_IN_QUEUE
+    assert len(transport.sent) == 1
+
+    await driver.send_instruction(
+        session,
+        "Reply on this thread that we got the receipt from the portal and close the thread.",
+    )
+    assert len(transport.sent) == 2
+    assert transport.sent[1]["in_reply_to"] == transport.sent[0]["message_id"]
+    assert session.status.state == SessionState.RESOLVED

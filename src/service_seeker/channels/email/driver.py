@@ -320,7 +320,7 @@ class EmailChannelDriver(ChannelDriver):
             )
             runtime.messages.append(
                 {
-                    "role": "user",
+                    "role": "developer",
                     "content": (
                         f"[LIVE USER INSTRUCTION from {session.brief.caller_name}]: "
                         f"{cleaned or 'Please send the newly attached file(s).'}{attach_note}\n"
@@ -329,7 +329,7 @@ class EmailChannelDriver(ChannelDriver):
                     ),
                 }
             )
-            await self._invoke_llm_turn(session, runtime)
+            await self._invoke_llm_turn(session, runtime, allow_post_send_close=True)
             if session.status.state == SessionState.IN_CONVERSATION:
                 session.set_state(
                     SessionState.WAITING_IN_QUEUE,
