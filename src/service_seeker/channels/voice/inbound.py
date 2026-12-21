@@ -1138,9 +1138,15 @@ def create_inbound_voice_router(
         )
         company = sanitize_untrusted_text(conf.company_name or "the call", max_len=80)
         reason = sanitize_untrusted_text(conf.reason or "verbal confirmation", max_len=140)
-        whisper = xml_escape(
-            f"Hi, {company} is on the line needing you for {reason}. Press 1 to join the call."
-        )
+        if conf.private_payment:
+            whisper = xml_escape(
+                f"Hi, {company} is ready for private payment: {reason}. "
+                "Recording and AI transcription are paused. Press 1 to join."
+            )
+        else:
+            whisper = xml_escape(
+                f"Hi, {company} is on the line needing you for {reason}. Press 1 to join the call."
+            )
         twiml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             "<Response>\n"
@@ -1268,13 +1274,15 @@ def create_inbound_voice_router(
         async def _on_owner_disconnect() -> None:
             done_ev.set()
 
-        # Set bridge active FIRST so no AI TTS frame can slip through during on_owner_joined
+        # Set bridge active (and private_mode) FIRST so no AI TTS or payment audio leaks during join
+        bridge.private_mode = conf.private_payment
         bridge.owner_active = True
         try:
             if conf.on_owner_joined is not None:
                 await conf.on_owner_joined()
         except Exception:
             bridge.owner_active = False
+            bridge.private_mode = False
             await websocket.close(code=1011)
             return
         conf.owner_joined.set()
@@ -1282,6 +1290,7 @@ def create_inbound_voice_router(
             websocket,
             owner_stream_sid,
             on_disconnect=_on_owner_disconnect,
+            private_mode=conf.private_payment,
         )
         await done_ev.wait()
         conf.owner_left.set()

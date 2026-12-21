@@ -16,9 +16,15 @@ from loguru import logger
 from openai import AsyncOpenAI
 
 from service_seeker.channels.base import ChannelDriver
+from service_seeker.channels.payment_guard import detect_payment_screen
 from service_seeker.channels.webchat.adapters import (
     detect_captcha_or_bot_gate,
     detect_waf_block,
+)
+from service_seeker.channels.webchat.handoff import (
+    WebchatHandoffGateway,
+    XvfbDisplay,
+    redact_handoff_url,
 )
 from service_seeker.channels.webform.prompts import (
     WEBFORM_TOOLS,
@@ -165,6 +171,7 @@ class _WebformRuntime:
     owner_approved_binding: bool = False
     submitted_final: bool = False
     total_pause_secs: float = 0.0
+    display: str = ""
     filled_fields_only: list[str] = field(default_factory=list)
 
 
@@ -243,9 +250,23 @@ class WebformChannelDriver(ChannelDriver):
             return
 
         browser = None
+        xvfb: XvfbDisplay | None = None
+        launch_env: dict[str, str] | None = None
+        launch_headless = self._settings.webchat_headless
+        if not launch_headless and self._settings.webchat_handoff_enabled:
+            try:
+                xvfb = XvfbDisplay()
+                runtime.display = await xvfb.start()
+                launch_env = {**os.environ, "DISPLAY": runtime.display}
+            except Exception as exc:
+                logger.debug(f"[Webform] Xvfb unavailable, falling back to headless: {exc}")
+                xvfb = None
+                runtime.display = ""
+                launch_headless = True
+
         try:
             async with async_playwright() as p:
-                browser = await p.chromium.launch(headless=self._settings.webchat_headless)
+                browser = await p.chromium.launch(headless=launch_headless, env=launch_env)
                 context = await browser.new_context(viewport={"width": 1280, "height": 900})
                 page = await context.new_page()
 
@@ -279,6 +300,9 @@ class WebformChannelDriver(ChannelDriver):
             if browser is not None:
                 with contextlib.suppress(Exception):
                     await browser.close()
+            if xvfb is not None:
+                with contextlib.suppress(Exception):
+                    await xvfb.stop()
 
     async def _detect_blockers(self, page: Any) -> str | None:
         """Check main page and iframes for CAPTCHA/Turnstile or WAF blocks (never bypass)."""
@@ -381,6 +405,100 @@ class WebformChannelDriver(ChannelDriver):
                         session.set_state(SessionState.FAILED, detail=session.status.error_message)
                         return
                     messages.append({"role": "user", "content": f"[OWNER REPLY]: {reply}"})
+                    continue
+
+                # PCI-safe payment handoff: NEVER screenshot or snapshot a card/payment screen
+                payment_reason = await detect_payment_screen(page)
+                if payment_reason:
+                    session.record_action("payment_handoff_paused", payment_reason)
+                    gateway: WebchatHandoffGateway | None = None
+                    handoff_url = ""
+                    if self._settings.webchat_handoff_enabled and runtime.display:
+                        try:
+                            gateway = WebchatHandoffGateway(
+                                display=runtime.display,
+                                company_name=session.brief.company_name,
+                                reason=f"Payment screen ({payment_reason})",
+                                public_base_url=self._settings.webchat_handoff_base_url,
+                                ssh_host=self._settings.webchat_handoff_ssh_host,
+                                gateway_port=self._settings.webchat_handoff_port,
+                            )
+                            handoff_url = await gateway.start()
+                            session.record_action(
+                                "webform_payment_handoff_started",
+                                redact_handoff_url(handoff_url),
+                            )
+                        except Exception as exc:
+                            logger.warning(f"[Webform] noVNC payment handoff failed: {exc}")
+                            gateway = None
+                    if handoff_url:
+                        question = (
+                            f"Payment screen reached at {session.brief.company_name} "
+                            f"({payment_reason}). Open live browser to enter your card details, "
+                            f"click Pay, and tap Done once confirmed: {handoff_url}"
+                        )
+                    else:
+                        question = (
+                            f"Payment screen reached at {session.brief.company_name} "
+                            f"({payment_reason}, URL: {page.url}). Screenshots and DOM capture "
+                            "are paused for privacy. Complete payment and reply DONE (or CANCEL)."
+                        )
+                    session.status.pending_question = question
+                    session.set_state(SessionState.NEEDS_USER_INPUT, detail=payment_reason)
+                    remaining_pause = max(30.0, _MAX_TOTAL_PAUSE_SECS - runtime.total_pause_secs)
+                    t0 = asyncio.get_running_loop().time()
+                    try:
+                        if gateway is not None:
+                            gw_task = asyncio.create_task(gateway.resume_event.wait())
+                            q_task = asyncio.create_task(runtime.resume_queue.get())
+                            done, pending = await asyncio.wait(
+                                {gw_task, q_task},
+                                timeout=remaining_pause,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for p_task in pending:
+                                p_task.cancel()
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await p_task
+                            if not done:
+                                raise TimeoutError()
+                            reply = q_task.result() if q_task in done else "done"
+                        else:
+                            reply = await asyncio.wait_for(
+                                runtime.resume_queue.get(), timeout=remaining_pause
+                            )
+                    except TimeoutError:
+                        session.status.error_message = (
+                            f"Timed out waiting for payment handoff ({payment_reason})"
+                        )
+                        session.set_state(SessionState.FAILED, detail=session.status.error_message)
+                        return
+                    finally:
+                        runtime.total_pause_secs += asyncio.get_running_loop().time() - t0
+                        if gateway is not None:
+                            await gateway.stop()
+                    if str(reply).strip().lower() in ("cancel", "abort", "stop", "no"):
+                        session.status.error_message = "Owner cancelled payment handoff."
+                        session.set_state(SessionState.CANCELLED, detail="Owner cancelled payment")
+                        return
+                    session.status.pending_question = None
+                    session.set_state(
+                        SessionState.IN_CONVERSATION,
+                        detail="Resumed webform after owner payment handoff",
+                    )
+                    await page.wait_for_timeout(1500)
+                    if await detect_payment_screen(page):
+                        continue
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[SYSTEM] Owner completed payment via browser handoff. "
+                                "Inspect the confirmation page and call mark_submitted with any "
+                                "receipt or booking reference."
+                            ),
+                        }
+                    )
                     continue
 
                 elements, id_to_frame, visible_text, b64_img = await self._snapshot_page(page)
@@ -631,7 +749,8 @@ class WebformChannelDriver(ChannelDriver):
                 or (looks_like_submit and _PAYMENT_OR_BINDING_RE.search(visible_text))
             ) and not runtime.owner_approved_binding:
                 remaining_pause = max(30.0, _MAX_TOTAL_PAUSE_SECS - runtime.total_pause_secs)
-                await self._save_proof_screenshot(session, page, "payment_gate")
+                if not await detect_payment_screen(page):
+                    await self._save_proof_screenshot(session, page, "payment_gate")
                 question = (
                     f"Webform at {session.brief.company_name} requires a paid/binding action "
                     f"({btn_label or 'final confirmation'}). Reply GO to approve or CANCEL to abort."

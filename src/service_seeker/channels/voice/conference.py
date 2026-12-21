@@ -106,6 +106,7 @@ class OwnerConferenceState:
     conference_token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     reason: str = ""
     company_name: str = ""
+    private_payment: bool = False
     owner_call_sid: str = ""
     owner_joined: asyncio.Event = field(default_factory=asyncio.Event)
     owner_left: asyncio.Event = field(default_factory=asyncio.Event)
@@ -173,6 +174,7 @@ class ConferenceBridgeWebSocket:
         self._rep_send_lock = asyncio.Lock()
         self._owner_send_lock = asyncio.Lock()
         self.owner_active: bool = False
+        self.private_mode: bool = False
 
     def start_ringback(self, *, delay_secs: float = 2.5) -> None:
         """Play a gentle AU ringback tone to the rep while waiting for the owner to pick up."""
@@ -236,6 +238,7 @@ class ConferenceBridgeWebSocket:
         owner_stream_sid: str,
         *,
         on_disconnect: Callable[[], Awaitable[None]] | None = None,
+        private_mode: bool = False,
     ) -> None:
         """Attach the owner's Twilio Media Stream WebSocket into the live 3-way mix."""
         await self.stop_ringback()
@@ -244,6 +247,7 @@ class ConferenceBridgeWebSocket:
         self._owner_mulaw_buf.clear()
         self._owner_buf_primed = False
         self._owner_pcm_log.clear()
+        self.private_mode = private_mode
         self.owner_active = True
         self._owner_pump_task = asyncio.create_task(
             self._pump_owner_to_rep(owner_ws, on_disconnect=on_disconnect)
@@ -270,27 +274,44 @@ class ConferenceBridgeWebSocket:
                 event = data.get("event")
                 if event == "stop":
                     break
+                if event == "dtmf":
+                    # Forward owner keypad presses (e.g. PCI phone payment IVR) silently
+                    # to the rep leg without ever logging the digit.
+                    digit = str((data.get("dtmf") or {}).get("digit") or "").strip().upper()
+                    if digit and len(digit) == 1 and digit in "0123456789*#ABCD":
+                        dtmf_fwd = json.dumps(
+                            {
+                                "event": "dtmf_out",
+                                "streamSid": self._rep_stream_sid,
+                                "digits": digit,
+                            }
+                        )
+                        async with self._rep_send_lock:
+                            with contextlib.suppress(Exception):
+                                await self._rep_ws.send_text(dtmf_fwd)
+                    continue
                 if event == "media":
                     payload = (data.get("media") or {}).get("payload", "")
                     if not payload:
                         continue
-                    try:
-                        mulaw_bytes = base64.b64decode(payload)
-                    except Exception:
-                        continue
-                    # 1. Buffer in byte-level FIFO with 40ms jitter cushion for smooth mixing into
-                    #    Pipecat (Stereo Recorder + Whisper STT) & append to owner STT log
-                    self._owner_mulaw_buf.extend(mulaw_bytes)
-                    if len(self._owner_mulaw_buf) > self._MAX_BUF_BYTES:
-                        del self._owner_mulaw_buf[
-                            : len(self._owner_mulaw_buf) - self._MAX_BUF_BYTES
-                        ]
-                    if (
-                        not self._owner_buf_primed
-                        and len(self._owner_mulaw_buf) >= self._JITTER_PRIME_BYTES
-                    ):
-                        self._owner_buf_primed = True
-                    self._owner_pcm_log.append(mulaw_to_pcm16(mulaw_bytes))
+                    if not self.private_mode:
+                        try:
+                            mulaw_bytes = base64.b64decode(payload)
+                        except Exception:
+                            continue
+                        # 1. Buffer in byte-level FIFO with 40ms jitter cushion for smooth mixing
+                        #    into Pipecat (Stereo Recorder + Whisper STT) & append to owner STT log
+                        self._owner_mulaw_buf.extend(mulaw_bytes)
+                        if len(self._owner_mulaw_buf) > self._MAX_BUF_BYTES:
+                            del self._owner_mulaw_buf[
+                                : len(self._owner_mulaw_buf) - self._MAX_BUF_BYTES
+                            ]
+                        if (
+                            not self._owner_buf_primed
+                            and len(self._owner_mulaw_buf) >= self._JITTER_PRIME_BYTES
+                        ):
+                            self._owner_buf_primed = True
+                        self._owner_pcm_log.append(mulaw_to_pcm16(mulaw_bytes))
                     # 2. Forward directly to Rep's WebSocket immediately
                     fwd = json.dumps(
                         {
@@ -306,6 +327,7 @@ class ConferenceBridgeWebSocket:
             logger.debug(f"[Conference] Owner pump ended: {exc}")
         finally:
             self.owner_active = False
+            self.private_mode = False
             self._owner_ws = None
             self._owner_stream_sid = ""
             if on_disconnect is not None:
@@ -316,6 +338,7 @@ class ConferenceBridgeWebSocket:
         """Detach the owner leg cleanly while keeping the representative leg alive."""
         await self.stop_ringback()
         self.owner_active = False
+        self.private_mode = False
         owner_ws = self._owner_ws
         self._owner_ws = None
         self._owner_stream_sid = ""
@@ -398,7 +421,17 @@ class ConferenceBridgeWebSocket:
                 with contextlib.suppress(Exception):
                     await owner_ws.send_text(fwd)
 
-        # 2. Mix Rep + Owner audio for Pipecat (Stereo Recorder + Whisper STT) via 40ms FIFO
+        # 2. In PCI/private payment mode, feed pure mu-law silence to Pipecat so neither
+        #    owner nor representative audio reaches LLMs, Whisper STT, or the WAV recording.
+        if self.private_mode:
+            try:
+                need = len(base64.b64decode(payload))
+            except Exception:
+                need = 160
+            data["media"]["payload"] = base64.b64encode(b"\xff" * max(1, need)).decode("ascii")
+            return {"type": "websocket.receive", "text": json.dumps(data)}
+
+        # 3. Mix Rep + Owner audio for Pipecat (Stereo Recorder + Whisper STT) via 40ms FIFO
         if self._owner_buf_primed and self._owner_mulaw_buf:
             try:
                 rep_mulaw = base64.b64decode(payload)

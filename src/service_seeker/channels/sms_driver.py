@@ -152,9 +152,13 @@ class SmsChannelDriver(ChannelDriver):
         raw_instr = instruction.strip()
         if not raw_instr:
             return "No SMS text provided."
-        # When a Mission owner approves ("GO" via SMS or MCP update_mission), never leak
-        # internal approval notes verbatim to a business; compose a natural confirmation SMS.
+        # When a Mission owner approves ("GO" via SMS or MCP update_mission) or confirms
+        # completing a payment link ("PAID"), compose a natural customer-facing SMS.
         is_internal_approval = bool((action_payload or {}).get("approve_binding"))
+        is_payment_done = bool(session.driver_context.get("sms_awaiting_payment")) and (
+            raw_instr.lower().rstrip(".!")
+            in ("paid", "done", "payment done", "payment sent", "i paid", "just paid")
+        )
         if is_internal_approval:
             asst_name = (self._settings.assistant_name or "Assistant").strip().split()[0]
             caller_name = (session.brief.caller_name or "my client").strip()
@@ -163,6 +167,16 @@ class SmsChannelDriver(ChannelDriver):
                 f"go ahead with that - please lock it in and let us know the confirmation "
                 f"details. Thanks, {asst_name}"
             )
+            session.driver_context["sms_booking_confirmed"] = True
+        elif is_payment_done:
+            asst_name = (self._settings.assistant_name or "Assistant").strip().split()[0]
+            caller_name = (session.brief.caller_name or "my client").strip()
+            body = (
+                f"Hi, {caller_name} has just completed the payment via your link. Could you "
+                f"please confirm it came through and send any receipt or booking confirmation? "
+                f"Thanks, {asst_name}"
+            )
+            session.driver_context["sms_awaiting_payment"] = False
             session.driver_context["sms_booking_confirmed"] = True
         else:
             body = raw_instr[:450]

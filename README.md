@@ -157,7 +157,7 @@ uv run pytest
 
 ## Deep-Dive Documentation
 
-- **[docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md)** — Core design principles and numbered architecture decision log (ADR-001 through ADR-016) capturing what we built, what we rejected, and why.
+- **[docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md)** — Core design principles and numbered architecture decision log (ADR-001 through ADR-017) capturing what we built, what we rejected, and why.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Voice pipeline, ears-open `gpt-live` + 5-min hold crossover, 3-way conferencing, Cases/Missions, queuing, Calendar, GPT-6.x Responses adapter, and HTTP/WebSocket routes.
 - **[docs/SECURITY.md](docs/SECURITY.md)** — Threat model, inbound 3-tier caller verification, zero-LLM 2FA/OTP isolation, attachment allowlist/deny-list, OAuth 2.1, and channel guardrails.
 - **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** — Repo layout, adding channels/tools, the 2-tier test suite (unit/Chromium E2E + synthetic voice E2E), and deployment notes.

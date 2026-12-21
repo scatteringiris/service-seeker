@@ -16,6 +16,7 @@ from loguru import logger
 from openai import AsyncOpenAI
 
 from service_seeker.channels.base import ChannelDriver
+from service_seeker.channels.payment_guard import detect_payment_screen
 from service_seeker.channels.portal.prompts import (
     PORTAL_TOOLS,
     build_portal_system_instructions,
@@ -1351,6 +1352,43 @@ class PortalChannelDriver(ChannelDriver):
                         if extract_otp_code(note):
                             continue
                         extra_notes.append(note)
+
+                    # PCI-safe payment handoff: NEVER capture DOM or screenshots on a payment screen
+                    payment_reason = await detect_payment_screen(page)
+                    if payment_reason:
+                        session.record_action("payment_handoff_paused", payment_reason)
+                        resumed = await self._run_human_handoff(
+                            session,
+                            runtime,
+                            reason=(
+                                f"Payment screen reached ({payment_reason}). Enter your card "
+                                "details in the browser, click Pay, and tap Resume once the "
+                                "confirmation/receipt screen loads."
+                            ),
+                            page=page,
+                        )
+                        if not resumed:
+                            session.status.error_message = (
+                                f"Timed out waiting for payment handoff ({payment_reason})"
+                            )
+                            session.set_state(
+                                SessionState.FAILED, detail=session.status.error_message
+                            )
+                            return
+                        await page.wait_for_timeout(1500)
+                        if await detect_payment_screen(page):
+                            # Still on payment form — loop back to handoff instead of snapshotting
+                            continue
+                        runtime.messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "[SYSTEM] The owner has completed payment via live browser "
+                                    "handoff. Inspect the confirmation/receipt page, record any "
+                                    "receipt or booking reference, and wrap up."
+                                ),
+                            }
+                        )
 
                     snapshot_text = await self._capture_snapshot(page, runtime)
                     dl_note = (

@@ -32,6 +32,7 @@ from service_seeker.channels.email.transport import (
     InboundEmail,
     normalize_subject,
 )
+from service_seeker.channels.payment_guard import extract_payment_urls
 from service_seeker.config import Settings, get_settings
 from service_seeker.core.llm_compat import create_tool_completion
 from service_seeker.core.models import (
@@ -565,6 +566,28 @@ class EmailChannelDriver(ChannelDriver):
             message_id=reply.message_id,
             attachments=saved_attachments,
         )
+        target_domain = (
+            session.brief.target.strip().lower().split("@", 1)[1]
+            if "@" in session.brief.target
+            else ""
+        )
+        sender_email = parseaddr(reply.from_addr)[1].strip().lower()
+        sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else ""
+        domain_matched = bool(target_domain and sender_domain == target_domain)
+        top_auth = " ".join((reply.auth_results or "").split()).lower()
+        if top_auth:
+            dmarc_pass = "dmarc=pass" in top_auth
+            dkim_aligned = "dkim=pass" in top_auth and bool(
+                sender_domain
+                and f"header.i=@{sender_domain}" in top_auth
+                or (sender_domain and f"header.d={sender_domain}" in top_auth)
+            )
+            auth_pass = dmarc_pass or dkim_aligned
+            in_thread = bool(reply.in_reply_to and reply.in_reply_to in runtime.thread_message_ids)
+            is_verified_reply = auth_pass and (domain_matched or in_thread)
+        else:
+            is_verified_reply = domain_matched
+
         if session.brief.case_id and self._settings.cases_state_file:
             try:
                 from service_seeker.core.case_store import (
@@ -573,29 +596,6 @@ class EmailChannelDriver(ChannelDriver):
                     CaseStore,
                 )
 
-                target_domain = (
-                    session.brief.target.strip().lower().split("@", 1)[1]
-                    if "@" in session.brief.target
-                    else ""
-                )
-                sender_email = parseaddr(reply.from_addr)[1].strip().lower()
-                sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else ""
-                domain_matched = bool(target_domain and sender_domain == target_domain)
-                top_auth = " ".join((reply.auth_results or "").split()).lower()
-                if top_auth:
-                    dmarc_pass = "dmarc=pass" in top_auth
-                    dkim_aligned = "dkim=pass" in top_auth and bool(
-                        sender_domain
-                        and f"header.i=@{sender_domain}" in top_auth
-                        or (sender_domain and f"header.d={sender_domain}" in top_auth)
-                    )
-                    auth_pass = dmarc_pass or dkim_aligned
-                    in_thread = bool(
-                        reply.in_reply_to and reply.in_reply_to in runtime.thread_message_ids
-                    )
-                    is_verified_reply = auth_pass and (domain_matched or in_thread)
-                else:
-                    is_verified_reply = domain_matched
                 ev_meta: dict[str, Any] = {"from_addr": reply.from_addr}
                 if ticket_ref:
                     ev_meta["email_ticket_ref"] = ticket_ref
@@ -631,6 +631,34 @@ class EmailChannelDriver(ChannelDriver):
                 ),
             }
         )
+        # PCI-safe payment-link handoff: forward payment links directly to the owner
+        payment_urls = extract_payment_urls(effective_body)
+        if payment_urls:
+            badge = (
+                "VERIFIED sender (DMARC/DKIM passed)"
+                if is_verified_reply
+                else "UNVERIFIED sender — verify carefully before paying!"
+            )
+            links_block = "\n".join(f"- {u}" for u in payment_urls[:5])
+            question = (
+                f"Payment link received from {session.brief.company_name} "
+                f"({reply.from_addr} — {badge}).\n"
+                f"Subject: {reply.subject}\n"
+                f"Payment link(s):\n{links_block}\n\n"
+                "Complete payment directly, then reply 'Paid' (with any receipt number) so "
+                "the assistant can confirm with the vendor."
+            )
+            session.status.pending_question = question
+            session.record_action(
+                "payment_link_forwarded",
+                f"Forwarded {len(payment_urls)} payment link(s) from {reply.from_addr} ({badge})",
+            )
+            session.set_state(
+                SessionState.NEEDS_USER_INPUT,
+                detail=f"Payment link from {session.brief.company_name} awaiting owner payment",
+            )
+            return
+
         await self._invoke_llm_turn(session, runtime, allow_post_send_close=True)
         if session.status.state == SessionState.IN_CONVERSATION:
             session.set_state(

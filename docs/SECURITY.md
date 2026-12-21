@@ -51,6 +51,10 @@ Implemented in `channels/portal/driver.py`:
 - **Code-first, never exposed to LLM:** OTP replies arriving via chat or SMS are detected with `extract_otp_code()`, typed directly in Playwright, and **redacted** before any text reaches the LLM message history.
 - **Origin verification:** `submit_otp_code()` fails closed if `expected_origin_url` is omitted or does not match `is_allowed_login_host()`, excludes header/nav/search/banner chrome from both single-box and split-box (`maxlength="1"`) selectors, re-checks the 2FA wall before typing, and enforces a session-level 3-attempt lockout cap.
 - **No CAPTCHA bypass:** CAPTCHAs and WAF blocks pause in `NEEDS_USER_INPUT` for human takeover (optional noVNC) or fail fast cleanly.
+- **PCI-safe payment handoff (`channels/payment_guard.py`, `channels/voice/conference.py`):**
+  - Browser channels (`Portal`, `Webchat`, `Webform`) check `detect_payment_screen(page)` *before* every screenshot or DOM snapshot and immediately pause for noVNC human takeover with zero capture whenever a payment gateway iframe or card-input field is present.
+  - Voice `conference_owner(..., private_payment=True)` feeds pure μ-law silence into Pipecat/Whisper/recording for *both* owner and representative tracks, skips RAM audio buffering and transcription, and forwards owner DTMF keypad presses directly without logging digits.
+  - Email and SMS forward inbound payment links directly to the owner with sender verification status (`DMARC`/`DKIM` or active session match) and pause in `NEEDS_USER_INPUT`.
 
 ---
 

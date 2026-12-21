@@ -27,6 +27,7 @@ from loguru import logger
 from openai import AsyncOpenAI
 from twilio.request_validator import RequestValidator
 
+from service_seeker.channels.payment_guard import extract_payment_urls
 from service_seeker.channels.portal.driver import extract_otp_code
 from service_seeker.channels.voice.inbound import (
     _resolve_owner_and_assistant_names,
@@ -497,6 +498,40 @@ def create_sms_webhook_router(
                                     metadata={"from": norm_from},
                                 ),
                             )
+                    payment_urls = extract_payment_urls(body)
+                    if payment_urls:
+                        sess.driver_context["sms_awaiting_payment"] = True
+                        sess.record_action(
+                            "payment_link_forwarded",
+                            f"Forwarded {len(payment_urls)} payment link(s) from {norm_from}",
+                        )
+                        links_block = "\n".join(f"- {u}" for u in payment_urls[:5])
+                        if notifier is not None:
+                            with contextlib.suppress(Exception):
+                                await notifier.send_email(
+                                    subject=(
+                                        f"[Service Seeker] Payment link from "
+                                        f"{sess.brief.company_name}"
+                                    ),
+                                    body=(
+                                        f"Company: {sess.brief.company_name}\n"
+                                        f"Sender: {norm_from} (matched active SMS session "
+                                        f"{sess.status.session_id})\n\n"
+                                        f"Payment link(s):\n{links_block}\n\n"
+                                        f"Full SMS message:\n{safe_reply}\n\n"
+                                        "Complete payment directly, then reply PAID to confirm "
+                                        "with the business."
+                                    ),
+                                )
+                        sess.status.pending_question = (
+                            f"Payment link from {sess.brief.company_name} ({norm_from}) "
+                            f"sent to your email: {payment_urls[0]} — reply PAID once done."
+                        )
+                        sess.set_state(
+                            SessionState.NEEDS_USER_INPUT,
+                            detail=f"Payment link SMS from {sess.brief.company_name}",
+                        )
+                        return Response(content="<Response/>", media_type="application/xml")
                     if sess.driver_context.get("sms_booking_confirmed"):
                         is_confirmed = await _classify_sms_booking_confirmation(
                             safe_reply,

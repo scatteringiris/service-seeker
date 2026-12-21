@@ -18,6 +18,7 @@ from loguru import logger
 from openai import AsyncOpenAI
 
 from service_seeker.channels.base import ChannelDriver
+from service_seeker.channels.payment_guard import detect_payment_screen
 from service_seeker.channels.webchat.adapters import (
     ChatSurface,
     _try_click_launcher,
@@ -456,7 +457,23 @@ class WebchatChannelDriver(ChannelDriver):
                 try:
                     first_event = await asyncio.wait_for(runtime.event_queue.get(), timeout=2.0)
                 except TimeoutError:
-                    # Periodic CAPTCHA check in case a gate appeared dynamically
+                    # Periodic CAPTCHA or payment-screen check
+                    payment_reason = await detect_payment_screen(page)
+                    if payment_reason and session.status.state != SessionState.NEEDS_USER_INPUT:
+                        session.record_action("payment_handoff_paused", payment_reason)
+                        resumed = await self._handle_captcha_block(
+                            session,
+                            runtime,
+                            page,
+                            (
+                                f"Payment screen reached ({payment_reason}). Enter your card "
+                                "details in the browser, click Pay, and tap Done once confirmed."
+                            ),
+                            deadline=session_deadline,
+                        )
+                        if not resumed:
+                            break
+                        continue
                     captcha_reason = await detect_captcha_or_bot_gate(page)
                     if captcha_reason and session.status.state != SessionState.NEEDS_USER_INPUT:
                         resumed = await self._handle_captcha_block(
