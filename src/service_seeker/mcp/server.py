@@ -101,17 +101,29 @@ class RemoteMcpForwarder:
 
 
 _SERVER_INSTRUCTIONS = (
-    "Service Seeker autonomously navigates customer service phone trees (IVR) and "
-    "website live chat widgets (webchat), waits in queues at zero token cost while "
-    "filtering hold music/queue comfort updates, and talks to human agents to achieve "
-    "a resolution goal. Typical workflow:\n"
-    "1. Call `start_service_session` with channel ('voice' or 'webchat'), target "
-    "(E.164 phone number or https:// URL), company_name, routing_goal, and resolution_goal.\n"
-    "2. Poll `get_session_status` with `since_version` and `wait_for_change_secs` to "
-    "receive long-polled updates on state changes, transcript turns, and actions.\n"
-    "3. If state becomes `needs_user_input`, inspect `pending_question` and reply via "
-    "`send_session_instruction` (or send DTMF / live guidance at any time).\n"
-    "4. Call `end_service_session` if you need to terminate the session early."
+    "Service Seeker autonomously handles customer service across 6 channels: "
+    "`portal`, `webchat`, `webform`, `sms`, `email`, and `voice`, plus persistent Cases, "
+    "multi-vendor Missions, and two-way Google Calendar sync.\n\n"
+    "CHANNEL PREFERENCE ORDER (prefer cheaper, faster, self-service channels first):\n"
+    "1. `portal` — First choice for account lookups, bills, tax receipts, statements, order "
+    "status, or self-service downloads (supports `save_page_pdf` for print-only pages and live "
+    "noVNC handoff for login/2FA/payment). Multiple portal/webchat sessions queue automatically.\n"
+    "2. `webchat`, `webform`, or `sms` — Preferred for quick enquiries, quote forms, bookings, "
+    "and local trades when a live chat widget, public form, or business SMS number is available.\n"
+    "3. `email` — Preferred for async paper trails, sending attachments, or non-urgent requests "
+    "(the owner is always CC'd in code; inbound payment links are forwarded safely).\n"
+    "4. `voice` — Use when live human conversation, negotiation, or urgent resolution is needed "
+    "(navigates IVRs, handles long holds, supports 3-way owner conferencing and PCI-safe private "
+    "payment conferencing, and queues concurrent calls FIFO).\n\n"
+    "WORKFLOW BEST PRACTICES:\n"
+    "- Multi-step / multi-channel tasks: Check `list_cases` or call `create_case` FIRST and pass "
+    "`case_id` to `start_service_session` so emails, portal PDFs, and `only_if_no_case_reply` "
+    "scheduled follow-ups stay linked in one timeline.\n"
+    "- Multi-vendor quotes/bookings: Use `start_mission` with `mode='parallel_quotes'` or "
+    "`'sequential'` and check `get_calendar_availability` first.\n"
+    "- Poll `get_session_status` with `since_version` and `wait_for_change_secs` for updates; "
+    "if state becomes `needs_user_input`, inspect `pending_question` and reply via "
+    "`send_session_instruction`."
 )
 
 
@@ -216,8 +228,9 @@ def create_mcp_server(
     @mcp.tool(
         name="start_service_session",
         description=(
-            "Start a new autonomous customer service session (outbound voice call, "
-            "webchat, messaging, or portal) toward a target company."
+            "Start (or schedule) an autonomous customer service session on `portal`, `webchat`, "
+            "`webform`, `sms`, `email`, or `voice`. Prefer cheaper, faster self-service channels "
+            "(`portal` -> `webchat`/`webform`/`sms` -> `email` -> `voice`) whenever available."
         ),
     )
     async def start_service_session(

@@ -111,6 +111,12 @@ class UserNotifier:
             username=self._settings.email_username,
             app_password=self._settings.email_app_password,
             sender_name=self._settings.email_sender_name,
+            attachment_allowed_dirs=(
+                [*self._settings.attachment_allowed_dirs, self._settings.case_attachments_dir]
+                if self._settings.attachment_allowed_dirs and self._settings.case_attachments_dir
+                else list(self._settings.attachment_allowed_dirs)
+            ),
+            case_attachments_dir=self._settings.case_attachments_dir,
         )
         return self._email_transport
 
@@ -131,18 +137,42 @@ class UserNotifier:
         self._twilio_client = create_twilio_client(self._settings)
         return self._twilio_client
 
-    async def send_email(self, *, subject: str, body: str) -> bool:
-        """Send an outcome email to the user. Returns True if sent."""
+    async def send_email(
+        self,
+        *,
+        subject: str,
+        body: str,
+        attachments: list[str] | None = None,
+    ) -> bool:
+        """Send an outcome email to the user (optionally attaching downloaded files). Returns True if sent."""
         to_addr = self.resolve_email_recipient()
         transport = self._get_email_transport()
         if not to_addr or transport is None:
             logger.debug("[Notifier] Email not configured; skipping email notification.")
             return False
         try:
-            await transport.send_email(to_addr=to_addr, subject=subject, body=body)
+            if attachments:
+                await transport.send_email(
+                    to_addr=to_addr,
+                    subject=subject,
+                    body=body,
+                    attachments=attachments,
+                )
+            else:
+                await transport.send_email(to_addr=to_addr, subject=subject, body=body)
             logger.info(f"[Notifier] Sent email notification to {to_addr}: {subject!r}")
             return True
         except Exception as exc:
+            if attachments:
+                logger.warning(
+                    f"[Notifier] Email with attachments failed ({exc}); retrying without attachments."
+                )
+                try:
+                    await transport.send_email(to_addr=to_addr, subject=subject, body=body)
+                    return True
+                except Exception as exc2:
+                    logger.warning(f"[Notifier] Failed to send email to {to_addr}: {exc2}")
+                    return False
             logger.warning(f"[Notifier] Failed to send email to {to_addr}: {exc}")
             return False
 
@@ -254,7 +284,17 @@ class UserNotifier:
                 body_parts.append(f"\nRecording: {session.status.recording_path}")
             if transcript_lines:
                 body_parts.append("\nTranscript:\n" + "\n".join(transcript_lines))
-            email_sent = await self.send_email(subject=subject, body="\n".join(body_parts))
+            email_attachments: list[str] | None = None
+            if event == "completed":
+                raw_dl = session.driver_context.get("downloaded_files") or []
+                existing_dl = [str(p) for p in raw_dl if p and Path(str(p)).is_file()][:5]
+                if existing_dl:
+                    email_attachments = existing_dl
+            email_sent = await self.send_email(
+                subject=subject,
+                body="\n".join(body_parts),
+                attachments=email_attachments,
+            )
 
         return (email_sent, sms_sent)
 

@@ -52,7 +52,8 @@ You are navigating the {brief.company_name} online account portal ({brief.target
 3. **Efficiency & Accuracy:**
    - Inspect the page snapshot (visible text + numbered interactive elements `[ref_id]`) carefully before acting.
    - Do not repeat the same click if the page did not change; try a different link or scroll.
-   - As soon as you have gathered all information or downloaded all documents required by the Resolution Goal, call `complete_session(outcome="resolved", summary=...)` immediately with exact concrete numbers, dates, plan names, and any saved file paths.
+   - **Saving statements, receipts, or invoices as PDF:** If a tax receipt, statement, invoice, or confirmation is rendered on-screen or only offers a "Print" / "Print Statement" button (rather than a direct file download), ALWAYS call `save_page_pdf(filename_hint=...)` to save a clean PDF copy before calling `complete_session`.
+   - As soon as you have gathered all information or downloaded/saved all documents required by the Resolution Goal, call `complete_session(outcome="resolved", summary=...)` immediately with exact concrete numbers, dates, plan names, and any saved file paths.
    - If the portal cannot self-serve the request (e.g., requires disputing a charge or speaking to a rep), call `complete_session(outcome="needs_escalation", summary=...)` summarizing what you found and recommending webchat/email/voice.
 """
 
@@ -134,6 +135,30 @@ PORTAL_TOOLS: list[dict[str, Any]] = [
                     "seconds": {"type": "number", "minimum": 1, "maximum": 5},
                 },
                 "required": ["seconds"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_page_pdf",
+            "description": (
+                "Print/save the current portal page as a clean PDF file (works for on-screen tax "
+                "statements, receipts, invoices, and pages with a 'Print Statement' button instead "
+                "of a direct download link). Saved PDFs are automatically attached to the owner's "
+                "completion email."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename_hint": {
+                        "type": "string",
+                        "description": (
+                            "Short descriptive filename (e.g. 'amnesty-fy25-26-tax-receipt.pdf')."
+                        ),
+                    },
+                },
+                "required": ["filename_hint"],
             },
         },
     },

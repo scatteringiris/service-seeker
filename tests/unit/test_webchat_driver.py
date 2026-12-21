@@ -372,6 +372,8 @@ async def test_invoke_llm_turn_retries_transient_error_and_survives_failure(monk
 
 @pytest.mark.asyncio
 async def test_concurrent_user_data_dir_guard(tmp_path) -> None:
+    import asyncio
+
     from service_seeker.channels.webchat.driver import (
         _ACTIVE_USER_DATA_DIRS,
         WebchatChannelDriver,
@@ -398,9 +400,15 @@ async def test_concurrent_user_data_dir_guard(tmp_path) -> None:
             )
         )
         runtime = _WebchatRuntime(messages=[{"role": "system", "content": "sys"}])
-        await driver._run_session_loop(session, runtime)
-        assert session.status.state == SessionState.FAILED
-        assert session.status.error_message is not None
-        assert "already in use" in session.status.error_message
+        task = asyncio.create_task(driver._run_session_loop(session, runtime))
+        await asyncio.sleep(0.05)
+        # Concurrent session queues cleanly instead of crashing immediately
+        assert session.status.state == SessionState.WAITING_IN_QUEUE
+        assert any(a.action_type == "browser_profile_queued" for a in session.status.actions)
+        runtime.stop_event.set()
+        try:
+            await asyncio.wait_for(task, timeout=2.0)
+        except asyncio.CancelledError:
+            pass
     finally:
         _ACTIVE_USER_DATA_DIRS.discard(resolved)

@@ -757,6 +757,7 @@ class _PortalRuntime:
     last_controls: dict[int, dict[str, Any]] = field(default_factory=dict)
     downloaded_files: list[str] = field(default_factory=list)
     download_tasks: list[asyncio.Task[None]] = field(default_factory=list)
+    downloads_dir: Path | None = None
     display: str = ""
     handoff_gateway: WebchatHandoffGateway | None = None
     waiting_for_otp: bool = False
@@ -1195,16 +1196,31 @@ class PortalChannelDriver(ChannelDriver):
         xvfb: XvfbDisplay | None = None
         browser = None
         context = None
-        acquired_user_data_dir = ""
+        profile_stack = contextlib.AsyncExitStack()
         use_headless = bool(self._settings.webchat_headless)
-        downloads_dir = (
-            Path(self._settings.email_state_file).expanduser().parent / "downloads"
-            if self._settings.email_state_file
-            else Path.home() / ".local" / "share" / "service-seeker" / "downloads"
-        )
+        if (self._settings.case_attachments_dir or "").strip():
+            downloads_dir = Path(self._settings.case_attachments_dir).expanduser() / "portal"
+        elif self._settings.email_state_file:
+            downloads_dir = Path(self._settings.email_state_file).expanduser().parent / "downloads"
+        else:
+            downloads_dir = Path.home() / ".local" / "share" / "service-seeker" / "downloads"
         downloads_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(downloads_dir, 0o700)
+        runtime.downloads_dir = downloads_dir
 
         try:
+            from service_seeker.channels.webchat.driver import acquire_browser_profile
+
+            profile_dir_raw = (self._settings.webchat_user_data_dir or "").strip()
+            resolved_profile_str = ""
+            if profile_dir_raw:
+                profile_dir = Path(profile_dir_raw).expanduser().resolve()
+                resolved_profile_str = str(profile_dir)
+                await profile_stack.enter_async_context(
+                    acquire_browser_profile(resolved_profile_str, session, runtime.stop_event)
+                )
+
             launch_env: dict[str, str] | None = None
             if not use_headless:
                 xvfb = XvfbDisplay(width=1280, height=800)
@@ -1219,20 +1235,8 @@ class PortalChannelDriver(ChannelDriver):
                     "--window-size=1280,800",
                     "--window-position=0,0",
                 ]
-                from service_seeker.channels.webchat.driver import _ACTIVE_USER_DATA_DIRS
-
-                profile_dir_raw = (self._settings.webchat_user_data_dir or "").strip()
-                if profile_dir_raw:
-                    profile_dir = Path(profile_dir_raw).expanduser().resolve()
-                    resolved_profile_str = str(profile_dir)
-                    if resolved_profile_str in _ACTIVE_USER_DATA_DIRS:
-                        raise RuntimeError(
-                            f"webchat_user_data_dir {resolved_profile_str!r} is already in use by "
-                            "another active browser session."
-                        )
-                    _ACTIVE_USER_DATA_DIRS.add(resolved_profile_str)
-                    acquired_user_data_dir = resolved_profile_str
-                    profile_dir.mkdir(parents=True, exist_ok=True)
+                if resolved_profile_str:
+                    Path(resolved_profile_str).mkdir(parents=True, exist_ok=True)
                     context = await pw.chromium.launch_persistent_context(
                         resolved_profile_str,
                         headless=use_headless,
@@ -1266,6 +1270,9 @@ class PortalChannelDriver(ChannelDriver):
                             with contextlib.suppress(OSError):
                                 os.chmod(dest, 0o600)
                             runtime.downloaded_files.append(str(dest))
+                            session.driver_context.setdefault("downloaded_files", []).append(
+                                str(dest)
+                            )
                             session.record_action("portal_download", str(dest))
                             logger.info(f"[Portal] Saved download -> {dest}")
                         except Exception as exc:
@@ -1489,10 +1496,7 @@ class PortalChannelDriver(ChannelDriver):
             if xvfb is not None:
                 with contextlib.suppress(Exception):
                     await xvfb.stop()
-            if acquired_user_data_dir:
-                from service_seeker.channels.webchat.driver import _ACTIVE_USER_DATA_DIRS
-
-                _ACTIVE_USER_DATA_DIRS.discard(acquired_user_data_dir)
+            await profile_stack.aclose()
 
     async def _execute_tool(
         self,
@@ -1580,6 +1584,55 @@ class PortalChannelDriver(ChannelDriver):
             secs = max(1.0, min(5.0, float(args.get("seconds") or 2.0)))
             await page.wait_for_timeout(int(secs * 1000))
             return f"Waited {secs:.1f}s."
+
+        if name == "save_page_pdf":
+            import base64
+
+            raw_hint = str(args.get("filename_hint") or "statement.pdf").strip()
+            safe_name = "".join(
+                ch if (ch.isalnum() or ch in "._-") else "_" for ch in Path(raw_hint).name
+            ).strip("._-")
+            if not safe_name:
+                safe_name = "statement"
+            if not safe_name.lower().endswith(".pdf"):
+                safe_name += ".pdf"
+            target_dir = runtime.downloads_dir or (
+                Path(self._settings.case_attachments_dir).expanduser() / "portal"
+                if (self._settings.case_attachments_dir or "").strip()
+                else Path.home() / ".local" / "share" / "service-seeker" / "downloads"
+            )
+            target_dir.mkdir(parents=True, exist_ok=True)
+            dest = target_dir / f"{session.status.session_id}_{safe_name}"
+            cdp = None
+            try:
+                cdp = await page.context.new_cdp_session(page)
+                pdf_res = await cdp.send(
+                    "Page.printToPDF",
+                    {
+                        "printBackground": True,
+                        "preferCSSPageSize": True,
+                    },
+                )
+                pdf_bytes = base64.b64decode(pdf_res.get("data", ""))
+                if not pdf_bytes:
+                    return "Error saving PDF: Chromium returned empty PDF payload."
+                fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(pdf_bytes)
+                with contextlib.suppress(OSError):
+                    os.chmod(dest, 0o600)
+                runtime.downloaded_files.append(str(dest))
+                session.driver_context.setdefault("downloaded_files", []).append(str(dest))
+                session.record_action("portal_pdf_saved", str(dest))
+                logger.info(f"[Portal] Saved page PDF ({len(pdf_bytes)} bytes) -> {dest}")
+                return f"Saved PDF ({len(pdf_bytes)} bytes) to {dest}."
+            except Exception as exc:
+                logger.warning(f"[Portal] save_page_pdf failed: {exc}")
+                return f"Error saving page as PDF: {exc}"
+            finally:
+                if cdp is not None:
+                    with contextlib.suppress(Exception):
+                        await cdp.detach()
 
         if name == "request_human_handoff":
             reason = str(args.get("reason") or "Human verification required").strip()

@@ -64,6 +64,80 @@ if TYPE_CHECKING:
 _DEFAULT_INACTIVITY_REPLY = "Yes, I'm still here, thank you!"
 _LIVE_INSTRUCTION_MARKER_RE = re.compile(r"\[\s*LIVE USER INSTRUCTION", re.IGNORECASE)
 _ACTIVE_USER_DATA_DIRS: set[str] = set()
+_BROWSER_PROFILE_LOCKS: dict[str, asyncio.Lock] = {}
+_BROWSER_PROFILE_HOLDERS: dict[str, str] = {}
+
+
+@contextlib.asynccontextmanager
+async def acquire_browser_profile(
+    profile_dir: str,
+    session: ManagedSession,
+    stop_event: asyncio.Event,
+) -> Any:
+    """Serialize access to a persistent Chromium `user_data_dir` via a shared FIFO queue.
+
+    If another `portal` or `webchat` session currently holds `profile_dir`, transitions
+    `session` into `WAITING_IN_QUEUE` (without starting Xvfb or crashing) and yields as soon
+    as the previous browser session finishes. Exits immediately if `stop_event` is set.
+    """
+    lock = _BROWSER_PROFILE_LOCKS.setdefault(profile_dir, asyncio.Lock())
+    acquired = False
+    if lock.locked() or profile_dir in _ACTIVE_USER_DATA_DIRS:
+        holder = _BROWSER_PROFILE_HOLDERS.get(profile_dir) or "another active browser session"
+        msg = (
+            f"Queued for browser profile (waiting on {holder}); "
+            "will launch automatically once free."
+        )
+        session.record_action("browser_profile_queued", msg)
+        session.set_state(SessionState.WAITING_IN_QUEUE, detail=msg)
+        logger.info(
+            f"[BrowserQueue] Session {session.status.session_id} ({session.brief.company_name}) "
+            f"waiting on {holder} for profile {profile_dir}"
+        )
+
+    acq_task = asyncio.create_task(lock.acquire())
+    stop_task = asyncio.create_task(stop_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {acq_task, stop_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending:
+            p.cancel()
+        if acq_task in done and not acq_task.cancelled():
+            acquired = True
+        else:
+            with contextlib.suppress(asyncio.CancelledError):
+                await acq_task
+            if lock.locked() and acq_task.done() and not acq_task.cancelled():
+                lock.release()
+            raise asyncio.CancelledError("Cancelled while waiting in browser profile queue")
+    except BaseException:
+        if not acq_task.done():
+            acq_task.cancel()
+        if not stop_task.done():
+            stop_task.cancel()
+        if acquired:
+            lock.release()
+        raise
+
+    while profile_dir in _ACTIVE_USER_DATA_DIRS and not stop_event.is_set():
+        await asyncio.sleep(0.1)
+    if stop_event.is_set():
+        lock.release()
+        raise asyncio.CancelledError("Cancelled before browser launch")
+
+    _ACTIVE_USER_DATA_DIRS.add(profile_dir)
+    _BROWSER_PROFILE_HOLDERS[profile_dir] = (
+        f"{session.brief.company_name} ({session.status.session_id})"
+    )
+    try:
+        yield profile_dir
+    finally:
+        _ACTIVE_USER_DATA_DIRS.discard(profile_dir)
+        _BROWSER_PROFILE_HOLDERS.pop(profile_dir, None)
+        lock.release()
+
 
 _FACT_KEY_ALIASES: dict[str, str] = {
     "e-mail": "email",
@@ -272,6 +346,7 @@ class WebchatChannelDriver(ChannelDriver):
         context = None
         xvfb: XvfbDisplay | None = None
         acquired_user_data_dir = ""
+        profile_stack = contextlib.AsyncExitStack()
 
         max_hold_secs = max(60.0, float(session.brief.max_hold_minutes) * 60.0)
         loop = asyncio.get_running_loop()
@@ -282,12 +357,9 @@ class WebchatChannelDriver(ChannelDriver):
                 resolved_dir = str(
                     Path(self._settings.webchat_user_data_dir).expanduser().resolve()
                 )
-                if resolved_dir in _ACTIVE_USER_DATA_DIRS:
-                    raise RuntimeError(
-                        f"webchat_user_data_dir {resolved_dir!r} is already in use by another active session."
-                    )
-                _ACTIVE_USER_DATA_DIRS.add(resolved_dir)
-                acquired_user_data_dir = resolved_dir
+                acquired_user_data_dir = await profile_stack.enter_async_context(
+                    acquire_browser_profile(resolved_dir, session, runtime.stop_event)
+                )
 
             launch_kwargs: dict[str, Any] = {"headless": self._settings.webchat_headless}
             if not self._settings.webchat_headless:
@@ -504,8 +576,6 @@ class WebchatChannelDriver(ChannelDriver):
             if session.status.state not in TERMINAL_STATES:
                 session.set_state(SessionState.FAILED, detail=str(exc))
         finally:
-            if acquired_user_data_dir:
-                _ACTIVE_USER_DATA_DIRS.discard(acquired_user_data_dir)
             if runtime.llm_client is not None:
                 with contextlib.suppress(Exception):
                     await runtime.llm_client.close()
@@ -522,6 +592,7 @@ class WebchatChannelDriver(ChannelDriver):
             if xvfb is not None:
                 with contextlib.suppress(Exception):
                     await xvfb.stop()
+            await profile_stack.aclose()
 
     async def _wait_for_chat_surface(
         self,

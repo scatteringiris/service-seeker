@@ -377,12 +377,24 @@ async def detect_captcha_or_bot_gate(page: Any) -> str | None:
             marker in frame_url
             for marker in ("challenges.cloudflare.com", "recaptcha", "hcaptcha.com")
         ):
+            # Ignore passive invisible reCAPTCHA v3 background badges (e.g. on normal login pages)
+            if "recaptcha" in frame_url and "size=invisible" in frame_url:
+                continue
             return f"Anti-bot verification iframe detected ({frame_url})"
 
         for selector, label in _CAPTCHA_IFRAME_SELECTORS:
             try:
-                count = await frame.locator(selector).count()
+                loc = frame.locator(selector)
+                count = await loc.count()
                 if count > 0:
+                    first = loc.first
+                    if hasattr(first, "is_visible") and not await first.is_visible():
+                        continue
+                    # Ignore invisible reCAPTCHA v3 badge iframes (size=invisible / .grecaptcha-badge)
+                    if "recaptcha" in selector.lower() and hasattr(first, "get_attribute"):
+                        src_attr = str(await first.get_attribute("src") or "").lower()
+                        if "size=invisible" in src_attr:
+                            continue
                     return f"{label} challenge detected on page"
             except Exception:
                 continue

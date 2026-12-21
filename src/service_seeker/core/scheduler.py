@@ -292,6 +292,26 @@ class SessionScheduler:
 
         when_utc = scheduled_for.astimezone(UTC)
         since_utc = only_if_no_reply_since.astimezone(UTC) if only_if_no_reply_since else None
+
+        # Prevent accidental duplicate pending jobs for the same company/channel/time window
+        norm_company = brief.company_name.strip().lower()
+        norm_target = brief.target.strip().lower()
+        for existing in self._jobs.values():
+            if existing.status != "pending":
+                continue
+            if existing.brief.channel != brief.channel:
+                continue
+            same_entity = (
+                existing.brief.company_name.strip().lower() == norm_company
+                and existing.brief.target.strip().lower() == norm_target
+            ) or (brief.case_id and existing.brief.case_id == brief.case_id)
+            if same_entity and abs((existing.scheduled_for - when_utc).total_seconds()) <= 300.0:
+                raise ValueError(
+                    f"Duplicate pending scheduled job {existing.job_id} already exists for "
+                    f"{brief.company_name} ({brief.channel.value}) at "
+                    f"{existing.scheduled_for.isoformat()}. Cancel it first if rescheduling."
+                )
+
         job = ScheduledJob(
             scheduled_for=when_utc,
             brief=brief,
