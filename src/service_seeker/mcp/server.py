@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired, TypedDict
 
 import httpx
 from loguru import logger
@@ -48,6 +48,17 @@ from service_seeker.core.session_manager import (
     SessionNotFoundError,
     UnsupportedChannelError,
 )
+
+
+class MissionCandidateInput(TypedDict):
+    """Input schema for a provider candidate in `start_mission` / `update_mission`."""
+
+    company_name: str
+    rating_summary: NotRequired[str]
+    webform_url: NotRequired[str]
+    email: NotRequired[str]
+    phone: NotRequired[str]
+    sms_number: NotRequired[str]
 
 
 def _extract_remote_tool_result(result: Any) -> Any:
@@ -240,8 +251,12 @@ def create_mcp_server(
         name="start_service_session",
         description=(
             "Start (or schedule) an autonomous customer service session on `portal`, `webchat`, "
-            "`webform`, `sms`, `email`, or `voice`. Prefer cheaper, faster self-service channels "
-            "(`portal` -> `webchat`/`webform`/`sms` -> `email` -> `voice`) whenever available."
+            "`webform`, `sms`, `email`, or `voice`. Always set `channel` explicitly (the default "
+            "`voice` is legacy-only) and prefer cheaper, faster self-service channels "
+            "(`portal` -> `webchat`/`webform`/`sms` -> `email` -> `voice`) whenever available. "
+            "Use `start_service_session` for a single provider on a chosen channel (passing `case_id` "
+            "to carry history if you follow up on another channel later); use `start_mission` when "
+            "you want automatic hands-off fallback across channels or multiple providers."
         ),
     )
     async def start_service_session(
@@ -671,7 +686,9 @@ def create_mcp_server(
         description=(
             "Trigger an immediate assistant mailbox sweep: polls active email sessions, captures "
             "verified owner-forwarded emails (and attachments) into persistent Cases for MCP "
-            "follow-up, archives routine clutter, and emails a digest if anything needs attention."
+            "follow-up, archives routine clutter, and emails a digest if anything needs attention. "
+            "Call this before creating a new Case if the user just forwarded an email/receipt to "
+            "the assistant, or whenever checking immediately for a recent vendor reply."
         ),
     )
     async def check_mailbox_now(
@@ -813,17 +830,19 @@ def create_mcp_server(
     @mcp.tool(
         name="start_mission",
         description=(
-            "Start a persistent multi-provider Mission (e.g. booking a termite inspection or "
-            "plumber across a ranked shortlist of candidates). Automatically creates an isolated "
-            "Case per candidate, tries preferred channels in order (webform -> email -> sms -> voice), "
-            "falls back across channels/providers on failure or decline, and pauses for owner GO/NEXT "
-            "before any paid or binding commitment."
+            "Start a persistent Mission across a ranked shortlist of providers (or a 1-candidate "
+            "list when you want automatic hands-off channel fallback for a single provider). "
+            "Automatically creates an isolated Case per candidate, tries `preferred_channels` in "
+            "order (`webform` -> `email` -> `sms` -> `voice`), falls back across channels/providers "
+            "on failure or decline, and pauses for owner GO/NEXT before any paid or binding "
+            "commitment. Each candidate object requires `company_name` and accepts optional "
+            "`webform_url`, `email`, `phone`, `sms_number`, and `rating_summary`."
         ),
     )
     async def start_mission(
         title: str,
         goal: str,
-        candidates: list[dict[str, Any]],
+        candidates: list[MissionCandidateInput],
         availability: str = "",
         mode: Literal["sequential", "parallel_quotes"] = "sequential",
         preferred_channels: list[str] | None = None,
@@ -941,7 +960,7 @@ def create_mcp_server(
         mission_id: str,
         decision: Literal["go", "next", "cancel"] | None = None,
         note: str = "",
-        add_candidates: list[dict[str, Any]] | None = None,
+        add_candidates: list[MissionCandidateInput] | None = None,
     ) -> dict[str, Any]:
         """Apply an owner decision or add candidates to an existing Mission."""
         try:
