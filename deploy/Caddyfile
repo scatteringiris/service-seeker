@@ -15,7 +15,7 @@
 	}
 
 	# Explicit allow-list of Service Seeker endpoints (keeps /health internal-only)
-	@allowed path /mcp /mcp/* /.well-known/* /oauth/* /twilio/* /twiml/* /ws/* /status-callback/* /sip-bridge/*
+	@allowed path /mcp /mcp/* /.well-known/* /oauth/* /twilio/* /twiml/* /ws/* /status-callback/* /sip-bridge/* /attachments/*
 	handle @allowed {
 		reverse_proxy service-seeker:8765 {
 			flush_interval -1

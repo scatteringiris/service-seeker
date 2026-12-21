@@ -74,6 +74,7 @@ def make_e2e_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "openai_api_key": "",
         "gemini_api_key": "",
         "webchat_allow_local_http": True,
+        "webchat_handoff_enabled": False,
     }
     defaults.update(overrides)
     return Settings(_env_file=None, **defaults)  # type: ignore[call-arg]

@@ -18,6 +18,12 @@ from service_seeker.channels.voice.driver import VoiceChannelDriver
 from service_seeker.channels.webchat.driver import WebchatChannelDriver
 from service_seeker.channels.webform.driver import WebformChannelDriver
 from service_seeker.config import Settings, get_settings
+from service_seeker.core.attachments import (
+    AttachmentTokenStore,
+    extract_attachment_text,
+    list_safe_case_attachments,
+    resolve_safe_case_attachment,
+)
 from service_seeker.core.calendar import CalendarNotConfiguredError, GoogleCalendarClient
 from service_seeker.core.case_store import CaseNotFoundError, CaseStatus, CaseStore
 from service_seeker.core.mission import (
@@ -123,7 +129,9 @@ _SERVER_INSTRUCTIONS = (
     "`'sequential'` and check `get_calendar_availability` first.\n"
     "- Poll `get_session_status` with `since_version` and `wait_for_change_secs` for updates; "
     "if state becomes `needs_user_input`, inspect `pending_question` and reply via "
-    "`send_session_instruction`."
+    "`send_session_instruction`.\n"
+    "- Attachments & downloaded PDFs: Use `list_case_attachments` and `get_case_attachment` to "
+    "read extracted text or generate a short-lived HTTPS download link for the user."
 )
 
 
@@ -155,6 +163,7 @@ def create_mcp_server(
     notifier: UserNotifier | None = None,
     mission_runner: MissionRunner | None = None,
     mailbox_monitor: MailboxMonitor | None = None,
+    attachment_token_store: AttachmentTokenStore | None = None,
 ) -> MCPServer:
     """Create and configure the `service-seeker` MCPServer with session & scheduler tools."""
     resolved_settings = settings or get_settings()
@@ -1036,5 +1045,82 @@ def create_mcp_server(
             raise ToolError(str(exc)) from exc
         except Exception as exc:
             raise ToolError(f"Failed creating Google Calendar event: {exc}") from exc
+
+    resolved_attachment_tokens = attachment_token_store or AttachmentTokenStore()
+
+    @mcp.tool(
+        name="list_case_attachments",
+        description=(
+            "List saved attachments (forwarded email files, portal downloads, and saved PDFs) "
+            "stored under case_attachments_dir, optionally filtered by case_id or session_id."
+        ),
+    )
+    async def list_case_attachments(
+        case_id: str = "",
+        session_id: str = "",
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """List saved attachments under `case_attachments_dir` (newest first)."""
+        return list_safe_case_attachments(
+            resolved_settings.case_attachments_dir,
+            case_id=case_id,
+            session_id=session_id,
+            limit=limit,
+        )
+
+    @mcp.tool(
+        name="get_case_attachment",
+        description=(
+            "Retrieve a saved case or portal attachment (PDF, receipt, invoice, etc.) for remote "
+            "MCP clients: returns extracted text (when available), a 15-minute signed HTTPS "
+            "download link, and optionally base64 bytes (for files <= 2 MB)."
+        ),
+    )
+    async def get_case_attachment(
+        path_or_filename: str,
+        include_text: bool = True,
+        include_base64: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect and/or generate a short-lived HTTPS download link for a saved case attachment."""
+        import base64
+        import mimetypes
+        from urllib.parse import quote
+
+        try:
+            resolved_path = resolve_safe_case_attachment(
+                path_or_filename, resolved_settings.case_attachments_dir
+            )
+        except SafetyError as exc:
+            raise ToolError(str(exc)) from exc
+
+        st = resolved_path.stat()
+        mime, _ = mimetypes.guess_type(resolved_path.name)
+        download_url = ""
+        expires_in = 0
+        pub_base = (resolved_settings.public_base_url or "").strip().rstrip("/")
+        if pub_base.startswith(("https://", "http://")):
+            tok, expires_in = resolved_attachment_tokens.issue_token(resolved_path)
+            download_url = f"{pub_base}/attachments/{tok}/{quote(resolved_path.name)}"
+
+        result: dict[str, Any] = {
+            "filename": resolved_path.name,
+            "path": str(resolved_path),
+            "size_bytes": st.st_size,
+            "mime_type": mime or "application/octet-stream",
+            "download_url": download_url,
+            "download_url_expires_in_secs": expires_in,
+        }
+        if include_text:
+            result["extracted_text"] = extract_attachment_text(resolved_path)
+        if include_base64:
+            if st.st_size > 2_000_000:
+                result["base64_omitted_reason"] = (
+                    "File exceeds 2 MB inline base64 limit; use download_url."
+                )
+            else:
+                result["content_base64"] = base64.b64encode(resolved_path.read_bytes()).decode(
+                    "ascii"
+                )
+        return result
 
     return mcp

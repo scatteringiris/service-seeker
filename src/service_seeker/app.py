@@ -8,8 +8,8 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -25,6 +25,7 @@ from service_seeker.channels.voice.webhooks import create_voice_router
 from service_seeker.channels.webchat.driver import WebchatChannelDriver
 from service_seeker.channels.webform.driver import WebformChannelDriver
 from service_seeker.config import Settings, get_settings
+from service_seeker.core.attachments import AttachmentTokenStore
 from service_seeker.core.case_store import CaseStore
 from service_seeker.core.mission import MissionRunner, MissionStore
 from service_seeker.core.models import TERMINAL_STATES
@@ -234,6 +235,8 @@ def create_app(
             settings=resolved_settings,
         )
 
+    attachment_token_store = AttachmentTokenStore()
+
     mcp_server = create_mcp_server(
         session_manager=session_manager,
         settings=resolved_settings,
@@ -242,6 +245,7 @@ def create_app(
         notifier=notifier,
         mission_runner=mission_runner,
         mailbox_monitor=mailbox_monitor,
+        attachment_token_store=attachment_token_store,
     )
     mcp_app = mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
@@ -274,6 +278,7 @@ def create_app(
     app.state.mailbox_monitor = mailbox_monitor
     app.state.mcp_server = mcp_server
     app.state.sip_bridge_hub = resolved_hub
+    app.state.attachment_token_store = attachment_token_store
 
     @app.get("/health")
     async def health_check() -> dict[str, object]:
@@ -287,6 +292,24 @@ def create_app(
             "active_sessions": active_sessions,
             "sip_bridge_connected": resolved_hub.is_connected,
         }
+
+    @app.get("/attachments/{token}/{filename}")
+    async def download_case_attachment(token: str, filename: str) -> FileResponse:
+        """Serve a case/portal attachment using a short-lived unguessable download token."""
+        resolved = attachment_token_store.resolve_token(
+            token,
+            case_attachments_dir=resolved_settings.case_attachments_dir,
+        )
+        if resolved is None or resolved.name != filename:
+            raise HTTPException(status_code=404, detail="Attachment link expired or not found.")
+        return FileResponse(
+            path=str(resolved),
+            filename=resolved.name,
+            headers={
+                "Cache-Control": "no-store, private",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     app.include_router(
         create_voice_router(
