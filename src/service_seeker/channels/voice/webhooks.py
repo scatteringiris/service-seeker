@@ -230,6 +230,14 @@ def create_voice_router(
                         SessionState.RESOLVED,
                         detail="Call completed with outcome summary",
                     )
+                elif session.driver_context.get("pipeline_task") is not None and (
+                    session.status.transcript
+                ):
+                    # Defer terminal state to run_voice_pipeline's finally block so
+                    # summarize_voice_call() can evaluate the transcript first.
+                    session.driver_context["remote_hangup_detail"] = (
+                        "Remote party ended the call before resolution was confirmed"
+                    )
                 else:
                     if not session.status.error_message:
                         session.status.error_message = (

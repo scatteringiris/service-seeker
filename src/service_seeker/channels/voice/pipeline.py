@@ -3057,6 +3057,8 @@ async def run_voice_pipeline(
                     if outcome in ("resolved", "needs_followup")
                     else SessionState.FAILED
                 )
+                if target_state == SessionState.RESOLVED:
+                    session.status.error_message = None
                 session.set_state(target_state, detail=summary)
                 if saved_recording_dir is not None and saved_recording_stem is not None:
                     try:
@@ -3070,6 +3072,13 @@ async def run_voice_pipeline(
                 logger.warning(
                     f"[Voice] Post-call transcript summary failed: {type(exc).__name__}: {exc}"
                 )
+        if session.status.state not in TERMINAL_STATES and session.driver_context.get(
+            "remote_hangup_detail"
+        ):
+            hangup_detail = str(session.driver_context["remote_hangup_detail"])
+            if not session.status.error_message:
+                session.status.error_message = hangup_detail
+            session.set_state(SessionState.FAILED, detail=hangup_detail)
         if classifier_http is not None:
             with contextlib.suppress(Exception):
                 await classifier_http.aclose()

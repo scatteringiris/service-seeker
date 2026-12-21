@@ -647,6 +647,15 @@ def apply_sip_call_status(session: ManagedSession, call_status: str, detail: str
                     SessionState.RESOLVED,
                     detail="SIP call completed with outcome summary",
                 )
+            elif session.driver_context.get("pipeline_task") is not None and (
+                session.status.transcript
+            ):
+                # Defer terminal classification to run_voice_pipeline's finally block so
+                # summarize_voice_call() can classify a completed conversation before
+                # failure notifications fire.
+                session.driver_context["remote_hangup_detail"] = (
+                    detail or "Remote party ended the SIP call before resolution was confirmed"
+                )
             else:
                 if not session.status.error_message:
                     session.status.error_message = (

@@ -320,6 +320,17 @@ def test_apply_sip_call_status_transitions() -> None:
     assert s_dropped.status.state == SessionState.FAILED
     assert s_dropped.status.error_message is not None
 
+    # Active pipeline + captured transcript -> defer terminal state to pipeline post-call summarizer
+    s_deferred = _make_sess(SessionState.IN_CONVERSATION, outcome_summary=None)
+    s_deferred.driver_context["pipeline_task"] = object()
+    s_deferred.add_transcript("remote_human", "Your account is eligible. Have a good day.")
+    apply_sip_call_status(s_deferred, "completed", "Remote party hung up (OPTIONS SIP 481)")
+    assert s_deferred.status.state == SessionState.IN_CONVERSATION
+    assert (
+        s_deferred.driver_context["remote_hangup_detail"]
+        == "Remote party hung up (OPTIONS SIP 481)"
+    )
+
     # Completed with outcome_summary -> RESOLVED
     s_resolved = _make_sess(SessionState.IN_CONVERSATION, outcome_summary="Ticket confirmed")
     apply_sip_call_status(s_resolved, "completed", "Remote BYE")
