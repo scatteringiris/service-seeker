@@ -1182,7 +1182,13 @@ class SipCallSession:
 
                 if code in (180, 183):
                     await self._emit_status("ringing", f"SIP {code} {msg.reason}")
-                    if code == 183 and msg.body and not self._media_started:
+                    if code == 180 and not self._media_started:
+                        logger.info(
+                            f"[SIP {self.session_id}] Pre-warming media bridge during SIP 180 Ringing"
+                        )
+                        self._ringing_prewarm = True
+                        self._start_media_bridge()
+                    elif code == 183 and msg.body and not self._media_started:
                         if not sdp_supports_pcmu(msg.body):
                             logger.warning(
                                 f"[SIP {self.session_id}] Early media SDP does not advertise PCMU (PT 0)"
@@ -1447,6 +1453,34 @@ class SipCallSession:
         in_gap = False
 
         while not self._stop_event.is_set():
+            # During SIP 180 Ringing pre-warm (before 200 OK and without 183 early media),
+            # feed 20ms digital silence frames so gpt-live-1.2 completes WS handshake and
+            # session.started before the callee answers.
+            if (
+                getattr(self, "_ringing_prewarm", False)
+                and not self._answered
+                and self._remote_rtp_addr is None
+                and self._rtp_queue.empty()
+            ):
+                await asyncio.sleep(0.02)
+                ts_ms = int((time.monotonic() - start_mono) * 1000)
+                frame = {
+                    "event": "media",
+                    "sequenceNumber": str(seq_num),
+                    "streamSid": self.stream_sid,
+                    "media": {
+                        "track": "inbound",
+                        "chunk": str(chunk_num),
+                        "timestamp": str(ts_ms),
+                        "payload": base64.b64encode(_ULAW_SILENCE_20MS).decode("ascii"),
+                    },
+                }
+                await ws.send(json.dumps(frame))
+                seq_num += 1
+                chunk_num += 1
+                last_frame_sent_mono = time.monotonic()
+                continue
+
             wait_secs = 0.02 if in_gap else (0.12 if chunk_num > 1 else 0.5)
             payload: bytes | None = None
             try:
@@ -1534,8 +1568,17 @@ class SipCallSession:
         return next_tick
 
     async def _queue_to_rtp_loop(self) -> None:
-        """Send 20ms-paced PCMU RTP packets and RFC 2833 DTMF packets to the remote SIP SBC."""
+        """Send 20ms-paced PCMU RTP packets and RFC 2833 DTMF packets to the remote SIP SBC.
+
+        Uses a 120ms (6-frame) playout jitter cushion on speech onset so 1x real-time
+        streams like `gpt-live-1.2` (200ms WebSocket frames) absorb trans-Pacific network
+        jitter without audible mid-sentence dropouts.
+        """
         next_tick = time.monotonic()
+        jitter_target_frames = 6  # 120ms @ 20ms/frame
+        playing_burst = False
+        priming_ticks = 0
+        silent_ticks = 0
 
         while not self._stop_event.is_set():
             if self._rtp_transport is None or self._remote_rtp_addr is None:
@@ -1600,7 +1643,28 @@ class SipCallSession:
                         next_tick = await self._pace_next_tick(next_tick)
                 continue
 
-            payload = self._outbound_audio.popleft() if self._outbound_audio else _ULAW_SILENCE_20MS
+            if not self._outbound_audio:
+                silent_ticks += 1
+                if silent_ticks >= 10:  # 200ms of silence -> re-prime on next speech burst
+                    playing_burst = False
+                    priming_ticks = 0
+                payload = _ULAW_SILENCE_20MS
+            elif not playing_burst:
+                if (
+                    len(self._outbound_audio) >= jitter_target_frames
+                    or priming_ticks >= jitter_target_frames
+                ):
+                    playing_burst = True
+                    priming_ticks = 0
+                    silent_ticks = 0
+                    payload = self._outbound_audio.popleft()
+                else:
+                    priming_ticks += 1
+                    payload = _ULAW_SILENCE_20MS
+            else:
+                silent_ticks = 0
+                payload = self._outbound_audio.popleft()
+
             pkt = build_rtp_packet(
                 payload_type=0,
                 seq=self._rtp_seq,
