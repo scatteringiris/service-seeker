@@ -95,7 +95,7 @@ async def test_voice_private_payment_conference_mutes_pipecat_and_forwards_dtmf(
         ]
     )
 
-    bridge = ConferenceBridgeWebSocket(rep_ws, rep_stream_sid="MZ_REP")
+    bridge = ConferenceBridgeWebSocket(rep_ws, rep_stream_sid="MZ_SIP_REP")
     done_ev = asyncio.Event()
 
     async def _on_disc() -> None:
@@ -120,7 +120,7 @@ async def test_voice_private_payment_conference_mutes_pipecat_and_forwards_dtmf(
     assert any(
         m.get("event") == "media" and m["media"]["payload"] == rep_audio_b64 for m in owner_ws.sent
     )
-    # Rep received raw Owner audio AND forwarded DTMF digit directly
+    # Rep received raw Owner audio AND forwarded DTMF digit directly (Local SIP dtmf_out)
     assert any(
         m.get("event") == "media" and m["media"]["payload"] == owner_audio_b64 for m in rep_ws.sent
     )
@@ -128,6 +128,48 @@ async def test_voice_private_payment_conference_mutes_pipecat_and_forwards_dtmf(
     # Zero owner audio buffered in RAM for Whisper transcription
     assert bridge.get_owner_wav_bytes() == b""
     assert bridge.private_mode is False
+
+
+@pytest.mark.asyncio
+async def test_voice_private_payment_twilio_rep_emits_inband_dtmf_media() -> None:
+    """On Twilio PSTN rep legs, owner keypad presses synthesize in-band mu-law DTMF media frames."""
+    rep_ws = _FakeWS()
+    owner_ws = _FakeWS(
+        incoming=[
+            {
+                "type": "websocket.receive",
+                "text": json.dumps(
+                    {
+                        "event": "dtmf",
+                        "streamSid": "MZ_OWNER",
+                        "dtmf": {"digit": "5"},
+                    }
+                ),
+            },
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"event": "stop", "streamSid": "MZ_OWNER"}),
+            },
+        ]
+    )
+    bridge = ConferenceBridgeWebSocket(rep_ws, rep_stream_sid="MZ_TWILIO_REP")
+    done_ev = asyncio.Event()
+
+    async def _on_disc() -> None:
+        done_ev.set()
+
+    await bridge.attach_owner(
+        owner_ws,
+        "MZ_OWNER",
+        on_disconnect=_on_disc,
+        private_mode=True,
+    )
+    await asyncio.wait_for(done_ev.wait(), timeout=2.0)
+
+    # Should emit 8 in-band 20ms mu-law media frames (120ms tone + 40ms silence) and NO dtmf_out
+    assert not any(m.get("event") == "dtmf_out" for m in rep_ws.sent)
+    media_frames = [m for m in rep_ws.sent if m.get("event") == "media"]
+    assert len(media_frames) == 8
 
 
 def test_private_payment_conference_whisper_twiml() -> None:
@@ -216,6 +258,8 @@ def test_extract_payment_urls() -> None:
     text = (
         "Hi Alex, please pay your invoice online here: "
         "https://invoice.stripe.com/i/acct_123/live_456. "
+        "View our privacy policy at https://acme.example.com/privacy or unsubscribe at "
+        "https://acme.example.com/unsubscribe. "
         "Ignore insecure http://evil.example.com/pay."
     )
     urls = extract_payment_urls(text)

@@ -115,6 +115,47 @@ class OwnerConferenceState:
     on_owner_left: Callable[[str], Awaitable[None]] | None = None
 
 
+_DTMF_FREQS: dict[str, tuple[float, float]] = {
+    "1": (697.0, 1209.0),
+    "2": (697.0, 1336.0),
+    "3": (697.0, 1477.0),
+    "A": (697.0, 1633.0),
+    "4": (770.0, 1209.0),
+    "5": (770.0, 1336.0),
+    "6": (770.0, 1477.0),
+    "B": (770.0, 1633.0),
+    "7": (852.0, 1209.0),
+    "8": (852.0, 1336.0),
+    "9": (852.0, 1477.0),
+    "C": (852.0, 1633.0),
+    "*": (941.0, 1209.0),
+    "0": (941.0, 1336.0),
+    "#": (941.0, 1477.0),
+    "D": (941.0, 1633.0),
+}
+
+
+def generate_dtmf_mulaw_frames(digit: str) -> list[bytes]:
+    """Synthesize carrier-grade 8kHz G.711 mu-law in-band DTMF (120ms tone + 40ms silence)."""
+    freqs = _DTMF_FREQS.get(digit.upper())
+    if freqs is None:
+        return []
+    f_low, f_high = freqs
+    sample_rate = 8000
+    tone_samples = int(0.12 * sample_rate)
+    silence_samples = int(0.04 * sample_rate)
+    t = np.arange(tone_samples, dtype=np.float64) / sample_rate
+    wave_sig = 0.5 * (np.sin(2.0 * np.pi * f_low * t) + np.sin(2.0 * np.pi * f_high * t))
+    pcm = np.concatenate(
+        [
+            (wave_sig * 11000.0).astype(np.int16),
+            np.zeros(silence_samples, dtype=np.int16),
+        ]
+    )
+    mulaw = pcm16_to_mulaw(pcm)
+    return [mulaw[i : i + 160] for i in range(0, len(mulaw), 160)]
+
+
 def generate_au_ringback_frames() -> list[bytes]:
     """Generate one full 3.0s cycle of soft Australian ringback tone (20ms G.711 mu-law frames).
 
@@ -278,17 +319,38 @@ class ConferenceBridgeWebSocket:
                     # Forward owner keypad presses (e.g. PCI phone payment IVR) silently
                     # to the rep leg without ever logging the digit.
                     digit = str((data.get("dtmf") or {}).get("digit") or "").strip().upper()
-                    if digit and len(digit) == 1 and digit in "0123456789*#ABCD":
-                        dtmf_fwd = json.dumps(
-                            {
-                                "event": "dtmf_out",
-                                "streamSid": self._rep_stream_sid,
-                                "digits": digit,
-                            }
+                    if digit and len(digit) == 1 and digit in _DTMF_FREQS:
+                        # Local SIP bridge (`MZ_SIP_*` / InProcessServerWebSocket) consumes
+                        # `dtmf_out` for RFC 2833; Twilio PSTN Media Streams require in-band
+                        # mu-law `media` frames.
+                        use_dtmf_out = self._rep_stream_sid.startswith("MZ_SIP_") or (
+                            type(self._rep_ws).__name__ == "InProcessServerWebSocket"
                         )
-                        async with self._rep_send_lock:
-                            with contextlib.suppress(Exception):
-                                await self._rep_ws.send_text(dtmf_fwd)
+                        if use_dtmf_out:
+                            dtmf_fwd = json.dumps(
+                                {
+                                    "event": "dtmf_out",
+                                    "streamSid": self._rep_stream_sid,
+                                    "digits": digit,
+                                }
+                            )
+                            async with self._rep_send_lock:
+                                with contextlib.suppress(Exception):
+                                    await self._rep_ws.send_text(dtmf_fwd)
+                        else:
+                            for frame in generate_dtmf_mulaw_frames(digit):
+                                media_fwd = json.dumps(
+                                    {
+                                        "event": "media",
+                                        "streamSid": self._rep_stream_sid,
+                                        "media": {
+                                            "payload": base64.b64encode(frame).decode("ascii")
+                                        },
+                                    }
+                                )
+                                async with self._rep_send_lock:
+                                    with contextlib.suppress(Exception):
+                                        await self._rep_ws.send_text(media_fwd)
                     continue
                 if event == "media":
                     payload = (data.get("media") or {}).get("payload", "")

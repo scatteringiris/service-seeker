@@ -32,12 +32,14 @@ from pipecat.frames.frames import (
     Frame,
     FunctionCallResultProperties,
     InputAudioRawFrame,
+    InterimTranscriptionFrame,
     InterruptionFrame,
     KeypadEntry,
     LLMRunFrame,
     OutputAudioRawFrame,
     OutputDTMFUrgentFrame,
     StartFrame,
+    TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStoppedFrame,
     VADParamsUpdateFrame,
@@ -1118,6 +1120,14 @@ class _SwitchableVoiceLLMProcessor(FrameProcessor):
                 ):
                     await child._handle_function_call_cancel(frame)
             if child is self._active_llm:
+                # OpenAILiveLLMService pushes user TranscriptionFrames UPSTREAM, which would
+                # duplicate the downstream Whisper OpenAISTTService frames in HoldAndIVRTurnStopStrategy.
+                if (
+                    direction == FrameDirection.UPSTREAM
+                    and _is_live_llm(child)
+                    and isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame))
+                ):
+                    return
                 await self.push_frame(frame, direction)
 
         child.push_frame = _gated_push
@@ -1277,12 +1287,20 @@ async def _run_realtime_session_refresh_watchdog(
       error never causes a reconnect storm or repeats spoken heads-ups.
     """
     ws_opened_at = time.monotonic()
+    last_tracked_llm = getattr(realtime_llm, "active_llm", realtime_llm)
     consecutive_failures = 0
     retry_after = 0.0
     while session.status.state not in TERMINAL_STATES:
         await asyncio.sleep(check_interval)
         if session.status.state in TERMINAL_STATES:
             return
+        active_llm = getattr(realtime_llm, "active_llm", realtime_llm)
+        if active_llm is not last_tracked_llm:
+            # Engine switched (e.g. 5-min gpt-live -> gpt-realtime crossover); reset WS age clock.
+            last_tracked_llm = active_llm
+            ws_opened_at = time.monotonic()
+            consecutive_failures = 0
+            retry_after = 0.0
         if consecutive_failures >= max_retries:
             return
         now = time.monotonic()
@@ -1316,13 +1334,13 @@ async def _run_realtime_session_refresh_watchdog(
                     f"[Voice] Silently refreshing OpenAI Realtime WebSocket after {age:.0f}s "
                     f"in {session.status.state.value}"
                 )
-                await realtime_llm.reset_conversation()
-                _clear_stale_realtime_state(realtime_llm)
-                await _wait_for_realtime_ready(realtime_llm, timeout=api_ready_timeout)
+                await active_llm.reset_conversation()
+                _clear_stale_realtime_state(active_llm)
+                await _wait_for_realtime_ready(active_llm, timeout=api_ready_timeout)
                 await clear_realtime_buffer()
                 await set_server_semantic_vad(False)
                 if rehydration:
-                    await inject_realtime_prompt(realtime_llm, rehydration, speak=False)
+                    await inject_realtime_prompt(active_llm, rehydration, speak=False)
                 ws_opened_at = time.monotonic()
                 consecutive_failures = 0
                 retry_after = 0.0
@@ -1346,9 +1364,9 @@ async def _run_realtime_session_refresh_watchdog(
             and age >= live_refresh_secs
         ):
 
-            def _agent_busy() -> bool:
+            def _agent_busy(_llm: Any = active_llm) -> bool:
                 return bool(
-                    getattr(realtime_llm, "_response_active", False)
+                    getattr(_llm, "_response_active", False)
                     or (is_bot_speaking is not None and is_bot_speaking())
                 )
 
@@ -1403,7 +1421,7 @@ async def _run_realtime_session_refresh_watchdog(
                     "needs a quick five-second reset—please stay on the line and I'll be right "
                     "back.' Do NOT say goodbye or hang up."
                 )
-                await inject_realtime_prompt(realtime_llm, heads_up_cue, speak=True)
+                await inject_realtime_prompt(active_llm, heads_up_cue, speak=True)
 
                 # Wait briefly for the heads-up response to start, then finish playing out.
                 start_deadline = time.monotonic() + 2.5
@@ -1415,9 +1433,9 @@ async def _run_realtime_session_refresh_watchdog(
                 if heads_up_drain_secs > 0:
                     await asyncio.sleep(heads_up_drain_secs)
 
-                await realtime_llm.reset_conversation()
-                _clear_stale_realtime_state(realtime_llm)
-                await _wait_for_realtime_ready(realtime_llm, timeout=api_ready_timeout)
+                await active_llm.reset_conversation()
+                _clear_stale_realtime_state(active_llm)
+                await _wait_for_realtime_ready(active_llm, timeout=api_ready_timeout)
                 await clear_realtime_buffer()
 
                 still_live = session.status.state in (
@@ -1450,7 +1468,7 @@ async def _run_realtime_session_refresh_watchdog(
                     "acknowledgement ('Thanks for bearing with me, I'm back.') and continue "
                     "naturally."
                 )
-                await inject_realtime_prompt(realtime_llm, resume_cue, speak=still_live)
+                await inject_realtime_prompt(active_llm, resume_cue, speak=still_live)
                 ws_opened_at = time.monotonic()
                 consecutive_failures = 0
                 retry_after = 0.0
@@ -2459,9 +2477,13 @@ async def run_voice_pipeline(
                     }
                     if settings.openai_live_delegation_model.startswith(("gpt-5", "gpt-6")):
                         dtmf_kwargs["reasoning_effort"] = "none"
+                    dtmf_count_before = len(session.status.dtmf_history)
                     resp = await classifier_openai.with_options(
                         timeout=4.0
                     ).chat.completions.create(**dtmf_kwargs)
+                    if len(session.status.dtmf_history) != dtmf_count_before:
+                        # Primary gpt-live delegation pressed DTMF while our HTTP call was in flight
+                        return
                     raw_json = (resp.choices[0].message.content or "{}").strip()
                     parsed = json.loads(raw_json)
                     digits = "".join(
@@ -2854,6 +2876,7 @@ async def run_voice_pipeline(
 
             standby_model = settings.openai_realtime_fallback_model
             standby_llm = _build_realtime_service(standby_model)
+            standby_llm._context = context
             rehydration = ""
             if session.status.transcript or session.status.dtmf_history:
                 rehydration = await build_realtime_rehydration_context(
@@ -2864,6 +2887,12 @@ async def run_voice_pipeline(
                     else None,
                     summary_model=settings.webchat_model,
                 )
+                if not rehydration and session.status.dtmf_history:
+                    rehydration = (
+                        f"CALL PROGRESS NOTE: You have already pressed DTMF digits "
+                        f"{session.status.dtmf_history} on the IVR menu. Stay completely "
+                        "silent on hold until a live human representative answers."
+                    )
 
             def _should_commit_switch() -> bool:
                 now_had_human = bool(session.driver_context.get("had_prior_human", False))
@@ -2898,6 +2927,7 @@ async def run_voice_pipeline(
                 if live_input_gate is not None:
                     live_input_gate.set_passthrough(True)
                 hold_strategy._on_human_pickup_callback = _on_human_pickup
+                hold_strategy._on_ivr_prompt_callback = None
                 session.driver_context["realtime_llm"] = llm_switcher.active_llm
                 session.record_action(
                     "voice_engine_switched",
@@ -2940,7 +2970,7 @@ async def run_voice_pipeline(
     _spawn_background_task(
         _run_realtime_session_refresh_watchdog(
             session,
-            llm_switcher.active_llm,
+            llm_switcher,
             hold_strategy,
             set_server_semantic_vad=_set_server_semantic_vad,
             clear_realtime_buffer=_clear_realtime_buffer,

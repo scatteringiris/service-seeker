@@ -165,7 +165,7 @@ def extract_payment_urls(text: str) -> list[str]:
         is_payment_path = bool(
             re.search(r"/(?:pay|payment|invoice|checkout|billing|receipt)", parsed.path, re.I)
         )
-        if is_known_host or (has_payment_context and is_payment_path) or has_payment_context:
+        if is_known_host or (has_payment_context and is_payment_path):
             seen.add(cleaned)
             found.append(cleaned)
     return found

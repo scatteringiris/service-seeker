@@ -1063,3 +1063,39 @@ class TestRealtimeSessionRefresh:
         assert _is_short_closing("Sure, thanks!")
         assert not _is_short_closing("Okay, wait one second.")
         assert not _is_short_closing("Sure, can I confirm your postcode?")
+
+    @pytest.mark.asyncio
+    async def test_switchable_voice_llm_drops_upstream_live_transcription_frames(self) -> None:
+        from pipecat.frames.frames import TextFrame, TranscriptionFrame
+        from pipecat.processors.frame_processor import FrameDirection
+
+        from service_seeker.channels.voice.pipeline import _SwitchableVoiceLLMProcessor
+
+        class _DummyLive:
+            _is_openai_live = True
+
+            async def push_frame(self, _frame: object, _dir: object = None) -> None:
+                pass
+
+        live = _DummyLive()
+        switcher = _SwitchableVoiceLLMProcessor(live)
+        forwarded: list[tuple[object, FrameDirection]] = []
+
+        async def _capture(
+            frame: object, direction: FrameDirection = FrameDirection.DOWNSTREAM
+        ) -> None:
+            forwarded.append((frame, direction))
+
+        switcher.push_frame = _capture  # type: ignore[method-assign]
+        switcher._wire_child_push_frame(live)
+
+        # Upstream TranscriptionFrame from gpt-live must be dropped
+        await live.push_frame(
+            TranscriptionFrame(text="hello", user_id="u", timestamp="0"),
+            FrameDirection.UPSTREAM,
+        )
+        assert forwarded == []
+
+        # Downstream TextFrame still passes through
+        await live.push_frame(TextFrame(text="hi"), FrameDirection.DOWNSTREAM)
+        assert len(forwarded) == 1

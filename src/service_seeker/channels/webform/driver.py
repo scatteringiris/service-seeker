@@ -253,11 +253,12 @@ class WebformChannelDriver(ChannelDriver):
         xvfb: XvfbDisplay | None = None
         launch_env: dict[str, str] | None = None
         launch_headless = self._settings.webchat_headless
-        if not launch_headless and self._settings.webchat_handoff_enabled:
+        if self._settings.webchat_handoff_enabled:
             try:
                 xvfb = XvfbDisplay()
                 runtime.display = await xvfb.start()
                 launch_env = {**os.environ, "DISPLAY": runtime.display}
+                launch_headless = False
             except Exception as exc:
                 logger.debug(f"[Webform] Xvfb unavailable, falling back to headless: {exc}")
                 xvfb = None
