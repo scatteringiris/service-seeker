@@ -248,3 +248,46 @@ async def test_try_saved_password_login_submits_autofilled_and_stops_on_2fa() ->
     finally:
         server.shutdown()
         server.server_close()
+
+
+async def test_prefill_login_identifier_fills_email_and_focuses_password() -> None:
+    from playwright.async_api import async_playwright
+
+    from unhold.channels.portal.driver import prefill_login_identifier
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(
+                """
+                <form action="/login" method="post">
+                  <label>Email <input id="email" type="email" name="email" /></label>
+                  <label>Password <input id="pw" type="password" name="password" /></label>
+                  <button type="submit">Sign In</button>
+                </form>
+                """
+            )
+            did_fill = await prefill_login_identifier(
+                page,
+                account_email="owner@example.com",
+                focus_password=True,
+            )
+            assert did_fill is True
+            assert await page.locator("#email").input_value() == "owner@example.com"
+            active_id = await page.evaluate(
+                "() => document.activeElement && document.activeElement.id"
+            )
+            assert active_id == "pw"
+
+            # Never overwrites an already-filled email input
+            await page.locator("#email").fill("custom@example.com")
+            did_fill_again = await prefill_login_identifier(
+                page,
+                account_email="owner@example.com",
+                focus_password=True,
+            )
+            assert did_fill_again is False
+            assert await page.locator("#email").input_value() == "custom@example.com"
+        finally:
+            await browser.close()

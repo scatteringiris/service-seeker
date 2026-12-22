@@ -519,6 +519,67 @@ async def submit_otp_code(
     return False
 
 
+async def prefill_login_identifier(
+    page: Any,
+    *,
+    account_email: str,
+    expected_origin_url: str = "",
+    focus_password: bool = True,
+) -> bool:
+    """Pre-fill an empty email/username input before a login handoff and focus the password box.
+
+    Reduces mobile noVNC typing to just the password. Strictly checks origin via
+    `is_allowed_login_host`, refuses to touch payment screens, never overwrites a non-empty
+    input, and never submits the form.
+    """
+    cleaned_email = (account_email or "").strip()
+    if not cleaned_email or page is None:
+        return False
+    if expected_origin_url and not is_allowed_login_host(
+        getattr(page, "url", ""), expected_origin_url
+    ):
+        return False
+    if await detect_payment_screen(page):
+        return False
+
+    filled = False
+    for id_sel in (
+        "form input[type='email']",
+        "form input[autocomplete='username']",
+        "form input[name='username']",
+        "form input[name*='email' i]",
+        "form input[name*='user' i]",
+        "form input[id*='email' i]",
+        "form input[id*='user' i]",
+        "input[type='email']",
+        "input[autocomplete='username']",
+    ):
+        try:
+            loc = page.locator(id_sel).first
+            if await loc.count() > 0 and await loc.is_visible() and await loc.is_editable():
+                cur_val = (await loc.input_value()).strip()
+                if not cur_val:
+                    await loc.fill(cleaned_email)
+                    filled = True
+                break
+        except Exception:
+            continue
+
+    if focus_password:
+        try:
+            pw_loc = page.locator("input[type='password']").first
+            if (
+                await pw_loc.count() > 0
+                and await pw_loc.is_visible()
+                and await pw_loc.is_editable()
+            ):
+                await pw_loc.click()
+        except Exception:
+            pass
+
+    return filled
+
+
 async def try_saved_password_login(
     page: Any,
     *,
@@ -851,6 +912,32 @@ class PortalChannelDriver(ChannelDriver):
         if session.status.state not in TERMINAL_STATES:
             session.set_state(SessionState.CANCELLED, detail=reason)
 
+    def _resolve_portal_account_email(self, session: ManagedSession) -> str:
+        """Resolve the authorized account email for a portal session without leaking on 3rd-party calls."""
+        facts = session.brief.context_facts or {}
+        acct_email = (
+            facts.get("account_email") or facts.get("email") or facts.get("username") or ""
+        ).strip()
+        if acct_email:
+            return acct_email
+        caller_norm = (session.brief.caller_name or "").strip().lower()
+        owner_names: set[str] = set()
+        if (self._settings.profile_path or "").strip():
+            with contextlib.suppress(Exception):
+                from unhold.core.profile import load_profile
+
+                prof = load_profile(self._settings.profile_path)
+                ident = prof.get("identity") or prof.get("personal") or {}
+                if isinstance(ident, dict):
+                    for key in ("full_name", "preferred_name"):
+                        val = str(ident.get(key) or "").strip().lower()
+                        if val:
+                            owner_names.add(val)
+                            owner_names.add(val.split()[0])
+        if not caller_norm or (owner_names and caller_norm in owner_names):
+            return (self._settings.notify_email or self._settings.email_cc_address or "").strip()
+        return ""
+
     async def _run_human_handoff(
         self,
         session: ManagedSession,
@@ -861,7 +948,25 @@ class PortalChannelDriver(ChannelDriver):
     ) -> bool:
         """Pause in NEEDS_USER_INPUT for human verification via OTP reply (chat/SMS) or noVNC Resume."""
         is_otp_challenge = page is not None and ("2FA" in reason or "OTP" in reason)
+        is_payment_gate = "payment" in reason.lower()
         timeout = float(self._settings.webchat_handoff_timeout_secs or 600.0)
+
+        # Before handing off a login screen to noVNC, pre-fill the authorized email/username
+        # and focus the password input so mobile VNC only needs the password.
+        if page is not None and not is_otp_challenge and not is_payment_gate:
+            acct_email = self._resolve_portal_account_email(session)
+            if acct_email:
+                with contextlib.suppress(Exception):
+                    if await prefill_login_identifier(
+                        page,
+                        account_email=acct_email,
+                        expected_origin_url=session.brief.target,
+                        focus_password=True,
+                    ):
+                        session.record_action(
+                            "portal_login_email_prefilled",
+                            "Pre-filled account email and focused password input before handoff",
+                        )
 
         # For 2FA/OTP challenges, use code-first flow (chat or SMS reply) without spinning up
         # a noVNC live-takeover tunnel unless the user explicitly asks for "handoff"/"browser"
@@ -1325,36 +1430,7 @@ class PortalChannelDriver(ChannelDriver):
                 if gate_reason:
                     # First try Chromium's saved password autofill (zero-LLM, password never exposed)
                     if "sign-in" in gate_reason.lower() or "password" in gate_reason.lower():
-                        facts = session.brief.context_facts or {}
-                        acct_email = (
-                            facts.get("account_email")
-                            or facts.get("email")
-                            or facts.get("username")
-                            or ""
-                        ).strip()
-                        if not acct_email:
-                            # Only fall back to owner's personal email when caller_name is empty
-                            # or matches the owner's profile name (never leak on third-party calls).
-                            caller_norm = (session.brief.caller_name or "").strip().lower()
-                            owner_names: set[str] = set()
-                            if (self._settings.profile_path or "").strip():
-                                with contextlib.suppress(Exception):
-                                    from unhold.core.profile import load_profile
-
-                                    prof = load_profile(self._settings.profile_path)
-                                    ident = prof.get("identity") or prof.get("personal") or {}
-                                    if isinstance(ident, dict):
-                                        for key in ("full_name", "preferred_name"):
-                                            val = str(ident.get(key) or "").strip().lower()
-                                            if val:
-                                                owner_names.add(val)
-                                                owner_names.add(val.split()[0])
-                            if not caller_norm or (owner_names and caller_norm in owner_names):
-                                acct_email = (
-                                    self._settings.notify_email
-                                    or self._settings.email_cc_address
-                                    or ""
-                                ).strip()
+                        acct_email = self._resolve_portal_account_email(session)
                         auto_logged_in = await try_saved_password_login(
                             page,
                             account_email=acct_email,
