@@ -25,6 +25,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
+import jwt
 from loguru import logger
 
 from unhold.config import Settings, get_settings
@@ -89,6 +90,26 @@ class GoogleCalendarClient:
         self._lock = threading.RLock()
         self._refresh_lock = asyncio.Lock()
         self._external_http = http_client
+        self._sa_access_token: str = ""
+        self._sa_expires_at: float = 0.0
+
+    @staticmethod
+    def _is_service_account_data(data: dict[str, Any]) -> bool:
+        return bool(
+            data.get("type") == "service_account"
+            and data.get("client_email")
+            and data.get("private_key")
+        )
+
+    @property
+    def is_service_account(self) -> bool:
+        if not self._token_path.is_file():
+            return False
+        try:
+            data = json.loads(self._token_path.read_text(encoding="utf-8"))
+            return isinstance(data, dict) and self._is_service_account_data(data)
+        except Exception:
+            return False
 
     @property
     def is_configured(self) -> bool:
@@ -96,11 +117,12 @@ class GoogleCalendarClient:
             return False
         try:
             data = json.loads(self._token_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return False
+            if self._is_service_account_data(data):
+                return True
             return bool(
-                isinstance(data, dict)
-                and data.get("client_id")
-                and data.get("client_secret")
-                and data.get("refresh_token")
+                data.get("client_id") and data.get("client_secret") and data.get("refresh_token")
             )
         except Exception:
             return False
@@ -124,9 +146,11 @@ class GoogleCalendarClient:
                 "Run `python scripts/setup_gcal_oauth.py` once to authorize."
             )
         data = json.loads(self._token_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not data.get("refresh_token"):
+        if not isinstance(data, dict) or (
+            not self._is_service_account_data(data) and not data.get("refresh_token")
+        ):
             raise CalendarNotConfiguredError(
-                f"Invalid Google Calendar token file at {self._token_path}."
+                f"Invalid Google Calendar credentials file at {self._token_path}."
             )
         return data
 
@@ -145,33 +169,60 @@ class GoogleCalendarClient:
             os.chmod(self._token_path, 0o600)
 
     async def _get_access_token(self, client: httpx.AsyncClient) -> str:
-        # Fast path: read cached token under short-lived file lock (never held across await).
+        # Fast path: check in-memory Service Account cache or on-disk OAuth cache
+        now = time.time()
+        if self._sa_access_token and self._sa_expires_at > (now + 60.0):
+            return self._sa_access_token
+
         with self._lock, self._file_lock():
             data = self._load_token_data()
-            now = time.time()
-            cached = str(data.get("access_token") or "")
-            expires_at = float(data.get("expires_at") or 0)
-            if cached and expires_at > (now + 60.0):
-                return cached
-
-        # Serialize concurrent refreshes via asyncio.Lock; hold file lock only for disk I/O.
-        async with self._refresh_lock:
-            with self._lock, self._file_lock():
-                data = self._load_token_data()
-                now = time.time()
+            if not self._is_service_account_data(data):
                 cached = str(data.get("access_token") or "")
                 expires_at = float(data.get("expires_at") or 0)
                 if cached and expires_at > (now + 60.0):
                     return cached
-                refresh_payload = {
-                    "client_id": data["client_id"],
-                    "client_secret": data["client_secret"],
-                    "refresh_token": data["refresh_token"],
-                    "grant_type": "refresh_token",
-                }
+
+        # Serialize concurrent refreshes via asyncio.Lock; hold file lock only for disk I/O.
+        async with self._refresh_lock:
+            now = time.time()
+            if self._sa_access_token and self._sa_expires_at > (now + 60.0):
+                return self._sa_access_token
+
+            with self._lock, self._file_lock():
+                data = self._load_token_data()
+                is_sa = self._is_service_account_data(data)
+                if is_sa:
+                    token_url = str(data.get("token_uri") or GOOGLE_OAUTH_TOKEN_URL).strip()
+                    assertion = jwt.encode(
+                        {
+                            "iss": str(data["client_email"]).strip(),
+                            "scope": GOOGLE_CALENDAR_SCOPE,
+                            "aud": token_url,
+                            "iat": int(now),
+                            "exp": int(now) + 3600,
+                        },
+                        str(data["private_key"]),
+                        algorithm="RS256",
+                    )
+                    refresh_payload = {
+                        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                        "assertion": assertion,
+                    }
+                else:
+                    cached = str(data.get("access_token") or "")
+                    expires_at = float(data.get("expires_at") or 0)
+                    if cached and expires_at > (now + 60.0):
+                        return cached
+                    token_url = GOOGLE_OAUTH_TOKEN_URL
+                    refresh_payload = {
+                        "client_id": data["client_id"],
+                        "client_secret": data["client_secret"],
+                        "refresh_token": data["refresh_token"],
+                        "grant_type": "refresh_token",
+                    }
 
             resp = await client.post(
-                GOOGLE_OAUTH_TOKEN_URL,
+                token_url,
                 data=refresh_payload,
                 timeout=15.0,
             )
@@ -179,6 +230,11 @@ class GoogleCalendarClient:
             tok = resp.json()
             access_token = str(tok["access_token"])
             expires_in = float(tok.get("expires_in", 3600))
+            if is_sa:
+                self._sa_access_token = access_token
+                self._sa_expires_at = time.time() + expires_in
+                return access_token
+
             with self._lock, self._file_lock():
                 fresh_data = self._load_token_data()
                 fresh_data["access_token"] = access_token
@@ -442,11 +498,17 @@ class GoogleCalendarClient:
             "start": {"dateTime": st.isoformat(), "timeZone": tz_name},
             "end": {"dateTime": en.isoformat(), "timeZone": tz_name},
         }
-        attendees = [
-            {"email": addr.strip()}
-            for addr in (attendee_emails or [])
-            if addr and "@" in addr.strip()
-        ]
+        # Service accounts without Workspace Domain-Wide Delegation cannot invite attendees (403);
+        # writing directly to the shared calendar already displays the event for the owner.
+        attendees = (
+            []
+            if self.is_service_account
+            else [
+                {"email": addr.strip()}
+                for addr in (attendee_emails or [])
+                if addr and "@" in addr.strip()
+            ]
+        )
         if attendees:
             body["attendees"] = attendees
 

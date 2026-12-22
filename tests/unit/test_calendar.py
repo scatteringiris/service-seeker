@@ -143,3 +143,80 @@ async def test_gcal_unconfigured_and_attachment_denylist(tmp_path: Path) -> None
     tok.write_text('{"refresh_token":"secret"}', encoding="utf-8")
     with pytest.raises(SafetyError, match="sensitive file"):
         validate_attachment_paths([str(tok)])
+
+
+@pytest.mark.asyncio
+async def test_gcal_service_account_json_jwt_auth_and_create_event(tmp_path: Path) -> None:
+    """Service Account JSON key signs RS256 JWT assertion, caches token, and omits attendees."""
+    from urllib.parse import parse_qs
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+
+    sa_file = tmp_path / "gcal_sa.json"
+    sa_file.write_text(
+        json.dumps(
+            {
+                "type": "service_account",
+                "project_id": "demo-project",
+                "client_email": "unhold-cal@demo-project.iam.gserviceaccount.com",
+                "private_key": pem,
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(sa_file, 0o600)
+
+    seen: dict[str, Any] = {"token_calls": 0, "created": None}
+    tz = ZoneInfo("Australia/Sydney")
+    tomorrow = (datetime.now(tz) + timedelta(days=1)).replace(
+        hour=10, minute=0, second=0, microsecond=0
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "oauth2.googleapis.com/token" in url:
+            seen["token_calls"] += 1
+            form = parse_qs(request.content.decode("utf-8"))
+            assert form["grant_type"] == ["urn:ietf:params:oauth:grant-type:jwt-bearer"]
+            assert len(form["assertion"][0].split(".")) == 3
+            return httpx.Response(200, json={"access_token": "sa-tok-123", "expires_in": 3600})
+        if "/events" in url and request.method == "GET":
+            assert request.headers["Authorization"] == "Bearer sa-tok-123"
+            return httpx.Response(200, json={"items": []})
+        if "/events" in url and request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            seen["created"] = body
+            return httpx.Response(200, json={"id": "sa_ev_1", "summary": body["summary"]})
+        return httpx.Response(404)
+
+    settings = Settings(
+        gcal_token_file=str(sa_file),
+        gcal_calendar_id="assistant@example.com",
+        gcal_timezone="Australia/Sydney",
+        profile_path="",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+        gcal = GoogleCalendarClient(settings, http_client=http_client)
+        assert gcal.is_configured
+        assert gcal.is_service_account
+
+        events = await gcal.list_events(days_ahead=7)
+        assert events == []
+        ev = await gcal.create_event(
+            summary="Inspection",
+            start_iso=tomorrow.isoformat(),
+            end_iso=(tomorrow + timedelta(hours=1)).isoformat(),
+            attendee_emails=["owner@example.com"],
+        )
+        assert ev["id"] == "sa_ev_1"
+        assert seen["token_calls"] == 1  # cached in memory across both API calls
+        assert "attendees" not in seen["created"]
