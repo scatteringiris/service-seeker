@@ -55,6 +55,7 @@ Implemented in `channels/portal/driver.py`:
   - Browser channels (`Portal`, `Webchat`, `Webform`) check `detect_payment_screen(page)` *before* every screenshot or DOM snapshot and immediately pause for noVNC human takeover with zero capture whenever a payment gateway iframe or card-input field is present.
   - Voice `conference_owner(..., private_payment=True)` feeds pure μ-law silence into Pipecat/Whisper/recording for *both* owner and representative tracks, skips RAM audio buffering and transcription, and forwards owner DTMF keypad presses directly without logging digits.
   - Email and SMS forward inbound payment links directly to the owner with sender verification status (`DMARC`/`DKIM` or active session match) and pause in `NEEDS_USER_INPUT`.
+- **High-sensitivity portals (internet banking):** Unhold does not hard-block any domain, but **we strongly advise against signing into internet banking or brokerage portals inside Unhold's browser session**. Even though credentials, OTPs, and payment screens are kept out of the LLM, authenticated banking portals expose balances, transfers, and account controls on post-login pages. Prefer official bank phone/support channels or handle banking directly.
 
 ---
 

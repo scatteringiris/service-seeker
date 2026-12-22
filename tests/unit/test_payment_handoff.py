@@ -252,6 +252,58 @@ async def test_detect_payment_screen_urls_iframes_and_inputs() -> None:
     )
     assert await detect_payment_screen(p4) is None
 
+    # 5. Stripe.js hidden background telemetry iframes (e.g. m-outer 1265x1 on a homepage)
+    class _FakeElement:
+        def __init__(self, box: dict[str, float] | None) -> None:
+            self._box = box
+
+        async def bounding_box(self) -> dict[str, float] | None:
+            return self._box
+
+    class _SizedFakeFrame(_FakeFrame):
+        def __init__(
+            self,
+            url: str,
+            box: dict[str, float] | None,
+            js_hit: str = "",
+        ) -> None:
+            super().__init__(url, js_hit=js_hit)
+            self._el = _FakeElement(box)
+
+        async def frame_element(self) -> _FakeElement:
+            return self._el
+
+    p5 = _FakePage(
+        "https://www.hertz.com.au/rentacar/reservation/",
+        [
+            _SizedFakeFrame(
+                "https://js.stripe.com/v3/m-outer-0edadf75b42c6ef7240c043f3272f3f9.html",
+                {"x": 0, "y": 0, "width": 1265, "height": 1},
+            ),
+            _SizedFakeFrame(
+                "https://js.stripe.com/v3/controller-abc123.html",
+                {"x": 0, "y": 0, "width": 300, "height": 100},
+            ),
+            _SizedFakeFrame(
+                "https://checkout.stripe.com/hidden-preload",
+                None,
+            ),
+        ],
+    )
+    assert await detect_payment_screen(p5) is None
+
+    # 6. Visible Stripe Elements card iframe MUST still trigger
+    p6 = _FakePage(
+        "https://acme.example.com/checkout",
+        [
+            _SizedFakeFrame(
+                "https://js.stripe.com/v3/elements-inner-card-123.html",
+                {"x": 100, "y": 200, "width": 320, "height": 48},
+            )
+        ],
+    )
+    assert "js.stripe.com" in (await detect_payment_screen(p6) or "")
+
 
 def test_extract_payment_urls() -> None:
     """extract_payment_urls catches Stripe/Xero/ServiceM8 links and rejects HTTP or unrelated URLs."""

@@ -83,6 +83,12 @@ _DETECT_PAYMENT_INPUTS_JS = """() => {
 }"""
 
 
+_STRIPE_BACKGROUND_FRAME_RE = re.compile(
+    r"/(?:v\d+/)?(?:m-outer|controller|metrics-controller|hcaptcha-invisible)[^/]*\.html",
+    re.IGNORECASE,
+)
+
+
 def _match_payment_gateway_url(url: str) -> str | None:
     """Return matching gateway host/path label if `url` is a hosted payment screen."""
     if not url:
@@ -93,6 +99,8 @@ def _match_payment_gateway_url(url: str) -> str | None:
         return None
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
+    if host == "js.stripe.com" and _STRIPE_BACKGROUND_FRAME_RE.search(path):
+        return None
     for frag in _PAYMENT_GATEWAY_HOST_FRAGMENTS:
         if host == frag or host.endswith("." + frag):
             # Ignore generic marketing homepages unless it's a dedicated checkout/pay host
@@ -104,6 +112,27 @@ def _match_payment_gateway_url(url: str) -> str | None:
     if _PAYMENT_PATH_RE.search(path):
         return f"{host}{path[:40]}"
     return None
+
+
+async def _is_iframe_hidden(frame: Any) -> bool:
+    """Return True if `frame` is a hidden or tiny (0x0 / 1px telemetry) child iframe.
+
+    Fails closed (returns False) for main frames, mocks without `frame_element`, or
+    any Playwright error so real payment iframes are never skipped.
+    """
+    frame_element_fn = getattr(frame, "frame_element", None)
+    if not callable(frame_element_fn):
+        return False
+    try:
+        el = await frame_element_fn()
+        if el is None:
+            return False
+        box = await el.bounding_box()
+        if box is None:
+            return True
+        return float(box.get("width", 0)) < 40 or float(box.get("height", 0)) < 20
+    except Exception:
+        return False
 
 
 async def detect_payment_screen(page: Any) -> str | None:
@@ -120,8 +149,11 @@ async def detect_payment_screen(page: Any) -> str | None:
     except Exception:
         pass
 
+    main_frame = getattr(page, "main_frame", None)
     frames = list(getattr(page, "frames", []) or [page])
     for frame in frames:
+        if frame is not main_frame and await _is_iframe_hidden(frame):
+            continue
         try:
             f_url = str(getattr(frame, "url", "") or "")
             gw = _match_payment_gateway_url(f_url)
