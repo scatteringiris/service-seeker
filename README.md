@@ -55,6 +55,8 @@ https://github.com/user-attachments/assets/b91ae07e-87dc-46da-adac-c6541a9b3a8f
 
 ## Quick Start
 
+> **Full Setup & Deployment Guide (Humans & AI Harnesses):** For step-by-step setup across all 5 deployment architectures (local-only, Docker+Caddy VPS, existing Apache/Nginx proxy, Home Server + SSH tunnel, Split VPS + SIP Bridge), every channel (Local SIP, Twilio Voice/SMS, Gmail, Playwright/noVNC, Google Service Account Calendar, read-only iCloud CalDAV), and end-to-end verification checks, see **[docs/SETUP.md](docs/SETUP.md)**.
+
 ### Option A: Docker on a VPS (Recommended)
 
 Deploy on any Linux VPS with Docker Compose — includes a persistent `/data` volume, built-in OAuth 2.1 for remote MCP clients, and optional automatic HTTPS via Caddy:
@@ -177,6 +179,7 @@ Depending on where you live and who you contact, using an automated AI assistant
 
 ## Deep-Dive Documentation
 
+- **[docs/SETUP.md](docs/SETUP.md)** — Complete setup & deployment guide for both humans and AI harnesses (all 5 topologies, all channels, reverse proxies, systemd/SSH tunnels, MCP OAuth 2.1, E2E verification, and troubleshooting).
 - **[docs/DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md)** — Core design principles and numbered architecture decision log (ADR-001 through ADR-017) capturing what we built, what we rejected, and why.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Voice pipeline, ears-open `gpt-live` + 5-min hold crossover, 3-way conferencing, Cases/Missions, queuing, Calendar, GPT-6.x Responses adapter, and HTTP/WebSocket routes.
 - **[docs/SECURITY.md](docs/SECURITY.md)** — Threat model, inbound 3-tier caller verification, zero-LLM 2FA/OTP isolation, attachment allowlist/deny-list, OAuth 2.1, and channel guardrails.
