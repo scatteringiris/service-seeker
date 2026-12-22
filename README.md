@@ -141,17 +141,37 @@ uv run pytest
 | :--- | :--- |
 | **Sessions** | `start_service_session`, `get_session_status`, `send_session_instruction`, `end_service_session`, `list_service_sessions` |
 | **Scheduling & Mail** | `list_scheduled_sessions`, `cancel_scheduled_session`, `check_mailbox_now` |
-| **Persistent Cases** | `create_case`, `get_case`, `list_cases`, `update_case` |
+| **Persistent Cases** | `create_case`, `get_case`, `list_cases`, `update_case`, `list_case_attachments`, `get_case_attachment` |
 | **Multi-Vendor Missions** | `start_mission`, `get_mission`, `list_missions`, `update_mission` |
-| **Google Calendar** | `get_calendar_availability`, `list_calendar_events`, `create_calendar_event` |
+| **Calendar** | `get_calendar_availability`, `list_calendar_events`, `create_calendar_event` |
 
 ---
 
-## Safety & Legal Notes
+## Legal & Regulatory Responsibility
 
-- **Call recording & AI disclosure:** Calls disclose AI identity and record stereo audio by default (`RECORD_CALLS=true`). Check local recording-consent laws before enabling in your jurisdiction.
-- **No CAPTCHA/WAF bypassing:** Browser channels pause for human handoff on CAPTCHAs and fail fast on WAF blocks.
-- **Fail-closed defaults:** Keep `ALLOW_UNAUTHENTICATED_HTTP=false`, `ALLOW_UNAUTHENTICATED_WEBHOOKS=false`, and test initially with `SAFE_MODE=true`.
+> [!IMPORTANT]
+> **Compliance with all applicable laws, regulations, and third-party terms of service is solely your responsibility.**
+> Unhold is open-source software provided "AS IS" under the MIT License without warranty of any kind. Nothing in this repository constitutes legal advice. Before running Unhold against real phone numbers, email addresses, SMS recipients, or websites, you must verify that your configuration and use comply with the laws in **both your jurisdiction and the jurisdiction of the parties you contact**.
+
+Depending on where you live and who you contact, using an automated AI assistant across voice, SMS, email, and web channels may engage several categories of laws and policies:
+
+1. **Call Recording, Wiretapping & Interception Laws (One-Party vs. All-Party Consent):**
+   - Recording *or* streaming/transcribing live phone audio is strictly regulated in many jurisdictions (e.g., US federal and all-party consent state laws such as California, Florida, and Illinois; Australia's *Telecommunications (Interception and Access) Act* and state *Surveillance Devices Acts* such as NSW, WA, and SA; EU/UK telecom and privacy laws; Canadian privacy/criminal laws).
+   - Unhold records stereo audio by default (`RECORD_CALLS=true`) and streams live audio to speech/LLM APIs. Verify whether upfront recording consent is required in your jurisdiction or set `RECORD_CALLS=false`.
+2. **AI Transparency, Bot Disclosure & Anti-Impersonation Laws:**
+   - Laws such as the **EU AI Act (Article 50)**, US state bot-disclosure statutes, and general consumer-protection/fraud laws may require clearly disclosing that an AI/automated system is speaking or writing on your behalf.
+   - Keep `disclose_ai=true` unless you have confirmed omitting it is lawful in your jurisdiction, and never configure Unhold to impersonate you or another person.
+3. **Automated Calling, SMS & Anti-Spam Laws:**
+   - Outbound AI voice calls and SMS can fall under laws including the **US TCPA** (the FCC classifies AI-generated voices as artificial/prerecorded voices), **Australia's Spam Act 2003 & Do Not Call Register Act**, **UK PECR**, **Canada's CASL**, and carrier/Twilio Acceptable Use Policies (including A2P registration and honouring `STOP` opt-outs).
+   - Unhold is designed strictly for genuine, low-volume, 1-to-1 personal customer-service enquiries — **never** bulk outreach, cold calling, telemarketing, or spam.
+4. **Privacy, Data Protection & Third-Party AI Processing:**
+   - Sending voice audio, transcripts, emails, or attachments to external AI providers (e.g., OpenAI, Google) and storing call recordings locally may carry obligations under **GDPR / UK GDPR**, **CCPA/CPRA**, the **Australian Privacy Act**, or equivalent laws — particularly when a representative's voice or personal details are captured.
+5. **Website Terms of Service & Authorised Access:**
+   - Automated browser interaction (portals, webforms, webchat) may be restricted by a website's Terms of Service or computer-access statutes (e.g., US CFAA, UK Computer Misuse Act, Australian Criminal Code cyber offences). Only access accounts you are authorised to use, and never bypass CAPTCHAs, authentication gates, or WAF blocks.
+6. **Third-Party Authority, Financial & Payment Rules:**
+   - Banks, insurers, telcos, and government agencies often prohibit third-party assistants from acting without formal account-holder authorisation. Never expose passwords, 2FA codes, or payment card numbers to an LLM — use Unhold's built-in human handoffs (3-way `private_payment` conference and zero-screenshot noVNC).
+7. **Telecom & Emergency Calling:**
+   - VoIP/SIP/Twilio trunks are not a substitute for emergency services (`000`, `911`, `999`, `112`). Unhold blocks emergency and premium-rate numbers by default; do not disable these guardrails, and always keep `ALLOW_UNAUTHENTICATED_HTTP=false`, `ALLOW_UNAUTHENTICATED_WEBHOOKS=false`, and test initially with `SAFE_MODE=true`.
 
 ---
 
