@@ -136,9 +136,11 @@ _SERVER_INSTRUCTIONS = (
     "(navigates IVRs, handles long holds, supports 3-way owner conferencing and PCI-safe private "
     "payment conferencing, and queues concurrent calls FIFO).\n\n"
     "WORKFLOW BEST PRACTICES:\n"
-    "- Multi-step / multi-channel tasks: Check `list_cases` or call `create_case` FIRST and pass "
-    "`case_id` to `start_service_session` so emails, portal PDFs, and `only_if_no_case_reply` "
-    "scheduled follow-ups stay linked in one timeline.\n"
+    "- Persistent Cases: Check `list_cases` first if the request may relate to an existing issue "
+    "and pass its `case_id`. If `case_id` is omitted, `start_service_session` automatically links "
+    "to an unambiguous open Case for that company or creates a new Case so replies, portal PDFs, "
+    "and follow-ups stay connected. Pass `one_shot=True` ONLY for trivial standalone enquiries "
+    "(e.g., checking store hours) that will not need follow-up or a Case record.\n"
     "- Multi-vendor quotes/bookings: Use `start_mission` with `mode='parallel_quotes'` or "
     "`'sequential'` and check `get_calendar_availability` first.\n"
     "- Poll `get_session_status` with `since_version` and `wait_for_change_secs` for updates; "
@@ -255,9 +257,11 @@ def create_mcp_server(
             "`webform`, `sms`, `email`, or `voice`. Always set `channel` explicitly (the default "
             "`voice` is legacy-only) and prefer cheaper, faster self-service channels "
             "(`portal` -> `webchat`/`webform`/`sms` -> `email` -> `voice`) whenever available. "
-            "Use `start_service_session` for a single provider on a chosen channel (passing `case_id` "
-            "to carry history if you follow up on another channel later); use `start_mission` when "
-            "you want automatic hands-off fallback across channels or multiple providers."
+            "Check `list_cases` first and pass `case_id` if this continues an existing issue; "
+            "when `case_id` is omitted, Unhold automatically links to an unambiguous open Case "
+            "for the same company or creates a new persistent Case (pass `one_shot=True` only for "
+            "trivial standalone queries that never need a Case). Use `start_mission` when you want "
+            "automatic hands-off fallback across channels or multiple providers."
         ),
     )
     async def start_service_session(
@@ -278,6 +282,7 @@ def create_mcp_server(
         notify_mode: Literal["auto", "email", "sms", "both", "none"] = "auto",
         case_id: str = "",
         only_if_no_case_reply: bool = False,
+        one_shot: bool = False,
     ) -> dict[str, Any]:
         """Validate the case brief, launch (or schedule) the channel session, and return details."""
         resolved_scheduler.ensure_started()
@@ -314,6 +319,47 @@ def create_mcp_server(
         except SafetyError as exc:
             raise ToolError(str(exc)) from exc
 
+        def _resolve_or_create_case_id(
+            raw_case_id: str,
+            *,
+            validate_brief: CaseBrief | None = None,
+        ) -> str:
+            explicit = raw_case_id.strip()
+            if explicit or one_shot or session_manager.case_store is None:
+                return explicit
+            if validate_brief is not None:
+                from unhold.core.safety import validate_target
+
+                validate_target(
+                    validate_brief,
+                    safe_mode=resolved_settings.safe_mode,
+                    allowed_numbers=resolved_settings.safe_mode_allowed_numbers,
+                    allowed_emails=resolved_settings.safe_mode_allowed_emails,
+                    allow_local_http=resolved_settings.webchat_allow_local_http,
+                )
+            from unhold.channels.voice.caller_verify import _org_match_score
+
+            open_cases = session_manager.case_store.list_cases(open_only=True)
+            matches = [
+                c
+                for c in open_cases
+                if any(
+                    _org_match_score(org, company_name) >= 0.7
+                    for org in (c.company_name, *c.aliases)
+                )
+            ]
+            if len(matches) == 1:
+                return matches[0].case_id
+            title_src = (resolution_goal or "").strip()
+            case_title = title_src[:120] if title_src else f"{company_name} ({channel_enum.value})"
+            created = session_manager.case_store.create_case(
+                company_name=company_name,
+                title=case_title,
+                overall_goal=resolution_goal or case_title,
+                attachments=validated_attachments or None,
+            )
+            return created.case_id
+
         if scheduled_for.strip():
             if only_if_no_case_reply and not case_id.strip():
                 raise ToolError(
@@ -324,7 +370,7 @@ def create_mcp_server(
                 run_at = parse_scheduled_time(scheduled_for)
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
-            brief = CaseBrief(
+            probe_brief = CaseBrief(
                 case_id=case_id.strip(),
                 channel=channel_enum,
                 target=target,
@@ -342,6 +388,12 @@ def create_mcp_server(
                 notify_mode=notify_mode,
             )
             try:
+                resolved_cid = _resolve_or_create_case_id(case_id, validate_brief=probe_brief)
+                brief = (
+                    probe_brief.model_copy(update={"case_id": resolved_cid})
+                    if resolved_cid != probe_brief.case_id
+                    else probe_brief
+                )
                 from unhold.core.models import utc_now
 
                 job = resolved_scheduler.schedule(
@@ -403,7 +455,7 @@ def create_mcp_server(
                     remote_sessions.add(str(remote_res["session_id"]))
                 return dict(remote_res) if isinstance(remote_res, dict) else {"result": remote_res}
 
-        brief = CaseBrief(
+        probe_brief = CaseBrief(
             case_id=case_id.strip(),
             channel=channel_enum,
             target=target,
@@ -422,6 +474,12 @@ def create_mcp_server(
         )
 
         try:
+            resolved_cid = _resolve_or_create_case_id(case_id, validate_brief=probe_brief)
+            brief = (
+                probe_brief.model_copy(update={"case_id": resolved_cid})
+                if resolved_cid != probe_brief.case_id
+                else probe_brief
+            )
             session = await session_manager.create_and_start_session(brief)
         except (SafetyError, UnsupportedChannelError, ValueError) as exc:
             raise ToolError(str(exc)) from exc

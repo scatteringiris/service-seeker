@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -382,3 +383,95 @@ def test_handoff_app_supports_root_and_subpath_and_direct_vps_url(tmp_path: Path
             assert f"fetch('{prefix}/tok_test_123/resume'" in r.text
             r_post = client.post(f"{prefix}/tok_test_123/resume")
             assert r_post.status_code == 200 and ev.is_set()
+
+
+async def test_start_service_session_auto_creates_reuses_and_honours_one_shot(
+    tmp_path: Path,
+) -> None:
+    from unhold.channels.base import ChannelDriver
+    from unhold.core.case_store import CaseStore
+    from unhold.mcp.server import create_mcp_server
+
+    class _FakeEmailDriver(ChannelDriver):
+        @property
+        def channel_type(self) -> ChannelType:
+            return ChannelType.EMAIL
+
+        async def start_session(self, session: ManagedSession) -> None:
+            session.set_state(SessionState.WAITING_IN_QUEUE, detail="Sent opening email")
+
+        async def send_instruction(
+            self,
+            session: ManagedSession,
+            instruction: str,
+            action_payload: dict[str, Any] | None = None,
+        ) -> str:
+            return "ok"
+
+        async def end_session(self, session: ManagedSession, reason: str = "") -> None:
+            session.set_state(SessionState.CANCELLED, detail=reason)
+
+    settings = Settings(
+        cases_state_file=str(tmp_path / "cases.json"),
+        scheduler_state_file=str(tmp_path / "sched.json"),
+        profile_path="",
+        allow_unauthenticated_http=True,
+    )
+    case_store = CaseStore(settings.cases_state_file)
+    mgr = SessionManager(settings=settings, case_store=case_store)
+    mgr.register_driver(_FakeEmailDriver())
+    mcp = create_mcp_server(session_manager=mgr, settings=settings)
+
+    def _data(res: Any) -> dict[str, Any]:
+        if isinstance(res, tuple):
+            return res[1]
+        return res.structured_content or json.loads(res.content[0].text)
+
+    # 1. Omitting case_id auto-creates a persistent Case
+    r1 = _data(
+        await mcp.call_tool(
+            "start_service_session",
+            {
+                "channel": "email",
+                "target": "billing@acme-energy.example",
+                "company_name": "Acme Energy",
+                "routing_goal": "Billing",
+                "resolution_goal": "Request FY26 tax receipt",
+            },
+        )
+    )
+    assert r1["case_id"].startswith("case_")
+    assert len(case_store.list_cases()) == 1
+
+    # 2. Second session for the same company auto-links to that single open Case
+    r2 = _data(
+        await mcp.call_tool(
+            "start_service_session",
+            {
+                "channel": "email",
+                "target": "support@acme-energy.example",
+                "company_name": "Acme Energy",
+                "routing_goal": "Support",
+                "resolution_goal": "Follow up on FY26 receipt",
+            },
+        )
+    )
+    assert r2["case_id"] == r1["case_id"]
+    assert len(case_store.list_cases()) == 1
+
+    # 3. one_shot=True skips Case creation entirely
+    r3 = _data(
+        await mcp.call_tool(
+            "start_service_session",
+            {
+                "channel": "email",
+                "target": "info@corner-cafe.example",
+                "company_name": "Corner Cafe",
+                "routing_goal": "General",
+                "resolution_goal": "Ask Sunday opening hours",
+                "one_shot": True,
+            },
+        )
+    )
+    assert r3["case_id"] == ""
+    assert len(case_store.list_cases()) == 1
