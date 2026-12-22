@@ -13,6 +13,7 @@ Handles incoming calls to the assistant's Twilio mobile number:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import re
@@ -50,9 +51,16 @@ _INBOUND_SILENCE_HANGUP_SECS = 45.0
 _MAX_CONCURRENT_INBOUND_CALLS = 2
 _PER_CALLER_COOLDOWN_SECS = 60.0
 _WS_TOKEN_TTL_SECS = 60.0
-_INBOUND_PREWARM_MAX_WAIT_SECS = 4.5
+_INBOUND_PREWARM_MAX_WAIT_SECS = 6.0
 _INBOUND_PREWARM_ATTACH_TIMEOUT_SECS = 12.0
 _INBOUND_PREWARM_MAX_BUFFERED_FRAMES = 300
+_PREWARM_SILENCE_FRAME_JSON = json.dumps(
+    {
+        "event": "media",
+        "streamSid": "prewarm",
+        "media": {"payload": base64.b64encode(b"\xff" * 160).decode("ascii")},
+    }
+)
 _INBOUND_SESSION_RETENTION_SECS = 600.0
 _URGENT_SMS_MAX_PER_HOUR = 2
 _URGENT_SMS_WINDOW_SECS = 3600.0
@@ -321,6 +329,8 @@ class _PrewarmedTwilioWebSocket:
         self._serializer: Any | None = None
         self._stream_sid: str = ""
         self._closed: bool = False
+        self._require_speech_signal: bool = False
+        self._speech_started: bool = False
         self._max_buffered_frames = max_buffered_frames
         self._buffered_outbound: list[str | bytes] = []
         self._send_lock = asyncio.Lock()
@@ -345,12 +355,27 @@ class _PrewarmedTwilioWebSocket:
 
     def bind_serializer(self, serializer: Any) -> None:
         self._serializer = serializer
+        self._require_speech_signal = True
         if self._stream_sid:
             serializer._stream_sid = self._stream_sid
 
+    def mark_speech_started(self) -> None:
+        """Signal that real bot speech (not pre-speech silence) has started."""
+        self._speech_started = True
+
     async def receive(self) -> dict[str, Any]:
         if self._real_ws is None and not self._closed:
-            await self._attached_or_closed.wait()
+            if self._require_speech_signal:
+                # Feed 20ms mu-law silence frames while pre-warming so full-duplex
+                # OpenAI Live advances its audio clock and generates the greeting
+                # during ringback rather than stalling until Twilio attaches.
+                try:
+                    await asyncio.wait_for(self._attached_or_closed.wait(), timeout=0.02)
+                except TimeoutError:
+                    if not self._closed and self._real_ws is None:
+                        return {"type": "websocket.receive", "text": _PREWARM_SILENCE_FRAME_JSON}
+            else:
+                await self._attached_or_closed.wait()
         if self._closed or self._real_ws is None:
             return {"type": "websocket.disconnect", "code": 1000}
         return await self._real_ws.receive()
@@ -361,6 +386,10 @@ class _PrewarmedTwilioWebSocket:
                 return
             if self._real_ws is not None:
                 await self._real_ws.send_text(data)
+                return
+            if self._require_speech_signal and not self._speech_started:
+                # Drop pre-speech silence frames emitted by OpenAI Live while thinking
+                # so we neither return TwiML early nor flush dead air on answer.
                 return
             if len(self._buffered_outbound) < self._max_buffered_frames:
                 self._buffered_outbound.append(data)
@@ -494,6 +523,7 @@ async def run_inbound_voice_pipeline(
         LLMRunFrame,
         StartFrame,
         TranscriptionFrame,
+        TTSStartedFrame,
         TTSTextFrame,
         UserStartedSpeakingFrame,
         UserStoppedSpeakingFrame,
@@ -656,9 +686,12 @@ async def run_inbound_voice_pipeline(
             elif isinstance(frame, UserStoppedSpeakingFrame):
                 user_speaking[0] = False
                 last_activity[0] = time.monotonic()
-            elif isinstance(frame, BotStartedSpeakingFrame):
-                bot_speaking[0] = True
-                last_activity[0] = time.monotonic()
+            elif isinstance(frame, (TTSStartedFrame, BotStartedSpeakingFrame)):
+                if isinstance(frame, BotStartedSpeakingFrame):
+                    bot_speaking[0] = True
+                    last_activity[0] = time.monotonic()
+                if isinstance(websocket, _PrewarmedTwilioWebSocket):
+                    websocket.mark_speech_started()
             elif isinstance(frame, BotStoppedSpeakingFrame):
                 bot_speaking[0] = False
                 last_activity[0] = time.monotonic()

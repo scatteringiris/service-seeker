@@ -360,20 +360,27 @@ async def test_prewarmed_twilio_ws_buffers_rewrites_streamsid_and_tears_down() -
     shim.bind_serializer(serializer)
 
     assert not shim.first_media_event.is_set()
-    # Non-media frame does not trigger first_media_event
+    # Pre-speech silence media frames are dropped (never trigger first_media_event or buffer)
+    await shim.send_text(
+        json.dumps({"event": "media", "streamSid": "prewarm", "media": {"payload": "////"}})
+    )
+    assert not shim.first_media_event.is_set()
+
+    # Once BotStartedSpeakingFrame signals real speech, non-media still doesn't trigger...
+    shim.mark_speech_started()
     await shim.send_text(json.dumps({"event": "mark", "streamSid": "prewarm"}))
     assert not shim.first_media_event.is_set()
 
-    # First media frame triggers first_media_event and buffers
+    # ...and the first real speech media frame triggers first_media_event and buffers
     await shim.send_text(
         json.dumps({"event": "media", "streamSid": "prewarm", "media": {"payload": "AAAA"}})
     )
     assert shim.first_media_event.is_set()
 
-    # receive() suspends until attach()
-    recv_task = asyncio.create_task(shim.receive())
-    await asyncio.sleep(0.02)
-    assert not recv_task.done()
+    # Before attach(), receive() feeds 20ms mu-law silence frames so full-duplex Live advances its clock
+    prewarm_msg = await asyncio.wait_for(shim.receive(), timeout=1.0)
+    assert prewarm_msg["type"] == "websocket.receive"
+    assert json.loads(prewarm_msg["text"])["event"] == "media"
 
     real_ws = _FakeRealWS()
     flushed = await shim.attach(real_ws, stream_sid="MZ_REAL_123", call_sid="CA_REAL_456")
@@ -386,7 +393,7 @@ async def test_prewarmed_twilio_ws_buffers_rewrites_streamsid_and_tears_down() -
     ]
 
     # receive() now delegates to real_ws
-    msg = await asyncio.wait_for(recv_task, timeout=1.0)
+    msg = await asyncio.wait_for(shim.receive(), timeout=1.0)
     assert msg["text"] == '{"event":"media"}'
 
     # Subsequent sends go straight to real_ws
