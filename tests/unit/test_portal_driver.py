@@ -291,3 +291,34 @@ async def test_prefill_login_identifier_fills_email_and_focuses_password() -> No
             assert await page.locator("#email").input_value() == "custom@example.com"
         finally:
             await browser.close()
+
+
+def test_adopt_active_page_switches_to_newest_non_blank_tab() -> None:
+    from unhold.channels.portal.driver import adopt_active_page
+
+    class _FakePage:
+        def __init__(self, url: str, closed: bool = False) -> None:
+            self.url = url
+            self._closed = closed
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+    class _FakeContext:
+        def __init__(self, pages: list[_FakePage]) -> None:
+            self.pages = pages
+
+    p1 = _FakePage("https://example.com/login")
+    p2 = _FakePage("https://example.com/dashboard")
+    blank = _FakePage("about:blank")
+    closed = _FakePage("https://example.com/closed", closed=True)
+
+    # Single tab stays on p1
+    assert adopt_active_page(_FakeContext([p1]), p1) is p1
+    # target="_blank" opens p2 -> adopts p2
+    assert adopt_active_page(_FakeContext([p1, p2]), p1) is p2
+    # Ignores trailing about:blank or closed tabs -> still adopts p2
+    assert adopt_active_page(_FakeContext([p1, p2, blank, closed]), p1) is p2
+    # If original tab was closed -> adopts remaining open tab
+    p1_closed = _FakePage("https://example.com/login", closed=True)
+    assert adopt_active_page(_FakeContext([p1_closed, p2]), p1_closed) is p2

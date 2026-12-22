@@ -252,6 +252,29 @@ def _sanitize_url_for_log(url: str) -> str:
         return url or ""
 
 
+def adopt_active_page(context: Any, current_page: Any) -> Any:
+    """Return the newest open non-blank tab in `context.pages`, falling back to `current_page`.
+
+    Handles portals where clicking a `target="_blank"` login link or SSO redirect opens a
+    new foreground tab while the original tab stays on a landing or sign-in page.
+    """
+    raw_pages = list(getattr(context, "pages", None) or [])
+    open_pages = [
+        p for p in raw_pages if not (callable(getattr(p, "is_closed", None)) and p.is_closed())
+    ]
+    if not open_pages:
+        return current_page
+    if len(open_pages) > 1:
+        for candidate in reversed(open_pages):
+            url = str(getattr(candidate, "url", "") or "").strip()
+            if url and url != "about:blank":
+                return candidate
+        return open_pages[-1]
+    if callable(getattr(current_page, "is_closed", None)) and current_page.is_closed():
+        return open_pages[-1]
+    return current_page
+
+
 async def detect_login_wall(page: Any, *, check_otp_text_anywhere: bool = False) -> str | None:
     """Return a human-readable reason if the current page is a sign-in or 2FA/OTP wall."""
     try:
@@ -1400,6 +1423,24 @@ class PortalChannelDriver(ChannelDriver):
                     runtime.download_tasks.append(dl_task)
 
                 page.on("download", _on_download)
+                with contextlib.suppress(Exception):
+                    context.on("page", lambda new_p: new_p.on("download", _on_download))
+
+                async def _sync_page(*, settle: bool = False) -> None:
+                    nonlocal page
+                    active = adopt_active_page(context, page)
+                    switched = active is not page
+                    if switched:
+                        page = active
+                        logger.info(
+                            f"[Portal] Switched to new active tab -> "
+                            f"{_sanitize_url_for_log(getattr(page, 'url', ''))}"
+                        )
+                    if settle or switched:
+                        with contextlib.suppress(Exception):
+                            await page.wait_for_load_state("domcontentloaded", timeout=4000)
+                        if switched:
+                            await page.wait_for_timeout(1000)
 
                 safe_initial_url = validate_https_url(
                     session.brief.target,
@@ -1422,6 +1463,7 @@ class PortalChannelDriver(ChannelDriver):
                         session.status.error_message = waf_reason
                         session.set_state(SessionState.FAILED, detail=waf_reason)
                         return
+                    await _sync_page(settle=True)
                     await page.wait_for_timeout(2000)
 
                 gate_reason = await detect_captcha_or_bot_gate(page) or await detect_login_wall(
@@ -1455,6 +1497,7 @@ class PortalChannelDriver(ChannelDriver):
                         session.status.error_message = f"Timed out waiting for: {gate_reason}"
                         session.set_state(SessionState.FAILED, detail=session.status.error_message)
                         return
+                    await _sync_page(settle=True)
                     await page.wait_for_timeout(2500)
 
                 client = self._get_llm_client()
@@ -1463,6 +1506,7 @@ class PortalChannelDriver(ChannelDriver):
                 for step in range(1, self._max_steps + 1):
                     if runtime.stop_event.is_set() or session.status.state in TERMINAL_STATES:
                         break
+                    await _sync_page()
 
                     # Drain any live user instructions (never pass OTP codes to the LLM)
                     extra_notes: list[str] = []
@@ -1494,6 +1538,7 @@ class PortalChannelDriver(ChannelDriver):
                                 SessionState.FAILED, detail=session.status.error_message
                             )
                             return
+                        await _sync_page(settle=True)
                         await page.wait_for_timeout(1500)
                         if await detect_payment_screen(page):
                             # Still on payment form — loop back to handoff instead of snapshotting
@@ -1568,6 +1613,9 @@ class PortalChannelDriver(ChannelDriver):
                         except json.JSONDecodeError:
                             args = {}
                         result_text = await self._execute_tool(session, runtime, page, name, args)
+                        await _sync_page(
+                            settle=(name in ("click_element", "request_human_handoff"))
+                        )
                         runtime.messages.append(
                             {
                                 "role": "tool",
@@ -1641,8 +1689,12 @@ class PortalChannelDriver(ChannelDriver):
             try:
                 await loc.click(timeout=5000)
                 await page.wait_for_timeout(1500)
+                active_page = adopt_active_page(getattr(page, "context", None), page)
+                if active_page is not page:
+                    with contextlib.suppress(Exception):
+                        await active_page.wait_for_load_state("domcontentloaded", timeout=4000)
                 session.record_action("portal_click", f"[{ref_id}] {desc}")
-                return f"Clicked [{ref_id}] {desc}. Current URL: {page.url}"
+                return f"Clicked [{ref_id}] {desc}. Current URL: {active_page.url}"
             except Exception as exc:
                 return f"Error clicking [{ref_id}] {desc}: {exc}"
 
@@ -1762,8 +1814,11 @@ class PortalChannelDriver(ChannelDriver):
             reason = str(args.get("reason") or "Human verification required").strip()
             resumed = await self._run_human_handoff(session, runtime, reason=reason, page=page)
             if resumed:
-                await page.wait_for_timeout(2000)
-                return f"User completed handoff and resumed. Current URL: {page.url}"
+                active_page = adopt_active_page(getattr(page, "context", None), page)
+                with contextlib.suppress(Exception):
+                    await active_page.wait_for_load_state("domcontentloaded", timeout=4000)
+                await active_page.wait_for_timeout(2000)
+                return f"User completed handoff and resumed. Current URL: {active_page.url}"
             return "Human handoff timed out or unavailable."
 
         if name == "ask_user_for_input":
