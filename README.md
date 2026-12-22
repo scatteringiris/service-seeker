@@ -6,8 +6,7 @@ Exposed as a local or remote **Model Context Protocol (MCP)** server (with built
 
 ## Demo Video (1m 40s)
 
-
-https://github.com/user-attachments/assets/490585f0-6ab7-47ea-adf4-b1002846eb9a
+https://github.com/user-attachments/assets/b91ae07e-87dc-46da-adac-c6541a9b3a8f
 
 > Click above to watch — covering Multi-Provider Missions, live Playwright webforms with payment gates, Zero-Token Hold Defense, Press-1 3-way owner conferencing, persistent Cases, and MCP/OAuth 2.1.
 
