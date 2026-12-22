@@ -341,3 +341,53 @@ async def test_icloud_caldav_read_only_merges_busy_blocks_and_caveat(tmp_path: P
         ]
         assert any("8:00 AM" in s["label"] and "10:00 AM" in s["label"] for s in day_slots)
         assert any("12:00 PM" in s["label"] and "5:00 PM" in s["label"] for s in day_slots)
+
+
+def test_caldav_and_google_url_guards_and_ics_duration() -> None:
+    from unhold.core.calendar import (
+        _parse_ics_duration,
+        _parse_ics_vevents,
+        _validate_google_token_url,
+        _validate_icloud_caldav_url,
+    )
+
+    # iCloud CalDAV URL guard allows iCloud shard hosts and rejects external/non-HTTPS URLs
+    assert (
+        _validate_icloud_caldav_url("https://p60-caldav.icloud.com/123/calendars/")
+        == "https://p60-caldav.icloud.com/123/calendars/"
+    )
+    with pytest.raises(ValueError, match="non-iCloud"):
+        _validate_icloud_caldav_url("https://attacker.example/steal")
+    with pytest.raises(ValueError, match="non-iCloud"):
+        _validate_icloud_caldav_url("http://caldav.icloud.com/123/")
+
+    # Google Service Account token_uri guard
+    assert (
+        _validate_google_token_url("https://oauth2.googleapis.com/token")
+        == "https://oauth2.googleapis.com/token"
+    )
+    with pytest.raises(ValueError, match="untrusted Google"):
+        _validate_google_token_url("https://evil.example/token")
+
+    # RFC 5545 DURATION parsing
+    assert _parse_ics_duration("PT2H30M") == timedelta(hours=2, minutes=30)
+    assert _parse_ics_duration("P2D") == timedelta(days=2)
+    assert _parse_ics_duration("P1W") == timedelta(weeks=1)
+    assert _parse_ics_duration("-PT1H") is None
+
+    tz = ZoneInfo("Australia/Sydney")
+    ics = (
+        "BEGIN:VCALENDAR\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:dur-1\r\n"
+        "SUMMARY:Long Workshop\r\n"
+        "DTSTART;TZID=Australia/Sydney:20261223T090000\r\n"
+        "DURATION:PT3H30M\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    events = _parse_ics_vevents(ics, tz=tz, calendar_label="iCloud: Personal")
+    assert len(events) == 1
+    assert datetime.fromisoformat(events[0]["end"]) - datetime.fromisoformat(
+        events[0]["start"]
+    ) == timedelta(hours=3, minutes=30)

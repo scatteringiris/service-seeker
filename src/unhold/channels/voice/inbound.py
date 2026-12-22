@@ -536,7 +536,6 @@ async def run_inbound_voice_pipeline(
         LLMUserAggregatorParams,
     )
     from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-    from pipecat.serializers.twilio import TwilioFrameSerializer
     from pipecat.services.llm_service import FunctionCallParams
     from pipecat.services.openai.live.llm import OpenAILiveLLMService
     from pipecat.services.openai.realtime.events import (
@@ -555,6 +554,7 @@ async def run_inbound_voice_pipeline(
     )
 
     from unhold.channels.voice.pipeline import (
+        _build_twilio_serializer,
         _OutputJitterBufferProcessor,
         _wait_for_realtime_ready,
     )
@@ -568,11 +568,10 @@ async def run_inbound_voice_pipeline(
         record_calls=settings.record_calls,
     )
 
-    serializer = TwilioFrameSerializer(
+    serializer = _build_twilio_serializer(
         stream_sid=stream_sid or "prewarm",
         call_sid=call_sid,
-        account_sid=settings.twilio_account_sid or None,
-        auth_token=settings.twilio_auth_token or None,
+        settings=settings,
     )
     if isinstance(websocket, _PrewarmedTwilioWebSocket):
         websocket.bind_serializer(serializer)
@@ -849,14 +848,18 @@ async def run_inbound_voice_pipeline(
             if leftover:
                 session.add_transcript("agent", leftover)
 
-        prewarm_unanswered = bool(session.driver_context.get("prewarm_unanswered"))
+        prewarm_unanswered = (
+            isinstance(websocket, _PrewarmedTwilioWebSocket) and not websocket.is_attached
+        )
         if prewarm_unanswered:
-            session.driver_context["inbound_finished_at"] = time.monotonic()
-            if session.status.state not in TERMINAL_STATES:
-                session.set_state(
-                    SessionState.CANCELLED,
-                    detail="Caller disconnected during ringback before Media Stream attached",
-                )
+            # Only update session state if a fallback live pipeline hasn't already taken over
+            if session.driver_context.get("pipeline_task") is task:
+                session.driver_context["inbound_finished_at"] = time.monotonic()
+                if session.status.state not in TERMINAL_STATES:
+                    session.set_state(
+                        SessionState.CANCELLED,
+                        detail="Caller disconnected during ringback before Media Stream attached",
+                    )
 
         # 1. Save stereo WAV + initial JSON FIRST before any external network call!
         saved_dir: Path | None = None
@@ -1210,30 +1213,8 @@ def create_inbound_voice_router(
                 _run_prewarmed_pipeline(),
                 name=f"inbound-prewarm-{sid}",
             )
-
-            async def _attach_timeout_guard() -> None:
-                try:
-                    await asyncio.sleep(prewarm_attach_timeout_secs)
-                    if not shim.is_attached:
-                        logger.info(
-                            f"[InboundVoice] Pre-warmed session {sid} was not attached within "
-                            f"{prewarm_attach_timeout_secs:.1f}s; tearing down unanswered ringback"
-                        )
-                        session.driver_context["prewarm_unanswered"] = True
-                        prewarmed_calls.pop(sid, None)
-                        await shim.close()
-                except asyncio.CancelledError:
-                    pass
-
-            guard_task = asyncio.create_task(
-                _attach_timeout_guard(),
-                name=f"inbound-prewarm-guard-{sid}",
-            )
-            prewarmed_calls[sid] = _PrewarmedInboundCall(
-                shim=shim,
-                task=prewarm_task,
-                guard_task=guard_task,
-            )
+            entry = _PrewarmedInboundCall(shim=shim, task=prewarm_task)
+            prewarmed_calls[sid] = entry
 
             wait_media = asyncio.create_task(shim.first_media_event.wait())
             done, _ = await asyncio.wait(
@@ -1255,6 +1236,28 @@ def create_inbound_voice_router(
                 logger.info(
                     f"[InboundVoice] Pre-warm cap ({prewarm_max_wait_secs:.1f}s) reached for "
                     f"session {sid}; returning TwiML while pipeline finishes warming"
+                )
+
+            # Start the unanswered-ringback guard *after* the pre-warm wait so Twilio
+            # receives the full attach window once TwiML is returned.
+            if not prewarm_task.done() and not shim.is_attached:
+
+                async def _attach_timeout_guard() -> None:
+                    try:
+                        await asyncio.sleep(prewarm_attach_timeout_secs)
+                        if not shim.is_attached:
+                            logger.info(
+                                f"[InboundVoice] Pre-warmed session {sid} was not attached within "
+                                f"{prewarm_attach_timeout_secs:.1f}s; tearing down unanswered ringback"
+                            )
+                            prewarmed_calls.pop(sid, None)
+                            await shim.close()
+                    except asyncio.CancelledError:
+                        pass
+
+                entry.guard_task = asyncio.create_task(
+                    _attach_timeout_guard(),
+                    name=f"inbound-prewarm-guard-{sid}",
                 )
 
         wss_url = _build_inbound_wss_url(

@@ -177,26 +177,25 @@ SAFE_MODE_ALLOWED_EMAILS=["you@example.com"]
 ### 3.2 Scoped Personal Profile (`~/.config/unhold/profile.yaml`)
 Unhold never loads all your personal details into a call. Instead, `enrich_brief_from_profile()` matches the target organisation name against `accounts:` in `profile.yaml` and injects **only** the relevant account facts.
 
-Edit `~/.config/unhold/profile.yaml` (`chmod 600`):
+Edit `~/.config/unhold/profile.yaml` (`chmod 600`) following [`profile.example.yaml`](../profile.example.yaml):
 ```yaml
-owner:
+identity:
   full_name: "Your Full Name"
   preferred_name: "FirstName"
-  date_of_birth: "15 March 1988"
   email: "you@example.com"
-  phone: "+61400000000"
-  address: "123 Example St, Suburb NSW 2000"
-
-assistant:
-  name: "Imogen"
-  email: "assistant@gmail.com"
-  phone: "+61485000000"
+  mobile_phone: "+61400000000"
+  date_of_birth: "15/03/1988"
+  street_address: "123 Example St"
+  suburb: "Suburb"
+  state: "NSW"
+  postcode: "2000"
+  timezone: "Australia/Sydney"
 
 accounts:
-  - company: "Example Telco"
-    aliases: ["Telco", "Example Mobile"]
+  example_telco:
+    aliases: ["Example Telco", "Telco", "Example Mobile"]
     account_number: "12345678"
-    service_number: "0400 000 000"
+    service_id: "0400 000 000"
 ```
 
 ---
@@ -371,9 +370,14 @@ import asyncio
 from unhold.config import get_settings
 from unhold.core.calendar import GoogleCalendarClient
 async def main():
-    c = GoogleCalendarClient(get_settings())
-    avail = await c.get_availability(days_ahead=7)
-    print("Configured:", c.is_configured, "| Free windows:", len(avail.get("free_windows", [])), "| Caveat:", avail.get("coverage_note", ""))
+    cal = GoogleCalendarClient(get_settings())
+    avail = await cal.get_availability(days_ahead=7)
+    print(
+        "Configured:", cal.is_configured,
+        "| Explicit:", len(avail.get("explicit_windows", [])),
+        "| FreeBusy:", len(avail.get("freebusy_windows", [])),
+        "| Caveat:", avail.get("availability_caveat", ""),
+    )
 asyncio.run(main())
 '
 ```
@@ -522,16 +526,18 @@ systemctl --user enable --now unhold.service unhold-tunnel.service
 ## 7. Connecting MCP Clients
 
 ### 7.1 Local MCP (`stdio` — Antigravity, Claude Desktop, Cursor)
-Point your client at `.venv/bin/python -m unhold.app --transport stdio`. If you also run the persistent HTTP daemon on `127.0.0.1:8765`, set `UNHOLD_REMOTE_MCP_URL=http://127.0.0.1:8765/mcp` (with `MCP_BEARER_TOKEN`) so `stdio` forwards calls into the single running daemon rather than spawning a second instance:
+- **Standalone local mode (Architecture A — no HTTP daemon running):** Point your client at `.venv/bin/python -m unhold.app --transport stdio`.
+- **Shared persistent HTTP daemon (Architectures B / C / D — recommended):** Point your client at `.venv/bin/python -m unhold.mcp.proxy` (with `UNHOLD_MCP_URL=http://127.0.0.1:8765/mcp` and `MCP_BEARER_TOKEN`) so **all** MCP calls forward cleanly into the single running `unhold.service` daemon without spawning a second `SessionScheduler` or `MailboxMonitor`:
 
 ```json
 {
   "mcpServers": {
     "unhold": {
       "command": "/absolute/path/to/unhold/.venv/bin/python",
-      "args": ["-m", "unhold.app", "--transport", "stdio"],
+      "args": ["-m", "unhold.mcp.proxy"],
       "env": {
-        "UNHOLD_ENV_FILE": "/absolute/path/to/unhold/.env"
+        "UNHOLD_ENV_FILE": "/absolute/path/to/unhold/.env",
+        "UNHOLD_MCP_URL": "http://127.0.0.1:8765/mcp"
       }
     }
   }

@@ -820,7 +820,8 @@ class SipCallSession:
     def _contact_header(self) -> str:
         ip = self._public_sip_ip or self._local_ip
         port = self._public_sip_port or self._local_sip_port
-        return f"<sip:{self._settings.sip_username}@{ip}:{port}>"
+        host = f"[{ip}]" if ":" in ip and not ip.startswith("[") else ip
+        return f"<sip:{self._settings.sip_username}@{host}:{port}>"
 
     def _send_sip(self, raw_text: str, dest: tuple[str, int] | None = None) -> None:
         if self._sip_transport is None:

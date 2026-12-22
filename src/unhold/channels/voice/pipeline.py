@@ -3086,6 +3086,9 @@ async def run_voice_pipeline(
                 logger.warning(
                     f"[Voice] Post-call transcript summary failed: {type(exc).__name__}: {exc}"
                 )
+        if session.driver_context.get("pipeline_task") is task:
+            session.driver_context.pop("pipeline_task", None)
+            session.driver_context.pop("realtime_llm", None)
         if session.status.state not in TERMINAL_STATES and session.driver_context.get(
             "remote_hangup_detail"
         ):
@@ -3099,9 +3102,6 @@ async def run_voice_pipeline(
         if classifier_openai is not None:
             with contextlib.suppress(Exception):
                 await classifier_openai.close()
-        if session.driver_context.get("pipeline_task") is task:
-            session.driver_context.pop("pipeline_task", None)
-            session.driver_context.pop("realtime_llm", None)
         if call_sid.startswith("SIP_"):
             local_sip_call = session.driver_context.get("local_sip_call")
             if local_sip_call is not None:

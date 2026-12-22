@@ -21,7 +21,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
@@ -138,6 +138,50 @@ def _parse_ics_dt(value: str, params: str, default_tz: ZoneInfo) -> tuple[dateti
     return None, False
 
 
+_ICS_DURATION_RE = re.compile(
+    r"^(?P<sign>[+-])?P(?:(?P<weeks>\d+)W|(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_ics_duration(raw: str) -> timedelta | None:
+    """Parse an RFC 5545 DURATION value (e.g. PT2H30M, P2D, P1W) into a positive timedelta."""
+    val = (raw or "").strip()
+    if not val:
+        return None
+    m = _ICS_DURATION_RE.match(val)
+    if not m or m.group("sign") == "-":
+        return None
+    delta = timedelta(
+        weeks=int(m.group("weeks") or 0),
+        days=int(m.group("days") or 0),
+        hours=int(m.group("hours") or 0),
+        minutes=int(m.group("minutes") or 0),
+        seconds=int(m.group("seconds") or 0),
+    )
+    return delta if delta > timedelta(0) else None
+
+
+def _validate_icloud_caldav_url(url: str) -> str:
+    """Ensure every CalDAV URL (including resolved hrefs and redirects) stays on https://*.icloud.com."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not (host == "icloud.com" or host.endswith(".icloud.com")):
+        raise ValueError(f"Refusing non-iCloud CalDAV URL: {url!r}")
+    return url
+
+
+def _validate_google_token_url(url: str) -> str:
+    """Ensure Service Account token_uri targets https://*.googleapis.com."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not (
+        host == "oauth2.googleapis.com" or host.endswith(".googleapis.com")
+    ):
+        raise ValueError(f"Refusing untrusted Google OAuth token_uri: {url!r}")
+    return url
+
+
 def _parse_ics_vevents(
     ics_text: str,
     *,
@@ -165,9 +209,14 @@ def _parse_ics_vevents(
                     en_dt, _ = _parse_ics_dt(en_raw, en_params, tz)
                     if st_dt is not None:
                         if en_dt is None or en_dt <= st_dt:
-                            en_dt = st_dt + (
-                                timedelta(days=1) if is_all_day else timedelta(hours=1)
-                            )
+                            dur_raw = cur.get("DURATION", ("", ""))[0]
+                            dur_td = _parse_ics_duration(dur_raw)
+                            if dur_td is not None:
+                                en_dt = st_dt + dur_td
+                            else:
+                                en_dt = st_dt + (
+                                    timedelta(days=1) if is_all_day else timedelta(hours=1)
+                                )
                         transp = cur.get("TRANSP", ("", ""))[0].strip().upper()
                         # Respect TRANSP:TRANSPARENT; also treat all-day events without explicit
                         # OPAQUE as non-blocking (birthdays/holidays shouldn't wipe out a full day).
@@ -211,6 +260,7 @@ def _parse_ics_vevents(
             "SUMMARY",
             "DTSTART",
             "DTEND",
+            "DURATION",
             "LOCATION",
             "DESCRIPTION",
             "STATUS",
@@ -251,7 +301,16 @@ class ICloudCalDAVClient:
                 self._settings.icloud_caldav_username.strip(),
                 self._settings.icloud_caldav_app_password.strip(),
             )
-            async with httpx.AsyncClient(auth=auth, follow_redirects=True, timeout=15.0) as client:
+
+            async def _enforce_icloud_host(request: httpx.Request) -> None:
+                _validate_icloud_caldav_url(str(request.url))
+
+            async with httpx.AsyncClient(
+                auth=auth,
+                follow_redirects=True,
+                timeout=15.0,
+                event_hooks={"request": [_enforce_icloud_host]},
+            ) as client:
                 yield client
 
     async def _discover_calendars(self, client: httpx.AsyncClient) -> list[tuple[str, str]]:
@@ -279,7 +338,7 @@ class ICloudCalDAVClient:
 
             r2 = await client.request(
                 "PROPFIND",
-                urljoin(str(r1.url), principal),
+                _validate_icloud_caldav_url(urljoin(str(r1.url), principal)),
                 headers=headers,
                 content=(
                     '<?xml version="1.0" encoding="utf-8"?>'
@@ -296,7 +355,7 @@ class ICloudCalDAVClient:
 
             r3 = await client.request(
                 "PROPFIND",
-                urljoin(str(r2.url), home),
+                _validate_icloud_caldav_url(urljoin(str(r2.url), home)),
                 headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
                 content=(
                     '<?xml version="1.0" encoding="utf-8"?>'
@@ -327,7 +386,9 @@ class ICloudCalDAVClient:
                     continue
                 if wanted and name.lower() not in wanted:
                     continue
-                discovered.append((name or "iCloud", urljoin(str(r3.url), href)))
+                discovered.append(
+                    (name or "iCloud", _validate_icloud_caldav_url(urljoin(str(r3.url), href)))
+                )
 
             self._cached_calendars = discovered
             return discovered
@@ -494,7 +555,9 @@ class GoogleCalendarClient:
                 data = self._load_token_data()
                 is_sa = self._is_service_account_data(data)
                 if is_sa:
-                    token_url = str(data.get("token_uri") or GOOGLE_OAUTH_TOKEN_URL).strip()
+                    token_url = _validate_google_token_url(
+                        str(data.get("token_uri") or GOOGLE_OAUTH_TOKEN_URL).strip()
+                    )
                     assertion = jwt.encode(
                         {
                             "iss": str(data["client_email"]).strip(),

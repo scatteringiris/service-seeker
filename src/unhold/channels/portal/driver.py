@@ -1338,15 +1338,14 @@ class PortalChannelDriver(ChannelDriver):
                                     from unhold.core.profile import load_profile
 
                                     prof = load_profile(self._settings.profile_path)
-                                    pname = (
-                                        str(prof.get("personal", {}).get("full_name") or "")
-                                        .strip()
-                                        .lower()
-                                    )
-                                    if pname:
-                                        owner_names.add(pname)
-                                        owner_names.add(pname.split()[0])
-                            if not caller_norm or not owner_names or caller_norm in owner_names:
+                                    ident = prof.get("identity") or prof.get("personal") or {}
+                                    if isinstance(ident, dict):
+                                        for key in ("full_name", "preferred_name"):
+                                            val = str(ident.get(key) or "").strip().lower()
+                                            if val:
+                                                owner_names.add(val)
+                                                owner_names.add(val.split()[0])
+                            if not caller_norm or (owner_names and caller_norm in owner_names):
                                 acct_email = (
                                     self._settings.notify_email
                                     or self._settings.email_cc_address

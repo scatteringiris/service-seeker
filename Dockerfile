@@ -13,9 +13,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     PATH="/app/.venv/bin:$PATH"
 
-# Install minimal runtime deps (ca-certificates, ffmpeg/libsndfile if needed by audio pipelines)
+# Install minimal runtime deps (ca-certificates, poppler-utils for pdftotext PDF extraction)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # Install uv from official image for fast, deterministic lockfile builds
@@ -40,7 +41,7 @@ RUN if [ "$INSTALL_BROWSER" = "true" ]; then \
 
 # Create non-root runtime user and persistent data/config/inbox directories
 RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin appuser && \
-    mkdir -p /data/recordings /config /inbox && \
+    mkdir -p /data/recordings /data/case_attachments /config /inbox && \
     chown -R appuser:appuser /app /data /config /inbox
 
 USER appuser
