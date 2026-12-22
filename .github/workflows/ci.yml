@@ -79,13 +79,48 @@ jobs:
           echo "Container failed healthcheck"
           exit 1
 
-      - name: Build full browser Docker image (tags only)
+      - name: Build full browser Docker image & test Docker Compose + Caddy stack (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          docker build --build-arg INSTALL_BROWSER=true -t unhold:ci-full .
-          docker run --rm \
-            -e PROFILE_PATH="" \
-            -e PUBLIC_BASE_URL=https://assistant.example.com \
-            -e WEBCHAT_HANDOFF_ENABLED=true \
-            unhold:ci-full --doctor --offline | tee /tmp/full-doctor.txt
+          cp profile.example.yaml profile.yaml && chmod 600 profile.yaml
+          mkdir -p inbox
+          cat > .env <<'EOF'
+          OPENAI_API_KEY=sk-ci-placeholder
+          PUBLIC_BASE_URL=https://localhost
+          MCP_BEARER_TOKEN=ci-compose-bearer-token
+          MCP_OAUTH_PASSPHRASE=ci-strong-oauth-passphrase-1234
+          MAILBOX_MONITOR_ENABLED=false
+          WEBCHAT_HANDOFF_ENABLED=true
+          WEBCHAT_HANDOFF_BASE_URL=https://localhost/handoff
+          EOF
+          chmod 600 .env
+          UNHOLD_DOMAIN=localhost INSTALL_BROWSER=true docker compose --profile caddy up -d --build
+          trap 'docker compose --profile caddy logs || true; docker compose --profile caddy down -v || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/health | grep -q '"version":"1.0.0"'; then
+              echo "Compose unhold /health OK (v1.0.0)!"
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8765/health | grep -q '"status":"ok"'
+          # Verify Caddy -> unhold:8765 OAuth discovery (200) and /health internal-only (404)
+          curl -kfsS https://127.0.0.1/.well-known/oauth-protected-resource | grep -q '"resource"'
+          test "$(curl -ks -o /dev/null -w '%{http_code}' https://127.0.0.1/health)" = "404"
+          # Verify Xvfb, x11vnc, websockify, pdftotext, and Playwright Chromium inside container as appuser
+          docker compose exec -T unhold unhold --doctor --offline | tee /tmp/full-doctor.txt
           grep -q "Xvfb, x11vnc, websockify found" /tmp/full-doctor.txt
+          grep -q "pdftotext available" /tmp/full-doctor.txt
+          docker compose exec -T unhold python -c '
+          import asyncio
+          from playwright.async_api import async_playwright
+          async def main():
+              async with async_playwright() as p:
+                  b = await p.chromium.launch(headless=True)
+                  page = await b.new_page()
+                  await page.set_content("<h1>Docker Chromium OK</h1>")
+                  assert await page.locator("h1").inner_text() == "Docker Chromium OK"
+                  await b.close()
+          asyncio.run(main())
+          print("Playwright Chromium inside Docker OK!")
+          '
