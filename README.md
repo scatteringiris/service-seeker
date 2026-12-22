@@ -6,9 +6,10 @@ Exposed as a local or remote **Model Context Protocol (MCP)** server (with built
 
 ## Demo Video (1m 40s)
 
-https://github.com/user-attachments/assets/97497d1f-b047-454b-9ac0-40f4e68d21f5
 
-> Click above to watch **[unhold-demo.mp4](https://github.com/scatteringiris/unhold/releases/download/v0.1.0/unhold-demo.mp4)** — covering Multi-Provider Missions, live Playwright webforms with payment gates, Zero-Token Hold Defense, Press-1 3-way owner conferencing, persistent Cases, and MCP/OAuth 2.1.
+https://github.com/user-attachments/assets/490585f0-6ab7-47ea-adf4-b1002846eb9a
+
+> Click above to watch — covering Multi-Provider Missions, live Playwright webforms with payment gates, Zero-Token Hold Defense, Press-1 3-way owner conferencing, persistent Cases, and MCP/OAuth 2.1.
 
 ---
 
