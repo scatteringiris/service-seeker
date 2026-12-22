@@ -232,3 +232,15 @@ def test_aussie_human_pickups_classify_as_human_agent(text: str) -> None:
 )
 def test_non_name_its_phrases_stay_ambiguous(text: str) -> None:
     assert classify_hold_utterance_heuristic(text) == "ambiguous"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hi, I'm the Medibank virtual concierge. How can I help you today?",
+        "Hello! I'm Eva, your virtual assistant. How can I help?",
+        "Welcome to our automated assistant. How can I assist you today?",
+    ],
+)
+def test_virtual_bot_intros_classify_as_ivr_menu_not_human(text: str) -> None:
+    assert classify_hold_utterance_heuristic(text) == "ivr_menu"

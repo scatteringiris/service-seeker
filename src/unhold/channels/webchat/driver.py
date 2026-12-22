@@ -508,6 +508,10 @@ class WebchatChannelDriver(ChannelDriver):
 
             initial_messages, initial_quick_replies = await attach_mutation_observer(surface)
 
+            saw_any_event = bool(initial_messages or initial_quick_replies)
+            connected_at = loop.time()
+            proactive_opening_sent = False
+
             for msg in initial_messages:
                 await runtime.event_queue.put(msg)
             if initial_quick_replies:
@@ -531,6 +535,23 @@ class WebchatChannelDriver(ChannelDriver):
                 try:
                     first_event = await asyncio.wait_for(runtime.event_queue.get(), timeout=2.0)
                 except TimeoutError:
+                    if (
+                        not saw_any_event
+                        and not proactive_opening_sent
+                        and (loop.time() - connected_at) >= 4.0
+                    ):
+                        proactive_opening_sent = True
+                        await runtime.event_queue.put(
+                            {
+                                "type": "message",
+                                "sender": "system",
+                                "text": (
+                                    "[Chat widget opened with an active input box and no initial "
+                                    "greeting. Send a brief opening message to start.]"
+                                ),
+                            }
+                        )
+                        continue
                     # Periodic CAPTCHA or payment-screen check
                     payment_reason = await detect_payment_screen(page)
                     if payment_reason and session.status.state != SessionState.NEEDS_USER_INPUT:
@@ -563,6 +584,7 @@ class WebchatChannelDriver(ChannelDriver):
 
                 if first_event.get("type") == "shutdown":
                     break
+                saw_any_event = True
 
                 batch = [first_event]
                 if first_event.get("type") in ("message", "quick_replies"):
@@ -607,6 +629,8 @@ class WebchatChannelDriver(ChannelDriver):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._widget_discovery_timeout
         launcher_clicked = False
+        launcher_clicked_at = 0.0
+        child_launcher_clicked = False
         prechat_submitted = False
 
         while loop.time() < deadline and not runtime.stop_event.is_set():
@@ -701,6 +725,20 @@ class WebchatChannelDriver(ChannelDriver):
                 clicked = await _try_click_launcher(page)
                 if clicked:
                     launcher_clicked = True
+                    launcher_clicked_at = loop.time()
+                    # Give slow-booting iframes (e.g. Salesforce Embedded Messaging) time to mount
+                    deadline = max(deadline, loop.time() + 12.0)
+                    await page.wait_for_timeout(1200)
+                    continue
+            elif (
+                not child_launcher_clicked
+                and launcher_clicked_at > 0
+                and (loop.time() - launcher_clicked_at) >= 3.0
+            ):
+                # Some widgets (e.g. Sprinklr) open a menu-first iframe with a "Start chat" button
+                child_launcher_clicked = True
+                if await _try_click_launcher(page, child_frames_only=True):
+                    deadline = max(deadline, loop.time() + 10.0)
                     await page.wait_for_timeout(1200)
                     continue
 

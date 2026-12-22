@@ -129,7 +129,13 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
     ),
     WidgetAdapter(
         name="salesforce",
-        frame_url_patterns=("salesforce.com", "force.com", "embeddedservice"),
+        frame_url_patterns=(
+            "salesforce.com",
+            "force.com",
+            "embeddedservice",
+            "my.site.com",
+            "/esw",
+        ),
         launcher_selectors=(
             ".embeddedServiceHelpButton button",
             "button.helpButtonEnabled",
@@ -138,10 +144,14 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
         messages_container_selectors=(
             ".messageArea",
             "[role='log']",
+            "[aria-live]",
+            "[role='region']",
         ),
         remote_message_selectors=(
             ".chatMessage.agent",
             ".embeddedMessagingConversationMessage.agent",
+            ".embeddedMessagingConversationMessage",
+            "[role='log'] [role='listitem']",
         ),
         input_selectors=(
             "textarea.chasitorText",
@@ -237,6 +247,8 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
         frame_url_patterns=(),
         launcher_selectors=(
             "button[data-chat-launcher]",
+            "#inside_liveChatTab",
+            "div[id*='liveChat' i]",
             "button[aria-label*='chat' i]",
             "button[aria-label*='support' i]",
             "button[aria-label*='help' i]",
@@ -247,12 +259,14 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
             "a:has-text('Chat online')",
             "button:has-text('Live Chat')",
             "button:has-text('Start Chat')",
+            "button:has-text('Start chat')",
             "button:has-text('Chat')",
         ),
         messages_container_selectors=(
             "[role='log']",
             "[aria-live='polite']",
             "[aria-live='assertive']",
+            "[aria-live]",
             "[data-chat-messages]",
             ".chat-messages",
             "#chat-messages",
@@ -278,6 +292,9 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
             "input[placeholder*='message' i]",
             "textarea[placeholder*='type' i]",
             "input[placeholder*='type' i]",
+            "input[placeholder*='ask' i]",
+            "input[placeholder*='chat' i]",
+            "input[placeholder*='question' i]",
             "[contenteditable='true'][role='textbox']",
             "textarea",
         ),
@@ -433,16 +450,42 @@ async def _first_existing_selector(frame: Any, selectors: tuple[str, ...]) -> st
     return None
 
 
-async def _try_click_launcher(page: Any) -> bool:
+_LAUNCHER_DISMISS_RE = re.compile(
+    r"\b(?:close|minimi[sz]e|dismiss|collapse|hide|end|exit)\b",
+    re.IGNORECASE,
+)
+
+
+async def _try_click_launcher(page: Any, *, child_frames_only: bool = False) -> bool:
     """Attempt to click a visible chat launcher button on the main page or child frames."""
-    frames = list(page.frames)
+    main_frame = getattr(page, "main_frame", None)
+    frames = [
+        f
+        for f in list(page.frames)
+        if not child_frames_only or (main_frame is not None and f is not main_frame)
+    ]
     for adapter in KNOWN_WIDGET_ADAPTERS:
         for frame in frames:
             for selector in adapter.launcher_selectors:
                 try:
-                    loc = frame.locator(selector).first
-                    if await loc.count() > 0 and await loc.is_visible():
-                        await loc.click(timeout=3000)
+                    loc = frame.locator(selector)
+                    count = await loc.count()
+                    for idx in range(min(count, 4)):
+                        cand = loc.nth(idx) if hasattr(loc, "nth") else loc.first
+                        if not await cand.is_visible():
+                            continue
+                        label_text = ""
+                        if hasattr(cand, "evaluate"):
+                            with contextlib.suppress(Exception):
+                                label_text = str(
+                                    await cand.evaluate(
+                                        "el => ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '')).trim()"
+                                    )
+                                    or ""
+                                )
+                        if label_text and _LAUNCHER_DISMISS_RE.search(label_text):
+                            continue
+                        await cand.click(timeout=3000)
                         logger.info(
                             f"[Webchat] Clicked launcher {selector!r} via adapter {adapter.name!r}"
                         )
@@ -709,6 +752,8 @@ async def _scan_frames_for_surface(page: Any) -> ChatSurface | None:
                 continue
 
             input_sel = await _first_visible_selector(frame, adapter.input_selectors)
+            if not input_sel and adapter.name == "generic" and frame != page.main_frame:
+                input_sel = await _first_visible_selector(frame, ("input[type='text']",))
             msg_sel = await _first_existing_selector(frame, adapter.messages_container_selectors)
             if input_sel and msg_sel:
                 send_sel = await _first_visible_selector(frame, adapter.send_button_selectors)

@@ -261,6 +261,12 @@ _MID_CALL_RETURN_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 )
 
 
+_VIRTUAL_BOT_INTRO_RE = re.compile(
+    r"\b(?:virtual\s+(?:assistant|concierge|agent)|automated\s+(?:assistant|chat|messaging)|chatbot)\b",
+    re.IGNORECASE,
+)
+
+
 def classify_hold_utterance_heuristic(
     text: str,
     loop_detector: TfidfLoopDetector | None = None,
@@ -271,6 +277,9 @@ def classify_hold_utterance_heuristic(
     stripped = text.strip()
     if not stripped:
         return "ambiguous"
+
+    if _VIRTUAL_BOT_INTRO_RE.search(stripped):
+        return "ivr_menu"
 
     matched_hold_patterns = [p for p in HOLD_ANNOUNCEMENT_PATTERNS if p.search(stripped)]
     matches_hold = bool(matched_hold_patterns)
