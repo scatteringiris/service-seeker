@@ -320,3 +320,180 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
     assert "<Hangup" in r2.text
     assert "<Stream" not in r2.text
     assert len(mgr.list_sessions()) == 1
+
+
+async def test_prewarmed_twilio_ws_buffers_rewrites_streamsid_and_tears_down() -> None:
+    import asyncio
+    import json
+
+    from starlette.websockets import WebSocketState
+
+    from unhold.channels.voice.inbound import _PrewarmedTwilioWebSocket
+
+    class _FakeSerializer:
+        def __init__(self) -> None:
+            self._stream_sid = "prewarm"
+            self._call_sid = ""
+
+    class _FakeRealWS:
+        def __init__(self) -> None:
+            self.client_state = WebSocketState.CONNECTED
+            self.application_state = WebSocketState.CONNECTED
+            self.sent_text: list[str] = []
+            self.closed = False
+
+        async def send_text(self, data: str) -> None:
+            self.sent_text.append(data)
+
+        async def send_bytes(self, data: bytes) -> None:
+            pass
+
+        async def receive(self) -> dict[str, Any]:
+            return {"type": "websocket.receive", "text": '{"event":"media"}'}
+
+        async def close(self, code: int = 1000) -> None:
+            self.closed = True
+            self.application_state = WebSocketState.DISCONNECTED
+
+    shim = _PrewarmedTwilioWebSocket()
+    serializer = _FakeSerializer()
+    shim.bind_serializer(serializer)
+
+    assert not shim.first_media_event.is_set()
+    # Non-media frame does not trigger first_media_event
+    await shim.send_text(json.dumps({"event": "mark", "streamSid": "prewarm"}))
+    assert not shim.first_media_event.is_set()
+
+    # First media frame triggers first_media_event and buffers
+    await shim.send_text(
+        json.dumps({"event": "media", "streamSid": "prewarm", "media": {"payload": "AAAA"}})
+    )
+    assert shim.first_media_event.is_set()
+
+    # receive() suspends until attach()
+    recv_task = asyncio.create_task(shim.receive())
+    await asyncio.sleep(0.02)
+    assert not recv_task.done()
+
+    real_ws = _FakeRealWS()
+    flushed = await shim.attach(real_ws, stream_sid="MZ_REAL_123", call_sid="CA_REAL_456")
+    assert flushed == 2
+    assert serializer._stream_sid == "MZ_REAL_123"
+    assert serializer._call_sid == "CA_REAL_456"
+    assert [json.loads(m)["streamSid"] for m in real_ws.sent_text] == [
+        "MZ_REAL_123",
+        "MZ_REAL_123",
+    ]
+
+    # receive() now delegates to real_ws
+    msg = await asyncio.wait_for(recv_task, timeout=1.0)
+    assert msg["text"] == '{"event":"media"}'
+
+    # Subsequent sends go straight to real_ws
+    await shim.send_text(json.dumps({"event": "media", "streamSid": "MZ_REAL_123"}))
+    assert len(real_ws.sent_text) == 3
+
+    # Unattached close() unblocks receive() with websocket.disconnect
+    shim2 = _PrewarmedTwilioWebSocket()
+    recv2 = asyncio.create_task(shim2.receive())
+    await asyncio.sleep(0.02)
+    await shim2.close()
+    disc = await asyncio.wait_for(recv2, timeout=1.0)
+    assert disc["type"] == "websocket.disconnect"
+
+
+def test_inbound_voice_ringback_prewarm_delivers_instant_greeting() -> None:
+    import json
+    import xml.etree.ElementTree as ET
+
+    auth_token = "test_token_prewarm"
+    public_base = "https://portal.example.com/unhold"
+    settings = Settings(
+        twilio_account_sid="AC_TEST_ACCOUNT_SID",
+        twilio_auth_token=auth_token,
+        twilio_phone_number="+61485000000",
+        public_base_url=public_base,
+        allow_unauthenticated_http=True,
+    )
+    mgr = SessionManager(settings=settings)
+    runner_calls = 0
+
+    async def _fake_prewarm_runner(
+        websocket: Any,
+        session: ManagedSession,
+        settings: Settings,
+        stream_sid: str,
+        call_sid: str,
+        **_kwargs: Any,
+    ) -> None:
+        nonlocal runner_calls
+        runner_calls += 1
+        # Simulate greeting audio arriving while caller is still ringing
+        await websocket.send_text(
+            json.dumps(
+                {
+                    "event": "media",
+                    "streamSid": stream_sid,
+                    "media": {"payload": "PREWARMED_PEARL_AUDIO"},
+                }
+            )
+        )
+        # Wait for caller disconnect
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+
+    app = FastAPI()
+    app.include_router(
+        create_inbound_voice_router(
+            session_manager=mgr,
+            settings=settings,
+            pipeline_runner=_fake_prewarm_runner,
+            prewarm_enabled=True,
+            prewarm_max_wait_secs=2.0,
+            prewarm_attach_timeout_secs=5.0,
+        )
+    )
+    with TestClient(app) as client:
+        validator = RequestValidator(auth_token)
+        url = f"{public_base}/twilio/voice-inbound"
+        params = {
+            "AccountSid": settings.twilio_account_sid,
+            "To": settings.twilio_phone_number,
+            "From": "+61290001111",
+            "CallSid": "CA_PREWARM_1",
+        }
+        sig = validator.compute_signature(url, params)
+        resp = client.post(
+            "/twilio/voice-inbound", data=params, headers={"X-Twilio-Signature": sig}
+        )
+        assert resp.status_code == 200
+        assert runner_calls == 1  # Already started during ringback!
+
+        root = ET.fromstring(resp.text)
+        stream = root.find(".//Stream")
+        assert stream is not None
+        session_id = stream.attrib["url"].rsplit("/", 1)[-1]
+        token = {p.attrib["name"]: p.attrib["value"] for p in stream.findall("Parameter")}["token"]
+
+        with client.websocket_connect(f"/twilio/voice-ws/{session_id}") as ws:
+            ws.send_text(json.dumps({"event": "connected"}))
+            ws.send_text(
+                json.dumps(
+                    {
+                        "event": "start",
+                        "streamSid": "MZ_LIVE_STREAM_99",
+                        "start": {
+                            "streamSid": "MZ_LIVE_STREAM_99",
+                            "callSid": "CA_PREWARM_1",
+                            "customParameters": {"token": token, "call_sid": "CA_PREWARM_1"},
+                        },
+                    }
+                )
+            )
+            greeting_frame = json.loads(ws.receive_text())
+            assert greeting_frame["event"] == "media"
+            assert greeting_frame["streamSid"] == "MZ_LIVE_STREAM_99"
+            assert greeting_frame["media"]["payload"] == "PREWARMED_PEARL_AUDIO"
+        assert runner_calls == 1  # Reused the pre-warmed pipeline; did not spawn a second one!

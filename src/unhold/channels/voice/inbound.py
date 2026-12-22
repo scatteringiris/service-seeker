@@ -19,6 +19,7 @@ import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from xml.sax.saxutils import escape as xml_escape
 from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket, status
 from loguru import logger
 from openai import AsyncOpenAI
+from starlette.websockets import WebSocketState
 from twilio.request_validator import RequestValidator
 
 from unhold.channels.voice.pipeline import (
@@ -48,6 +50,9 @@ _INBOUND_SILENCE_HANGUP_SECS = 45.0
 _MAX_CONCURRENT_INBOUND_CALLS = 2
 _PER_CALLER_COOLDOWN_SECS = 60.0
 _WS_TOKEN_TTL_SECS = 60.0
+_INBOUND_PREWARM_MAX_WAIT_SECS = 4.5
+_INBOUND_PREWARM_ATTACH_TIMEOUT_SECS = 12.0
+_INBOUND_PREWARM_MAX_BUFFERED_FRAMES = 300
 _INBOUND_SESSION_RETENTION_SECS = 600.0
 _URGENT_SMS_MAX_PER_HOUR = 2
 _URGENT_SMS_WINDOW_SECS = 3600.0
@@ -295,6 +300,141 @@ async def summarize_and_triage_inbound_call(
     return parsed
 
 
+class _PrewarmedTwilioWebSocket:
+    """WebSocket shim allowing an inbound Pipecat pipeline to warm up during Twilio ringback.
+
+    Before Twilio answers and opens `/twilio/voice-ws/{session_id}`:
+    - Outbound Twilio JSON frames (notably the opening greeting `media` frames) are buffered
+      in memory and signal `first_media_event` on the first audio frame so the HTTP webhook
+      can immediately return TwiML.
+    - `receive()` suspends cleanly until either `attach()` supplies the live Twilio WebSocket
+      or `close()` tears down an unanswered ringback.
+
+    On `attach(real_ws, stream_sid)`:
+    - Updates the bound `TwilioFrameSerializer`'s `streamSid`/`callSid`.
+    - Rewrites `streamSid` in all buffered outbound frames and flushes them in order onto
+      `real_ws` before switching to direct pass-through.
+    """
+
+    def __init__(self, *, max_buffered_frames: int = _INBOUND_PREWARM_MAX_BUFFERED_FRAMES) -> None:
+        self._real_ws: WebSocket | None = None
+        self._serializer: Any | None = None
+        self._stream_sid: str = ""
+        self._closed: bool = False
+        self._max_buffered_frames = max_buffered_frames
+        self._buffered_outbound: list[str | bytes] = []
+        self._send_lock = asyncio.Lock()
+        self._attached_or_closed = asyncio.Event()
+        self.first_media_event = asyncio.Event()
+
+    @property
+    def is_attached(self) -> bool:
+        return self._real_ws is not None
+
+    @property
+    def client_state(self) -> WebSocketState:
+        if self._real_ws is not None:
+            return self._real_ws.client_state
+        return WebSocketState.DISCONNECTED if self._closed else WebSocketState.CONNECTED
+
+    @property
+    def application_state(self) -> WebSocketState:
+        if self._real_ws is not None:
+            return self._real_ws.application_state
+        return WebSocketState.DISCONNECTED if self._closed else WebSocketState.CONNECTED
+
+    def bind_serializer(self, serializer: Any) -> None:
+        self._serializer = serializer
+        if self._stream_sid:
+            serializer._stream_sid = self._stream_sid
+
+    async def receive(self) -> dict[str, Any]:
+        if self._real_ws is None and not self._closed:
+            await self._attached_or_closed.wait()
+        if self._closed or self._real_ws is None:
+            return {"type": "websocket.disconnect", "code": 1000}
+        return await self._real_ws.receive()
+
+    async def send_text(self, data: str) -> None:
+        async with self._send_lock:
+            if self._closed:
+                return
+            if self._real_ws is not None:
+                await self._real_ws.send_text(data)
+                return
+            if len(self._buffered_outbound) < self._max_buffered_frames:
+                self._buffered_outbound.append(data)
+            if not self.first_media_event.is_set() and '"media"' in data:
+                try:
+                    if json.loads(data).get("event") == "media":
+                        self.first_media_event.set()
+                except Exception:
+                    pass
+
+    async def send_bytes(self, data: bytes) -> None:
+        async with self._send_lock:
+            if self._closed:
+                return
+            if self._real_ws is not None:
+                await self._real_ws.send_bytes(data)
+                return
+            if len(self._buffered_outbound) < self._max_buffered_frames:
+                self._buffered_outbound.append(data)
+
+    async def attach(
+        self,
+        real_ws: WebSocket,
+        *,
+        stream_sid: str,
+        call_sid: str = "",
+    ) -> int:
+        """Attach the live Twilio WebSocket and flush buffered greeting frames in order."""
+        flushed = 0
+        async with self._send_lock:
+            self._real_ws = real_ws
+            self._stream_sid = stream_sid
+            if self._serializer is not None:
+                if stream_sid:
+                    self._serializer._stream_sid = stream_sid
+                if call_sid:
+                    self._serializer._call_sid = call_sid
+            pending = self._buffered_outbound
+            self._buffered_outbound = []
+            for item in pending:
+                if isinstance(item, bytes):
+                    await real_ws.send_bytes(item)
+                else:
+                    payload = item
+                    if stream_sid and '"streamSid"' in item:
+                        try:
+                            parsed = json.loads(item)
+                            if isinstance(parsed, dict) and "streamSid" in parsed:
+                                parsed["streamSid"] = stream_sid
+                                payload = json.dumps(parsed)
+                        except Exception:
+                            pass
+                    await real_ws.send_text(payload)
+                flushed += 1
+        self._attached_or_closed.set()
+        return flushed
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self._closed = True
+        self.first_media_event.set()
+        self._attached_or_closed.set()
+        real_ws = self._real_ws
+        if real_ws is not None and real_ws.application_state != WebSocketState.DISCONNECTED:
+            with contextlib.suppress(Exception):
+                await real_ws.close(code=code)
+
+
+@dataclass
+class _PrewarmedInboundCall:
+    shim: _PrewarmedTwilioWebSocket
+    task: asyncio.Task[None]
+    guard_task: asyncio.Task[None] | None = None
+
+
 def _build_inbound_wss_url(public_base_url: str, session_id: str) -> str:
     base = public_base_url.rstrip("/")
     parsed = urlparse(base)
@@ -400,11 +540,13 @@ async def run_inbound_voice_pipeline(
     )
 
     serializer = TwilioFrameSerializer(
-        stream_sid=stream_sid,
+        stream_sid=stream_sid or "prewarm",
         call_sid=call_sid,
         account_sid=settings.twilio_account_sid or None,
         auth_token=settings.twilio_auth_token or None,
     )
+    if isinstance(websocket, _PrewarmedTwilioWebSocket):
+        websocket.bind_serializer(serializer)
     transport = FastAPIWebsocketTransport(
         websocket=websocket,
         params=FastAPIWebsocketParams(
@@ -633,7 +775,7 @@ async def run_inbound_voice_pipeline(
         try:
             await asyncio.wait_for(pipeline_ready.wait(), timeout=10.0)
             await _wait_for_realtime_ready(realtime_llm, timeout=8.0)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.05)
             if session.status.state not in TERMINAL_STATES:
                 await inject_realtime_prompt(
                     realtime_llm,
@@ -675,10 +817,24 @@ async def run_inbound_voice_pipeline(
             if leftover:
                 session.add_transcript("agent", leftover)
 
+        prewarm_unanswered = bool(session.driver_context.get("prewarm_unanswered"))
+        if prewarm_unanswered:
+            session.driver_context["inbound_finished_at"] = time.monotonic()
+            if session.status.state not in TERMINAL_STATES:
+                session.set_state(
+                    SessionState.CANCELLED,
+                    detail="Caller disconnected during ringback before Media Stream attached",
+                )
+
         # 1. Save stereo WAV + initial JSON FIRST before any external network call!
         saved_dir: Path | None = None
         saved_stem: str | None = None
-        if recorder is not None and recorder.has_audio() and settings.recordings_dir:
+        if (
+            not prewarm_unanswered
+            and recorder is not None
+            and recorder.has_audio()
+            and settings.recordings_dir
+        ):
             try:
                 saved_dir = Path(settings.recordings_dir).expanduser()
                 saved_stem = _build_recording_stem(session)
@@ -705,7 +861,7 @@ async def run_inbound_voice_pipeline(
             "callback_info": session.brief.target,
             "action_needed": "",
         }
-        if settings.openai_api_key and session.status.transcript:
+        if not prewarm_unanswered and settings.openai_api_key and session.status.transcript:
             try:
                 async with AsyncOpenAI(api_key=settings.openai_api_key, timeout=10.0) as client:
                     triage = await summarize_and_triage_inbound_call(
@@ -791,7 +947,7 @@ async def run_inbound_voice_pipeline(
                             )
 
         # Notify owner: SMS if urgent (capped per sender/hr), Email if non-urgent or capped
-        if notifier is not None:
+        if not prewarm_unanswered and notifier is not None:
             send_as_sms = urgency == "urgent"
             if send_as_sms and urgent_sms_timestamps is not None:
                 now_mono = time.monotonic()
@@ -857,6 +1013,9 @@ def create_inbound_voice_router(
     max_concurrent: int = _MAX_CONCURRENT_INBOUND_CALLS,
     per_caller_cooldown_secs: float = _PER_CALLER_COOLDOWN_SECS,
     ws_token_ttl_secs: float = _WS_TOKEN_TTL_SECS,
+    prewarm_enabled: bool = True,
+    prewarm_max_wait_secs: float = _INBOUND_PREWARM_MAX_WAIT_SECS,
+    prewarm_attach_timeout_secs: float = _INBOUND_PREWARM_ATTACH_TIMEOUT_SECS,
 ) -> APIRouter:
     """Create FastAPI APIRouter for `POST /twilio/voice-inbound` and `WS /twilio/voice-ws/{id}`."""
     resolved_settings = settings or get_settings()
@@ -864,6 +1023,7 @@ def create_inbound_voice_router(
     caller_last_call_at: dict[str, float] = {}
     urgent_sms_timestamps: dict[str, list[float]] = {}
     active_inbound_ws: set[str] = set()
+    prewarmed_calls: dict[str, _PrewarmedInboundCall] = {}
 
     def _reap_stale_inbound_sessions() -> None:
         now_mono = time.monotonic()
@@ -986,6 +1146,85 @@ def create_inbound_voice_router(
         session.set_state(SessionState.CONNECTING, detail=f"Incoming Twilio call from {caller}")
         session_manager._sessions[session.status.session_id] = session
 
+        # Pre-warm the inbound pipeline & opening greeting during Twilio ringback
+        # (Twilio keeps the caller ringing until this HTTP webhook returns TwiML).
+        should_prewarm = prewarm_enabled and (
+            bool(resolved_settings.openai_api_key)
+            or pipeline_runner is not run_inbound_voice_pipeline
+        )
+        if should_prewarm:
+            prewarm_t0 = time.monotonic()
+            shim = _PrewarmedTwilioWebSocket()
+            sid = session.status.session_id
+
+            async def _run_prewarmed_pipeline() -> None:
+                try:
+                    await pipeline_runner(
+                        websocket=shim,
+                        session=session,
+                        settings=resolved_settings,
+                        stream_sid="prewarm",
+                        call_sid=call_sid,
+                        session_manager=session_manager,
+                        notifier=notifier,
+                        urgent_sms_timestamps=urgent_sms_timestamps,
+                    )
+                except Exception as exc:
+                    logger.warning(f"[InboundVoice] Pre-warmed pipeline error for {sid}: {exc}")
+                finally:
+                    prewarmed_calls.pop(sid, None)
+
+            prewarm_task = asyncio.create_task(
+                _run_prewarmed_pipeline(),
+                name=f"inbound-prewarm-{sid}",
+            )
+
+            async def _attach_timeout_guard() -> None:
+                try:
+                    await asyncio.sleep(prewarm_attach_timeout_secs)
+                    if not shim.is_attached:
+                        logger.info(
+                            f"[InboundVoice] Pre-warmed session {sid} was not attached within "
+                            f"{prewarm_attach_timeout_secs:.1f}s; tearing down unanswered ringback"
+                        )
+                        session.driver_context["prewarm_unanswered"] = True
+                        prewarmed_calls.pop(sid, None)
+                        await shim.close()
+                except asyncio.CancelledError:
+                    pass
+
+            guard_task = asyncio.create_task(
+                _attach_timeout_guard(),
+                name=f"inbound-prewarm-guard-{sid}",
+            )
+            prewarmed_calls[sid] = _PrewarmedInboundCall(
+                shim=shim,
+                task=prewarm_task,
+                guard_task=guard_task,
+            )
+
+            wait_media = asyncio.create_task(shim.first_media_event.wait())
+            done, _ = await asyncio.wait(
+                {wait_media, prewarm_task},
+                timeout=prewarm_max_wait_secs,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not wait_media.done():
+                wait_media.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await wait_media
+            prewarm_elapsed = time.monotonic() - prewarm_t0
+            if shim.first_media_event.is_set() and not prewarm_task.done():
+                logger.info(
+                    f"[InboundVoice] Pre-warmed greeting ready for session {sid} "
+                    f"in {prewarm_elapsed:.2f}s (during ringback)"
+                )
+            elif not prewarm_task.done():
+                logger.info(
+                    f"[InboundVoice] Pre-warm cap ({prewarm_max_wait_secs:.1f}s) reached for "
+                    f"session {sid}; returning TwiML while pipeline finishes warming"
+                )
+
         wss_url = _build_inbound_wss_url(
             resolved_settings.public_base_url, session.status.session_id
         )
@@ -1073,17 +1312,32 @@ def create_inbound_voice_router(
             return
 
         active_inbound_ws.add(session_id)
+        prewarm = prewarmed_calls.pop(session_id, None)
         try:
-            await pipeline_runner(
-                websocket=websocket,
-                session=session,
-                settings=resolved_settings,
-                stream_sid=stream_sid,
-                call_sid=call_sid,
-                session_manager=session_manager,
-                notifier=notifier,
-                urgent_sms_timestamps=urgent_sms_timestamps,
-            )
+            if prewarm is not None and not prewarm.task.done():
+                if prewarm.guard_task is not None and not prewarm.guard_task.done():
+                    prewarm.guard_task.cancel()
+                flushed = await prewarm.shim.attach(
+                    websocket,
+                    stream_sid=stream_sid,
+                    call_sid=call_sid,
+                )
+                logger.info(
+                    f"[InboundVoice] Attached live Twilio WS to pre-warmed session {session_id} "
+                    f"(flushed {flushed} buffered greeting frame(s))"
+                )
+                await prewarm.task
+            else:
+                await pipeline_runner(
+                    websocket=websocket,
+                    session=session,
+                    settings=resolved_settings,
+                    stream_sid=stream_sid,
+                    call_sid=call_sid,
+                    session_manager=session_manager,
+                    notifier=notifier,
+                    urgent_sms_timestamps=urgent_sms_timestamps,
+                )
         finally:
             active_inbound_ws.discard(session_id)
             _reap_stale_inbound_sessions()
