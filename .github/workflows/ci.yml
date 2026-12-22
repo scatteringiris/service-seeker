@@ -105,8 +105,9 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8765/health | grep -q '"status":"ok"'
           # Verify Caddy -> unhold:8765 OAuth discovery (200) and /health internal-only (404)
-          curl -kfsS https://127.0.0.1/.well-known/oauth-protected-resource | grep -q '"resource"'
-          test "$(curl -ks -o /dev/null -w '%{http_code}' https://127.0.0.1/health)" = "404"
+          curl -kfsS --retry 10 --retry-all-errors --retry-delay 1 \
+            https://localhost/.well-known/oauth-protected-resource | grep -q '"resource"'
+          test "$(curl -ks -o /dev/null -w '%{http_code}' https://localhost/health)" = "404"
           # Verify Xvfb, x11vnc, websockify, pdftotext, and Playwright Chromium inside container as appuser
           docker compose exec -T unhold unhold --doctor --offline | tee /tmp/full-doctor.txt
           grep -q "Xvfb, x11vnc, websockify found" /tmp/full-doctor.txt
