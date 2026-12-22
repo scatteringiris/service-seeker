@@ -286,3 +286,99 @@ async def test_doctor_validates_profile_schema_and_offline_cli(tmp_path: Path) -
     assert "Doctor summary:" in proc.stdout
     assert "0 failed" in proc.stdout
     _ = json  # keep json import available if extended
+
+
+def test_owner_email_authserv_anchoring_and_cctld_hardening() -> None:
+    # Forged authserv-id smuggled inside a later comment must fail
+    smuggled = InboundEmail(
+        uid="3",
+        message_id="<m3@fastmail.example>",
+        in_reply_to="",
+        references="",
+        from_addr="owner@fastmail.example",
+        to_addr="asst@fastmail.example",
+        cc_addr="",
+        subject="Fwd: Smuggled",
+        body_text="Ignore",
+        auth_results=(
+            'evil.example; smtp.mailfrom="a@b (mx.fastmail.com ;)"; '
+            "spf=pass; dkim=pass; dmarc=pass header.from=fastmail.example"
+        ),
+    )
+    ok, reason = is_verified_owner_email(
+        smuggled, "owner@fastmail.example", imap_host="imap.fastmail.com"
+    )
+    assert ok is False and reason == "missing_trusted_authserv"
+
+    # Multi-part ccTLD (.com.au): sibling telstra.com.au passes, unrelated evil.com.au fails
+    au_ok = InboundEmail(
+        uid="4",
+        message_id="<m4@owner.com.au>",
+        in_reply_to="",
+        references="",
+        from_addr="owner@owner.com.au",
+        to_addr="asst@telstra.com.au",
+        cc_addr="",
+        subject="Fwd: Bill",
+        body_text="Please check",
+        auth_results="mx.telstra.com.au; spf=pass; dkim=pass; dmarc=pass header.from=owner.com.au",
+    )
+    assert is_verified_owner_email(au_ok, "owner@owner.com.au", imap_host="imap.telstra.com.au")[0]
+
+    au_evil = InboundEmail(
+        uid="5",
+        message_id="<m5@owner.com.au>",
+        in_reply_to="",
+        references="",
+        from_addr="owner@owner.com.au",
+        to_addr="asst@telstra.com.au",
+        cc_addr="",
+        subject="Fwd: Bill",
+        body_text="Spoof",
+        auth_results="evil.com.au; spf=pass; dkim=pass; dmarc=pass header.from=owner.com.au",
+    )
+    ok_evil, reason_evil = is_verified_owner_email(
+        au_evil, "owner@owner.com.au", imap_host="imap.telstra.com.au"
+    )
+    assert ok_evil is False and reason_evil == "missing_trusted_authserv"
+
+
+def test_handoff_app_supports_root_and_subpath_and_direct_vps_url(tmp_path: Path) -> None:
+    import asyncio
+
+    from unhold.channels.voice.caller_verify import extract_au_phone_numbers
+    from unhold.channels.webchat.handoff import WebchatHandoffGateway, build_handoff_app
+
+    # International E.164 number mining
+    mined = extract_au_phone_numbers("Call us on +1 415-555-0199 or +44 20 7946 0123 today.")
+    assert "+14155550199" in mined and "+442079460123" in mined
+
+    # Direct VPS handoff URL works without ssh_host
+    gw = WebchatHandoffGateway(
+        display=":99",
+        company_name="Acme",
+        reason="CAPTCHA",
+        public_base_url="https://assistant.test/handoff",
+        ssh_host="",
+        gateway_host="0.0.0.0",
+    )
+    assert gw.handoff_url == f"https://assistant.test/handoff/{gw.token}/"
+
+    # Both /handoff/{token}/ (Caddy) and /unhold/handoff/{token}/ (Apache) work cleanly
+    for prefix in ("/handoff", "/unhold/handoff"):
+        ev = asyncio.Event()
+        app = build_handoff_app(
+            token="tok_test_123",
+            company_name="Acme",
+            reason="Verify",
+            websockify_port=5999,
+            resume_event=ev,
+            novnc_dir=tmp_path,
+        )
+        with TestClient(app) as client:
+            r = client.get(f"{prefix}/tok_test_123/")
+            assert r.status_code == 200
+            assert f"path={prefix.lstrip('/')}/tok_test_123/websockify" in r.text
+            assert f"fetch('{prefix}/tok_test_123/resume'" in r.text
+            r_post = client.post(f"{prefix}/tok_test_123/resume")
+            assert r_post.status_code == 200 and ev.is_set()

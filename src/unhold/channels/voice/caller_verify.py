@@ -53,6 +53,7 @@ _tier3_task_failures: dict[str, list[float]] = {}
 _AU_PHONE_EXTRACT_RE = re.compile(
     r"(?<!\d)(?:\+?61\s?[(]?0?[23478][)]?(?:[\s.-]?\d){8}|[(]?0[23478][)]?(?:[\s.-]?\d){8}|1[38]00(?:[\s.-]?\d){6}|13(?:[\s.-]?\d){4})(?!\d)"
 )
+_INTL_E164_EXTRACT_RE = re.compile(r"(?<!\d)\+[1-9](?:[\s.-]?\d){7,14}(?!\d)")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _SENSITIVE_FACT_KEY_RE = re.compile(
     r"(?:dob|birth|address|street|suburb|postcode|zip|email|mobile|phone|password|pin|passcode|card|cvv|bsb|bank|tfn|ssn|medicare|license|licence|passport)",
@@ -125,13 +126,17 @@ def format_au_display(number: str) -> str:
 
 
 def extract_au_phone_numbers(text: str) -> set[str]:
-    """Extract normalized AU phone numbers from free-form text (verified emails, profile)."""
+    """Extract normalized AU and international E.164 phone numbers from free-form text."""
     if not text:
         return set()
     found: set[str] = set()
     for match in _AU_PHONE_EXTRACT_RE.finditer(text):
         norm = normalize_au_phone(match.group(0))
         if norm:
+            found.add(norm)
+    for match in _INTL_E164_EXTRACT_RE.finditer(text):
+        norm = normalize_au_phone(match.group(0))
+        if norm and norm.startswith("+") and 8 <= len(norm) <= 16 and norm[1:].isdigit():
             found.add(norm)
     return found
 

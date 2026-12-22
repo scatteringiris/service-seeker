@@ -261,6 +261,7 @@ async def test_voice_driver_routes_twilio_and_non_au_to_twilio() -> None:
 @pytest.mark.asyncio
 async def test_hybrid_mcp_server_routes_au_locally_and_twilio_or_intl_remotely() -> None:
     settings = Settings(
+        sip_registrar="sip.example.com.au",
         sip_username="sip-user-01",
         sip_password="secret",
         unhold_remote_mcp_url="https://your-vps.example.com/unhold/mcp",
@@ -323,7 +324,7 @@ async def test_hybrid_mcp_server_routes_au_locally_and_twilio_or_intl_remotely()
     assert inn_res["target"] == "+611300123456"
     remote_forwarder.call_tool.assert_not_awaited()
 
-    # 3. International number (+1...) with carrier="auto" -> forwarded to remote VPS
+    # 3. Explicit carrier="twilio" -> forwarded to remote VPS
     remote_forwarder.call_tool.return_value = {
         "session_id": "remote_us_01",
         "state": "connecting",
@@ -340,7 +341,7 @@ async def test_hybrid_mcp_server_routes_au_locally_and_twilio_or_intl_remotely()
                 "company_name": "US Airline",
                 "routing_goal": "Rebooking",
                 "resolution_goal": "Change flight",
-                "carrier": "auto",
+                "carrier": "twilio",
             },
         )
     )

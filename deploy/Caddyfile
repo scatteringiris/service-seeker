@@ -15,7 +15,7 @@
 	}
 
 	# On-demand noVNC live browser takeover (CAPTCHAs / 2FA / PCI payment screens)
-	@handoff path /handoff/*
+	@handoff path /handoff/* /unhold/handoff/*
 	handle @handoff {
 		reverse_proxy unhold:6080 {
 			flush_interval -1

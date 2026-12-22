@@ -374,10 +374,12 @@ def create_mcp_server(
             except SafetyError as exc:
                 raise ToolError(str(exc)) from exc
 
-            has_local_sip = bool(resolved_settings.sip_username and resolved_settings.sip_password)
-            run_locally = (carrier == "sip_bridge" and has_local_sip) or (
-                carrier == "auto" and has_local_sip and normalized_target.startswith("+61")
+            has_local_sip = bool(
+                resolved_settings.sip_registrar
+                and resolved_settings.sip_username
+                and resolved_settings.sip_password
             )
+            run_locally = has_local_sip and carrier in ("sip_bridge", "auto")
             if not run_locally:
                 forward_args: dict[str, Any] = {
                     "target": normalized_target,

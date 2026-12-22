@@ -96,6 +96,31 @@ Rules:
 """
 
 
+_MULTI_PART_TLD_SLDS: frozenset[str] = frozenset(
+    {"com", "co", "net", "org", "gov", "edu", "ac", "asn", "id"}
+)
+_RFC5322_COMMENT_RE = re.compile(r"\([^)]*\)")
+
+
+def _extract_leading_authserv_id(auth_results: str) -> str:
+    """Return the leading RFC 8601 authserv-id token before the first `;`, lowercased."""
+    head = (auth_results or "").split(";", 1)[0]
+    head = _RFC5322_COMMENT_RE.sub(" ", head).strip().lower()
+    if not head:
+        return ""
+    return head.split()[0]
+
+
+def _registrable_base_domain(hostname: str) -> str:
+    """Return the registrable base domain (handling common 2-level ccTLDs like .com.au / .co.uk)."""
+    parts = [p for p in hostname.strip().lower().strip(".").split(".") if p]
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in _MULTI_PART_TLD_SLDS:
+        return ".".join(parts[-3:])
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return ".".join(parts)
+
+
 def is_verified_owner_email(
     msg: InboundEmail,
     owner_email: str,
@@ -107,9 +132,9 @@ def is_verified_owner_email(
 
     Requires:
     1. Exact From address match.
-    2. Topmost Authentication-Results header stamped by a trusted authserv-id
-       (defaults to `mx.google.com` for Gmail, or the configured IMAP host's domain /
-       `EMAIL_TRUSTED_AUTHSERV_IDS` for Fastmail, iCloud, M365, or self-hosted IMAP).
+    2. Leading RFC 8601 authserv-id token in the topmost Authentication-Results header
+       matches a trusted authserv-id (defaults to `mx.google.com` for Gmail, or the
+       configured IMAP host's registrable domain / `EMAIL_TRUSTED_AUTHSERV_IDS`).
     3. `spf=pass`, `dkim=pass`, and `dmarc=pass` with `header.from` matching the owner's domain.
     """
     expected = owner_email.strip().lower()
@@ -122,26 +147,18 @@ def is_verified_owner_email(
 
     # Unfold RFC 5322 multi-line header folding (transport.py already selects only the topmost header)
     top_auth = " ".join((msg.auth_results or "").split())
+    authserv = _extract_leading_authserv_id(top_auth)
     allowed_ids = [a.strip().lower() for a in (trusted_authserv_ids or []) if a.strip()]
     if allowed_ids:
-        authserv_ok = any(
-            re.search(rf"(?:^|\s){re.escape(aid)}\s*;", top_auth, re.IGNORECASE)
-            for aid in allowed_ids
-        )
+        authserv_ok = bool(authserv) and authserv in allowed_ids
     else:
         host_low = (imap_host or "imap.gmail.com").strip().lower()
         if "gmail.com" in host_low or "googlemail.com" in host_low:
-            authserv_ok = bool(_GOOGLE_AUTHSERV_RE.search(top_auth))
+            authserv_ok = authserv == "mx.google.com"
         else:
-            # Match either the exact IMAP host or any subdomain of its base domain (e.g. *.fastmail.com)
-            parts = host_low.split(".")
-            base_domain = ".".join(parts[-2:]) if len(parts) >= 2 else host_low
-            authserv_ok = bool(
-                re.search(
-                    rf"(?:^|\s)(?:[a-z0-9-]+\.)*{re.escape(base_domain)}\s*;",
-                    top_auth,
-                    re.IGNORECASE,
-                )
+            base_domain = _registrable_base_domain(host_low)
+            authserv_ok = bool(authserv and base_domain) and (
+                authserv == base_domain or authserv.endswith(f".{base_domain}")
             )
     if not authserv_ok:
         return (False, "missing_trusted_authserv")

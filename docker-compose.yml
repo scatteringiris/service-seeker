@@ -28,6 +28,7 @@ services:
     environment:
       HOST: "0.0.0.0"
       PORT: "8765"
+      WEBCHAT_HANDOFF_HOST: "0.0.0.0"
       PROFILE_PATH: "/config/profile.yaml"
       GCAL_TOKEN_FILE: "/config/gcal_token.json"
       ATTACHMENT_ALLOWED_DIRS: '["/inbox"]'

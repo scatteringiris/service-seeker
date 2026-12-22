@@ -726,6 +726,7 @@ class WebchatChannelDriver(ChannelDriver):
                     reason=reason,
                     public_base_url=self._settings.webchat_handoff_base_url,
                     ssh_host=self._settings.webchat_handoff_ssh_host,
+                    gateway_host=self._settings.webchat_handoff_host,
                     gateway_port=self._settings.webchat_handoff_port,
                 )
                 handoff_url = await gateway.start()

@@ -21,7 +21,7 @@ from typing import Any
 
 import uvicorn
 import websockets
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from loguru import logger
 
@@ -124,14 +124,15 @@ def build_handoff_app(
         if not secrets.compare_digest(candidate, token):
             raise HTTPException(status_code=403, detail="Invalid or expired handoff token.")
 
+    @app.get("/handoff/{req_token}/", response_class=HTMLResponse)
+    @app.get("/handoff/{req_token}", response_class=HTMLResponse)
     @app.get("/unhold/handoff/{req_token}/", response_class=HTMLResponse)
     @app.get("/unhold/handoff/{req_token}", response_class=HTMLResponse)
-    async def handoff_page(req_token: str) -> HTMLResponse:
+    async def handoff_page(request: Request, req_token: str) -> HTMLResponse:
         _check_token(req_token)
-        vnc_src = (
-            f"/unhold/handoff/{req_token}/novnc/vnc.html"
-            f"?autoconnect=1&resize=scale&path=unhold/handoff/{req_token}/websockify"
-        )
+        base_path = request.url.path.rstrip("/")
+        ws_path = f"{base_path.lstrip('/')}/websockify"
+        vnc_src = f"{base_path}/novnc/vnc.html?autoconnect=1&resize=scale&path={ws_path}"
         page_html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -164,7 +165,7 @@ def build_handoff_app(
       btn.disabled = true;
       btn.textContent = 'Resuming...';
       try {{
-        const res = await fetch('/unhold/handoff/{req_token}/resume', {{ method: 'POST' }});
+        const res = await fetch('{base_path}/resume', {{ method: 'POST' }});
         if (res.ok) {{
           btn.textContent = 'Resumed! You can close this tab.';
         }} else {{
@@ -181,12 +182,14 @@ def build_handoff_app(
 </html>"""
         return HTMLResponse(page_html)
 
+    @app.post("/handoff/{req_token}/resume")
     @app.post("/unhold/handoff/{req_token}/resume")
     async def resume_agent(req_token: str) -> dict[str, str]:
         _check_token(req_token)
         resume_event.set()
         return {"status": "resumed"}
 
+    @app.get("/handoff/{req_token}/novnc/{asset_path:path}")
     @app.get("/unhold/handoff/{req_token}/novnc/{asset_path:path}")
     async def novnc_asset(req_token: str, asset_path: str) -> FileResponse:
         _check_token(req_token)
@@ -195,6 +198,7 @@ def build_handoff_app(
             raise HTTPException(status_code=404, detail="Asset not found.")
         return FileResponse(target)
 
+    @app.websocket("/handoff/{req_token}/websockify")
     @app.websocket("/unhold/handoff/{req_token}/websockify")
     async def websockify_proxy(ws: WebSocket, req_token: str) -> None:
         if not secrets.compare_digest(req_token, token):
@@ -263,6 +267,7 @@ class WebchatHandoffGateway:
         reason: str,
         public_base_url: str,
         ssh_host: str = "",
+        gateway_host: str = "127.0.0.1",
         gateway_port: int = 6080,
     ) -> None:
         self._display = display
@@ -270,6 +275,7 @@ class WebchatHandoffGateway:
         self._reason = reason
         self._public_base_url = public_base_url.rstrip("/")
         self._ssh_host = ssh_host.strip()
+        self._gateway_host = gateway_host.strip() or "127.0.0.1"
         self._gateway_port = gateway_port
 
         self.token = secrets.token_urlsafe(24)
@@ -282,7 +288,11 @@ class WebchatHandoffGateway:
 
     @property
     def handoff_url(self) -> str:
-        if self._ssh_host:
+        has_public_url = bool(
+            self._public_base_url.startswith(("https://", "http://"))
+            and "example.com" not in self._public_base_url.lower()
+        )
+        if self._ssh_host or has_public_url:
             return f"{self._public_base_url}/{self.token}/"
         return f"http://127.0.0.1:{self._gateway_port}/unhold/handoff/{self.token}/"
 
@@ -329,7 +339,7 @@ class WebchatHandoffGateway:
             )
             config = uvicorn.Config(
                 app,
-                host="127.0.0.1",
+                host=self._gateway_host,
                 port=self._gateway_port,
                 log_level="warning",
                 access_log=False,

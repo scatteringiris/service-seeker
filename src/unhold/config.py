@@ -62,8 +62,6 @@ class Settings(BaseSettings):
     sip_caller_id: str = ""
     sip_dial_format: str = "auto"
     sip_bridge_control_url: str = "wss://your-vps.example.com/unhold/sip-bridge/control"
-    default_country_code: str = ""
-    locale: str = ""
 
     webchat_headless: bool = True
     webchat_model: str = "gpt-6.2-sol"
@@ -72,6 +70,7 @@ class Settings(BaseSettings):
     webchat_handoff_enabled: bool = True
     webchat_handoff_base_url: str = "https://your-vps.example.com/unhold/handoff"
     webchat_handoff_ssh_host: str = ""
+    webchat_handoff_host: str = "127.0.0.1"
     webchat_handoff_port: int = 6080
     webchat_handoff_timeout_secs: float = 600.0
     profile_path: str = "~/.config/unhold/profile.yaml"

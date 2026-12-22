@@ -205,8 +205,12 @@ async def _check_openai(settings: Settings) -> DoctorCheck:
         m
         for m in (
             settings.openai_realtime_model,
+            settings.openai_realtime_fallback_model,
             settings.openai_live_delegation_model,
+            settings.openai_stt_model,
             settings.email_model,
+            settings.webchat_model,
+            settings.mission_model,
             settings.openai_classifier_model,
         )
         if m
@@ -305,7 +309,9 @@ async def _check_sip(settings: Settings) -> DoctorCheck:
 
 
 async def _check_twilio(settings: Settings) -> DoctorCheck:
-    if not (settings.twilio_account_sid and settings.twilio_auth_token):
+    has_api_key = bool(settings.twilio_api_key_sid and settings.twilio_api_key_secret)
+    has_auth_token = bool(settings.twilio_auth_token)
+    if not (settings.twilio_account_sid and (has_auth_token or has_api_key)):
         return DoctorCheck("Twilio webhooks", "SKIP", "Not configured")
     if not settings.twilio_phone_number:
         return DoctorCheck(
@@ -319,10 +325,15 @@ async def _check_twilio(settings: Settings) -> DoctorCheck:
             f"https://api.twilio.com/2010-04-01/Accounts/"
             f"{settings.twilio_account_sid}/IncomingPhoneNumbers.json"
         )
+        twilio_auth = (
+            (settings.twilio_api_key_sid, settings.twilio_api_key_secret)
+            if has_api_key and not has_auth_token
+            else (settings.twilio_account_sid, settings.twilio_auth_token)
+        )
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.get(
                 url,
-                auth=(settings.twilio_account_sid, settings.twilio_auth_token),
+                auth=twilio_auth,
                 params={"PhoneNumber": settings.twilio_phone_number},
             )
             r.raise_for_status()
@@ -390,17 +401,23 @@ async def _check_public_endpoints(settings: Settings) -> DoctorCheck:
         async with httpx.AsyncClient(timeout=8.0) as client:
             h = await client.get(f"{base}/health")
             prm = await client.get(f"{origin}/.well-known/oauth-protected-resource")
-        if h.status_code != 200:
+        if h.status_code == 200:
             return DoctorCheck(
                 "Public HTTPS/OAuth proxy",
-                "WARN",
-                f"{base}/health returned HTTP {h.status_code} (oauth-prm={prm.status_code})",
-                "Ensure Unhold HTTP daemon and reverse proxy are running.",
+                "PASS",
+                f"/health=200, /.well-known/oauth-protected-resource={prm.status_code}",
+            )
+        if h.status_code == 404 and prm.status_code == 200:
+            return DoctorCheck(
+                "Public HTTPS/OAuth proxy",
+                "PASS",
+                "/.well-known/oauth-protected-resource=200 (/health intentionally internal-only)",
             )
         return DoctorCheck(
             "Public HTTPS/OAuth proxy",
-            "PASS",
-            f"/health=200, /.well-known/oauth-protected-resource={prm.status_code}",
+            "WARN",
+            f"{base}/health returned HTTP {h.status_code} (oauth-prm={prm.status_code})",
+            "Ensure Unhold HTTP daemon and reverse proxy are running.",
         )
     except Exception as exc:
         return DoctorCheck(

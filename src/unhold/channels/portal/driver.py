@@ -995,6 +995,7 @@ class PortalChannelDriver(ChannelDriver):
                 reason=reason,
                 public_base_url=self._settings.webchat_handoff_base_url,
                 ssh_host=self._settings.webchat_handoff_ssh_host,
+                gateway_host=self._settings.webchat_handoff_host,
                 gateway_port=self._settings.webchat_handoff_port,
             )
             runtime.handoff_gateway = gateway
@@ -1012,10 +1013,16 @@ class PortalChannelDriver(ChannelDriver):
                 session.set_state(SessionState.NEEDS_USER_INPUT, detail=reason)
                 session.record_action("portal_handoff_started", redacted)
 
-                if (
+                has_public_handoff = bool(
                     self._settings.webchat_handoff_ssh_host.strip()
-                    and session.brief.notify_mode not in ("none", "email")
-                ):
+                    or (
+                        self._settings.webchat_handoff_base_url.strip().startswith(
+                            ("https://", "http://")
+                        )
+                        and "example.com" not in self._settings.webchat_handoff_base_url.lower()
+                    )
+                )
+                if has_public_handoff and session.brief.notify_mode not in ("none", "email"):
                     sms_body = (
                         f"Unhold ({session.brief.company_name}): {reason} "
                         f"— reply with the code, or open {url}"
@@ -1114,9 +1121,9 @@ class PortalChannelDriver(ChannelDriver):
                             "portal_otp_attempts_exceeded",
                             f"Stopped after {_MAX_OTP_ATTEMPTS} failed 2FA attempts",
                         )
-                        if (
-                            self._settings.webchat_handoff_ssh_host.strip()
-                            and session.brief.notify_mode not in ("none", "email")
+                        if has_public_handoff and session.brief.notify_mode not in (
+                            "none",
+                            "email",
                         ):
                             await self._notifier.send_sms(
                                 body=(
@@ -1127,10 +1134,7 @@ class PortalChannelDriver(ChannelDriver):
                         return False
                     # Restore pending_question so subsequent SMS retries still recognize OTP state
                     session.status.pending_question = prompt
-                    if (
-                        self._settings.webchat_handoff_ssh_host.strip()
-                        and session.brief.notify_mode not in ("none", "email")
-                    ):
+                    if has_public_handoff and session.brief.notify_mode not in ("none", "email"):
                         await self._notifier.send_sms(
                             body=(
                                 f"Unhold ({session.brief.company_name}): "
