@@ -213,6 +213,8 @@ SIP_PORT=5060
 SIP_USERNAME=your_sip_user
 SIP_PASSWORD=your_sip_password
 SIP_CALLER_ID=0212345678
+# Dial format: auto (e164 globally, au_domestic for .au/AussieBB), e164, strip_plus, au_domestic
+SIP_DIAL_FORMAT=auto
 ```
 
 - **Architecture D (Home Server):** Unhold dials directly from the main process — no separate bridge needed.
@@ -567,7 +569,18 @@ systemctl --user enable --now unhold.service unhold-tunnel.service
 
 Run these checks in order after completing setup. **None of them contact real third-party businesses.**
 
-### 1. Hermetic Unit & E2E Suite (No External Calls)
+### 1. Run `unhold --doctor` (Fastest Single-Command Verification)
+```bash
+# Offline check (schema, permissions, binaries, security flags — zero network calls):
+uv run unhold --doctor --offline
+
+# Full read-only live check (adds OpenAI model access, SMTP/IMAP, SIP OPTIONS,
+# Twilio Console webhook URL parity, Calendar, and public /health + OAuth discovery):
+uv run unhold --doctor
+```
+Expected: `0 failed`. Fix any `[FAIL]` remediation line before proceeding.
+
+### 2. Hermetic Unit & E2E Suite (No External Calls)
 ```bash
 uv run ruff check src tests scripts
 uv run python scripts/check_secrets_and_pii.py --ci

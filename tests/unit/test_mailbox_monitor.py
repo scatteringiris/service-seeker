@@ -180,7 +180,7 @@ def test_is_verified_owner_email_enforces_spf_dkim_and_dmarc() -> None:
     )
     ok2, reason2 = is_verified_owner_email(forged_hdr, "owner@example.com")
     assert not ok2
-    assert reason2 == "missing_mx_google_authserv"
+    assert reason2 == "missing_trusted_authserv"
 
     # Mismatched DMARC header.from domain must be rejected
     wrong_domain = InboundEmail(

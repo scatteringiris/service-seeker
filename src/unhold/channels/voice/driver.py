@@ -310,15 +310,10 @@ class VoiceChannelDriver(ChannelDriver):
     def _resolve_carrier(self, session: ManagedSession) -> str:
         """Determine which outbound carrier ('sip_bridge', 'local_sip', or 'twilio') will dial."""
         carrier = session.brief.carrier
-        target = session.brief.target
         hub_connected = self._sip_bridge_hub is not None and self._sip_bridge_hub.is_connected
-        if hub_connected and (
-            carrier == "sip_bridge" or (carrier == "auto" and is_australian_inn_number(target))
-        ):
+        if hub_connected and carrier in ("sip_bridge", "auto"):
             return "sip_bridge"
-        if self.has_local_sip and (
-            carrier == "sip_bridge" or (carrier == "auto" and target.startswith("+61"))
-        ):
+        if self.has_local_sip and carrier in ("sip_bridge", "auto"):
             return "local_sip"
         if carrier == "sip_bridge":
             return "sip_bridge"

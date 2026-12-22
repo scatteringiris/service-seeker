@@ -402,9 +402,25 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="Bind port for HTTP mode (defaults to Settings.port).",
     )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run read-only setup/configuration self-diagnostics and exit.",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="With --doctor, skip live network/API probes and run local checks only.",
+    )
     args = parser.parse_args(argv)
 
     settings = get_settings()
+
+    if args.doctor:
+        from unhold.doctor import print_doctor_report, run_doctor
+
+        checks = asyncio.run(run_doctor(settings=settings, offline=args.offline))
+        raise SystemExit(print_doctor_report(checks))
 
     if args.transport == "stdio":
         mcp_server = create_mcp_server(

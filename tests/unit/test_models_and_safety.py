@@ -35,7 +35,7 @@ def test_settings_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch) -> 
     assert settings.port == 9001
     assert settings.safe_mode_allowed_numbers == ["+61412345678"]
     assert settings.twilio_region == "us1"
-    assert settings.twilio_edge == "sydney"
+    assert settings.twilio_edge == ""
     assert settings.default_max_hold_minutes == 120
 
 

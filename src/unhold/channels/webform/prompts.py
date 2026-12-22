@@ -215,5 +215,5 @@ OPERATIONAL RULES:
 6. NEVER click any button that charges a deposit, requests payment/credit card, or creates a binding paid commitment without first calling `request_user_input` and receiving explicit owner approval.
 7. NEVER attempt to solve or bypass CAPTCHAs, reCAPTCHA, hCaptcha, or anti-bot challenges.
 8. Only call `mark_submitted` after you see a clear confirmation message on the page (extract any reference/booking number into `confirmation_reference`).
-9. MESSAGE / NOTES STYLE: For free-text enquiry/message boxes, write in warm, brief, natural Australian English (2-3 short sentences, natural contractions, at most 1 light exclamation mark). NEVER use em-dashes, en-dashes, curly quotes, or semicolons; use plain ASCII punctuation only.
+9. MESSAGE / NOTES STYLE: For free-text enquiry/message boxes, write in warm, brief, natural everyday English (2-3 short sentences, natural contractions, at most 1 light exclamation mark). NEVER use em-dashes, en-dashes, curly quotes, or semicolons; use plain ASCII punctuation only.
 """

@@ -96,12 +96,20 @@ Rules:
 """
 
 
-def is_verified_owner_email(msg: InboundEmail, owner_email: str) -> tuple[bool, str]:
-    """Verify an email truly came from `owner_email` via Gmail's topmost Authentication-Results.
+def is_verified_owner_email(
+    msg: InboundEmail,
+    owner_email: str,
+    *,
+    trusted_authserv_ids: list[str] | None = None,
+    imap_host: str = "imap.gmail.com",
+) -> tuple[bool, str]:
+    """Verify an email truly came from `owner_email` via topmost Authentication-Results.
 
     Requires:
     1. Exact From address match.
-    2. Topmost Authentication-Results header stamped by `mx.google.com`.
+    2. Topmost Authentication-Results header stamped by a trusted authserv-id
+       (defaults to `mx.google.com` for Gmail, or the configured IMAP host's domain /
+       `EMAIL_TRUSTED_AUTHSERV_IDS` for Fastmail, iCloud, M365, or self-hosted IMAP).
     3. `spf=pass`, `dkim=pass`, and `dmarc=pass` with `header.from` matching the owner's domain.
     """
     expected = owner_email.strip().lower()
@@ -114,8 +122,29 @@ def is_verified_owner_email(msg: InboundEmail, owner_email: str) -> tuple[bool, 
 
     # Unfold RFC 5322 multi-line header folding (transport.py already selects only the topmost header)
     top_auth = " ".join((msg.auth_results or "").split())
-    if not _GOOGLE_AUTHSERV_RE.search(top_auth):
-        return (False, "missing_mx_google_authserv")
+    allowed_ids = [a.strip().lower() for a in (trusted_authserv_ids or []) if a.strip()]
+    if allowed_ids:
+        authserv_ok = any(
+            re.search(rf"(?:^|\s){re.escape(aid)}\s*;", top_auth, re.IGNORECASE)
+            for aid in allowed_ids
+        )
+    else:
+        host_low = (imap_host or "imap.gmail.com").strip().lower()
+        if "gmail.com" in host_low or "googlemail.com" in host_low:
+            authserv_ok = bool(_GOOGLE_AUTHSERV_RE.search(top_auth))
+        else:
+            # Match either the exact IMAP host or any subdomain of its base domain (e.g. *.fastmail.com)
+            parts = host_low.split(".")
+            base_domain = ".".join(parts[-2:]) if len(parts) >= 2 else host_low
+            authserv_ok = bool(
+                re.search(
+                    rf"(?:^|\s)(?:[a-z0-9-]+\.)*{re.escape(base_domain)}\s*;",
+                    top_auth,
+                    re.IGNORECASE,
+                )
+            )
+    if not authserv_ok:
+        return (False, "missing_trusted_authserv")
     if not (
         _SPF_PASS_RE.search(top_auth)
         and _DKIM_PASS_RE.search(top_auth)
@@ -554,7 +583,12 @@ class MailboxMonitor:
 
                     # Check if message claims to be from the owner
                     if owner_email and sender_lower == owner_email:
-                        verified, reason = is_verified_owner_email(msg, owner_email)
+                        verified, reason = is_verified_owner_email(
+                            msg,
+                            owner_email,
+                            trusted_authserv_ids=self._settings.email_trusted_authserv_ids,
+                            imap_host=self._settings.email_imap_host,
+                        )
                         if not verified:
                             summary["spoofed_rejected"] += 1
                             if notify_digest:

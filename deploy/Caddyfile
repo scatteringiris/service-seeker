@@ -14,6 +14,14 @@
 		max_size 25MB
 	}
 
+	# On-demand noVNC live browser takeover (CAPTCHAs / 2FA / PCI payment screens)
+	@handoff path /handoff/*
+	handle @handoff {
+		reverse_proxy unhold:6080 {
+			flush_interval -1
+		}
+	}
+
 	# Explicit allow-list of Unhold endpoints (keeps /health internal-only)
 	@allowed path /mcp /mcp/* /.well-known/* /oauth/* /twilio/* /twiml/* /ws/* /status-callback/* /sip-bridge/* /attachments/*
 	handle @allowed {

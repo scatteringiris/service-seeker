@@ -87,6 +87,40 @@ def e164_to_aussie_dial_string(e164: str) -> str:
     return f"0011{normalized[1:]}"
 
 
+def format_sip_dial_string(
+    e164: str,
+    *,
+    dial_format: str = "auto",
+    sip_registrar: str = "",
+    sip_caller_id: str = "",
+) -> str:
+    """Format a validated E.164 target for SIP INVITE according to `dial_format`.
+
+    Supported formats:
+    - ``e164``: standard RFC 3261 E.164 with leading ``+`` (e.g. ``+14155550100``).
+    - ``strip_plus``: digits only without ``+`` (e.g. ``14155550100``).
+    - ``au_domestic``: Australian ISP SIP format (``0...``, ``13...``, ``0011...``).
+    - ``auto``: selects ``au_domestic`` for ``.au`` / AussieBB registrars or AU caller IDs,
+      otherwise ``e164``.
+    """
+    normalized = validate_voice_target(e164)
+    fmt = (dial_format or "auto").strip().lower()
+    if fmt == "auto":
+        reg_low = (sip_registrar or "").strip().lower()
+        cid_clean = re.sub(r"[\s().-]+", "", (sip_caller_id or "").strip())
+        is_au_trunk = (
+            reg_low.endswith(".au")
+            or "aussiebb" in reg_low
+            or cid_clean.startswith(("+61", "02", "03", "04", "07", "08"))
+        )
+        fmt = "au_domestic" if is_au_trunk else "e164"
+    if fmt == "au_domestic":
+        return e164_to_aussie_dial_string(normalized)
+    if fmt == "strip_plus":
+        return normalized.lstrip("+")
+    return normalized
+
+
 def _check_not_emergency(raw_cleaned: str) -> None:
     bare = raw_cleaned.lstrip("+")
     if bare in EMERGENCY_SHORTCODES or _EMERGENCY_PREFIXED_RE.fullmatch(raw_cleaned):

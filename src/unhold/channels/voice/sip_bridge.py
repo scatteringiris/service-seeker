@@ -35,7 +35,7 @@ from starlette.websockets import WebSocketState
 
 from unhold.config import Settings, get_settings
 from unhold.core.models import TERMINAL_STATES, SessionState
-from unhold.core.safety import e164_to_aussie_dial_string, is_disallowed_ip
+from unhold.core.safety import format_sip_dial_string, is_disallowed_ip
 from unhold.core.session_manager import ManagedSession, SessionManager, SessionNotFoundError
 
 _DTMF_EVENT_CODES: dict[str, int] = {
@@ -724,7 +724,12 @@ class SipCallSession:
         self._media_ws = media_ws
         self._ring_timeout_secs = ring_timeout_secs
 
-        self._dial_digits = e164_to_aussie_dial_string(target)
+        self._dial_digits = format_sip_dial_string(
+            target,
+            dial_format=settings.sip_dial_format,
+            sip_registrar=settings.sip_registrar,
+            sip_caller_id=settings.sip_caller_id,
+        )
         self._sip_call_id = f"{secrets.token_hex(12)}@unhold"
         self._from_tag = secrets.token_hex(6)
         self._to_tag = ""

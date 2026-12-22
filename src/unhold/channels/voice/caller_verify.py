@@ -520,7 +520,13 @@ async def verify_caller_and_get_task_context(
     scored_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     _, _, best_kind, best_obj, best_company = scored_candidates[0]
     norm_caller = normalize_au_phone(caller_number)
-    has_valid_cli = bool(norm_caller and norm_caller.startswith(("+61", "13", "18")))
+    has_valid_cli = bool(
+        norm_caller
+        and (
+            (norm_caller.startswith("+") and len(norm_caller) >= 8 and norm_caller[1:].isdigit())
+            or norm_caller.startswith(("13", "18"))
+        )
+    )
     store = KnownCallersStore(settings.known_callers_file)
 
     def _build_context() -> dict[str, Any]:

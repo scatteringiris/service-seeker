@@ -38,3 +38,42 @@ jobs:
 
       - name: Run pytest
         run: uv run pytest
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Caddyfile syntax
+        run: |
+          docker run --rm \
+            -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -e UNHOLD_DOMAIN=assistant.example.com \
+            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile
+
+      - name: Build slim Docker image & run smoke checks
+        run: |
+          docker build --build-arg INSTALL_BROWSER=false -t unhold:ci-smoke .
+          docker run --rm --entrypoint pdftotext unhold:ci-smoke -v
+          docker run --rm \
+            -e PROFILE_PATH="" \
+            -e PUBLIC_BASE_URL=https://assistant.example.com \
+            unhold:ci-smoke --doctor --offline
+          docker run -d --name unhold-smoke \
+            -p 127.0.0.1:8765:8765 \
+            -e MCP_BEARER_TOKEN=ci-smoke-bearer-token \
+            -e PROFILE_PATH="" \
+            -e MAILBOX_MONITOR_ENABLED=false \
+            unhold:ci-smoke
+          trap 'docker logs unhold-smoke || true; docker rm -f unhold-smoke || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8765/health | grep -q '"status":"ok"'; then
+              echo "Docker container /health OK!"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Container failed healthcheck"
+          exit 1

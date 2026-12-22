@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     twilio_api_key_secret: str = ""
     twilio_phone_number: str = ""
     twilio_region: str = "us1"
-    twilio_edge: str = "sydney"
+    twilio_edge: str = ""
 
     openai_api_key: str = ""
     openai_realtime_model: str = "gpt-live-1.2"
@@ -60,7 +60,10 @@ class Settings(BaseSettings):
     sip_username: str = ""
     sip_password: str = ""
     sip_caller_id: str = ""
+    sip_dial_format: str = "auto"
     sip_bridge_control_url: str = "wss://your-vps.example.com/unhold/sip-bridge/control"
+    default_country_code: str = ""
+    locale: str = ""
 
     webchat_headless: bool = True
     webchat_model: str = "gpt-6.2-sol"
@@ -82,6 +85,7 @@ class Settings(BaseSettings):
     email_smtp_port: int = 465
     email_imap_host: str = "imap.gmail.com"
     email_imap_port: int = 993
+    email_trusted_authserv_ids: list[str] = Field(default_factory=list)
     email_username: str = ""
     email_app_password: str = ""
     email_sender_name: str = "Unhold Assistant"

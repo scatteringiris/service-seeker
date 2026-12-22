@@ -1,0 +1,288 @@
+"""Unit & E2E tests for global (US/UK/EU) support, root-vs-subpath parity, and `unhold --doctor`."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+from twilio.request_validator import RequestValidator
+
+from unhold.app import create_app
+from unhold.channels.email.mailbox_monitor import is_verified_owner_email
+from unhold.channels.email.transport import InboundEmail
+from unhold.channels.voice.caller_verify import (
+    KnownCallersStore,
+    verify_caller_and_get_task_context,
+)
+from unhold.channels.voice.driver import VoiceChannelDriver
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.safety import format_sip_dial_string
+from unhold.core.session_manager import ManagedSession, SessionManager
+from unhold.doctor import run_doctor, validate_profile_schema
+
+
+@pytest.mark.parametrize(
+    ("target", "dial_format", "registrar", "caller_id", "expected"),
+    [
+        ("+14155550100", "auto", "sip.twilio.us", "+14155550199", "+14155550100"),
+        ("+447700900123", "auto", "sip.bt.co.uk", "+442079460000", "+447700900123"),
+        ("+14155550100", "strip_plus", "sip.telnyx.com", "", "14155550100"),
+        ("+61400111222", "auto", "sip.isp.example.com.au", "0290001111", "0400111222"),
+        ("+14155550100", "au_domestic", "sip.example.com", "", "001114155550100"),
+    ],
+)
+def test_format_sip_dial_string_global_and_au(
+    target: str, dial_format: str, registrar: str, caller_id: str, expected: str
+) -> None:
+    assert (
+        format_sip_dial_string(
+            target,
+            dial_format=dial_format,
+            sip_registrar=registrar,
+            sip_caller_id=caller_id,
+        )
+        == expected
+    )
+
+
+def test_voice_driver_auto_carrier_uses_sip_for_non_au_numbers() -> None:
+    sip_settings = Settings(
+        sip_registrar="sip.us-carrier.example",
+        sip_username="alice",
+        sip_password="secret",
+        allow_unauthenticated_http=True,
+    )
+    driver = VoiceChannelDriver(settings=sip_settings)
+    us_session = ManagedSession(
+        brief=CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+14155550100",
+            company_name="US Electric",
+            routing_goal="Billing",
+            resolution_goal="Check invoice",
+        )
+    )
+    assert driver._resolve_carrier(us_session) == "local_sip"
+
+    # Architecture E: connected sip_bridge hub handles non-AU calls on carrier='auto'
+    hub = MagicMock()
+    hub.is_connected = True
+    bridge_driver = VoiceChannelDriver(
+        settings=Settings(allow_unauthenticated_http=True),
+        sip_bridge_hub=hub,
+    )
+    assert bridge_driver._resolve_carrier(us_session) == "sip_bridge"
+
+
+async def test_inbound_caller_verify_supports_us_and_uk_numbers(tmp_path: Path) -> None:
+    known_file = tmp_path / "known_callers.json"
+    store = KnownCallersStore(str(known_file))
+    store.record_numbers("Pacific Gas & Electric", ["+14155550199"])
+    store.record_numbers("Thames Water", ["+442079460123"])
+
+    settings = Settings(
+        known_callers_file=str(known_file),
+        profile_path="",
+        allow_unauthenticated_http=True,
+    )
+    mgr = SessionManager(settings=settings)
+    for company, _target in [
+        ("Pacific Gas & Electric", "+14155550199"),
+        ("Thames Water", "+442079460123"),
+    ]:
+        sess = ManagedSession(
+            brief=CaseBrief(
+                channel=ChannelType.EMAIL,
+                target="support@example.com",
+                company_name=company,
+                routing_goal="Billing",
+                resolution_goal="Follow up bill",
+                notify_mode="none",
+            )
+        )
+        sess.set_state(SessionState.WAITING_IN_QUEUE, detail="Waiting")
+        mgr._sessions[sess.status.session_id] = sess
+
+    res_us = await verify_caller_and_get_task_context(
+        caller_number="+14155550199",
+        organisation="Pacific Gas & Electric",
+        reference_number="",
+        session_manager=mgr,
+        settings=settings,
+    )
+    assert res_us.verified is True and res_us.tier == "tier1_known_number"
+
+    res_uk = await verify_caller_and_get_task_context(
+        caller_number="+442079460123",
+        organisation="Thames Water",
+        reference_number="",
+        session_manager=mgr,
+        settings=settings,
+    )
+    assert res_uk.verified is True and res_uk.tier == "tier1_known_number"
+
+
+def test_is_verified_owner_email_supports_non_gmail_imap() -> None:
+    msg = InboundEmail(
+        uid="1",
+        message_id="<m1@fastmail.example>",
+        in_reply_to="",
+        references="",
+        from_addr="owner@fastmail.example",
+        to_addr="asst@fastmail.example",
+        cc_addr="",
+        subject="Fwd: Invoice",
+        body_text="Please chase this",
+        auth_results=(
+            "mx.fastmail.com; spf=pass; dkim=pass; dmarc=pass header.from=fastmail.example"
+        ),
+    )
+    ok, reason = is_verified_owner_email(
+        msg,
+        "owner@fastmail.example",
+        imap_host="imap.fastmail.com",
+    )
+    assert ok is True and reason == "verified"
+
+    # Spoofed authserv-id is still rejected
+    spoof = InboundEmail(
+        uid="2",
+        message_id="<m2@fastmail.example>",
+        in_reply_to="",
+        references="",
+        from_addr="owner@fastmail.example",
+        to_addr="asst@fastmail.example",
+        cc_addr="",
+        subject="Fwd: Invoice",
+        body_text="Spoofed",
+        auth_results="evil.attacker.example; spf=pass; dkim=pass; dmarc=pass header.from=fastmail.example",
+    )
+    ok2, reason2 = is_verified_owner_email(
+        spoof,
+        "owner@fastmail.example",
+        imap_host="imap.fastmail.com",
+    )
+    assert ok2 is False and reason2 == "missing_trusted_authserv"
+
+
+@pytest.mark.parametrize(
+    "public_base_url",
+    [
+        "https://assistant.test",
+        "https://portal.test/unhold",
+    ],
+)
+def test_root_and_subpath_proxy_parity(public_base_url: str, tmp_path: Path) -> None:
+    auth_token = "twilio_parity_token"
+    settings = Settings(
+        twilio_account_sid="AC_PARITY_TEST",
+        twilio_auth_token=auth_token,
+        twilio_phone_number="+14155550100",
+        notify_sms_to="+14155550199",
+        public_base_url=public_base_url,
+        mcp_bearer_token="bearer_parity_secret",
+        mcp_oauth_passphrase="a-very-strong-oauth-passphrase",
+        mcp_oauth_state_file=str(tmp_path / "oauth.json"),
+        cases_state_file=str(tmp_path / "cases.json"),
+        missions_state_file=str(tmp_path / "missions.json"),
+        scheduler_state_file=str(tmp_path / "sched.json"),
+        email_state_file=str(tmp_path / "email.json"),
+        mailbox_state_file=str(tmp_path / "mailbox.json"),
+        known_callers_file=str(tmp_path / "known.json"),
+        profile_path="",
+        mailbox_monitor_enabled=False,
+    )
+    app = create_app(settings=settings)
+    validator = RequestValidator(auth_token)
+    with TestClient(app) as client:
+        # 1. OAuth protected-resource metadata advertises matching resource URL
+        prm = client.get("/.well-known/oauth-protected-resource")
+        assert prm.status_code == 200
+        assert prm.json()["resource"].startswith(public_base_url)
+
+        # 2. Signed Twilio inbound voice webhook generates matching WSS URL
+        voice_url = f"{public_base_url}/twilio/voice-inbound"
+        voice_params = {
+            "AccountSid": settings.twilio_account_sid,
+            "To": settings.twilio_phone_number,
+            "From": "+14155550188",
+            "CallSid": "CA_PARITY_1",
+        }
+        v_resp = client.post(
+            "/twilio/voice-inbound",
+            data=voice_params,
+            headers={"X-Twilio-Signature": validator.compute_signature(voice_url, voice_params)},
+        )
+        assert v_resp.status_code == 200
+        expected_wss = public_base_url.replace("https://", "wss://") + "/twilio/voice-ws/"
+        assert expected_wss in v_resp.text
+
+        # 3. Signed Twilio owner SMS STATUS works identically
+        sms_url = f"{public_base_url}/twilio/sms"
+        sms_params = {
+            "AccountSid": settings.twilio_account_sid,
+            "MessageSid": "SM_PARITY_1",
+            "To": settings.twilio_phone_number,
+            "From": "+14155550199",
+            "Body": "STATUS",
+        }
+        s_resp = client.post(
+            "/twilio/sms",
+            data=sms_params,
+            headers={"X-Twilio-Signature": validator.compute_signature(sms_url, sms_params)},
+        )
+        assert s_resp.status_code == 200
+        assert "<Message>" in s_resp.text
+
+
+async def test_doctor_validates_profile_schema_and_offline_cli(tmp_path: Path) -> None:
+    bad_owner = tmp_path / "bad_owner.yaml"
+    bad_owner.write_text("owner:\n  full_name: Test\n", encoding="utf-8")
+    chk1 = validate_profile_schema(str(bad_owner))
+    assert chk1.status == "FAIL" and "identity:" in chk1.remediation
+
+    bad_accounts = tmp_path / "bad_accounts.yaml"
+    bad_accounts.write_text(
+        "identity:\n  full_name: Test\naccounts:\n  - company: Foo\n", encoding="utf-8"
+    )
+    chk2 = validate_profile_schema(str(bad_accounts))
+    assert chk2.status == "FAIL" and "mapping" in chk2.detail
+
+    good = tmp_path / "good.yaml"
+    good.write_text(
+        "identity:\n  full_name: Test User\naccounts:\n  telco:\n    aliases: [Telco]\n",
+        encoding="utf-8",
+    )
+    good.chmod(0o600)
+    chk3 = validate_profile_schema(str(good))
+    assert chk3.status == "PASS"
+
+    checks = await run_doctor(
+        Settings(profile_path=str(good), public_base_url="https://assistant.test"),
+        offline=True,
+    )
+    assert all(c.status != "FAIL" for c in checks)
+
+    # Subprocess smoke test for `python -m unhold.app --doctor --offline`
+    env = dict(os.environ)
+    env["PROFILE_PATH"] = str(good)
+    env["PUBLIC_BASE_URL"] = "https://assistant.test"
+    proc = subprocess.run(
+        [sys.executable, "-m", "unhold.app", "--doctor", "--offline"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Doctor summary:" in proc.stdout
+    assert "0 failed" in proc.stdout
+    _ = json  # keep json import available if extended
