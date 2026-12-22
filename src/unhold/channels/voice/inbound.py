@@ -474,6 +474,9 @@ async def run_inbound_voice_pipeline(
             f"delegation={settings.openai_live_delegation_model!r} voice={settings.openai_realtime_voice!r}"
         )
     else:
+        from unhold.channels.voice.pipeline import resolve_realtime_voice
+
+        rt_voice = resolve_realtime_voice(settings.openai_realtime_voice)
         session_props = SessionProperties(
             instructions=system_prompt,
             audio=AudioConfiguration(
@@ -481,7 +484,7 @@ async def run_inbound_voice_pipeline(
                     transcription=InputAudioTranscription(model="gpt-4o-mini-transcribe"),
                     turn_detection=SemanticTurnDetection(eagerness="auto"),
                 ),
-                output=AudioOutput(voice=settings.openai_realtime_voice),
+                output=AudioOutput(voice=rt_voice),
             ),
         )
         realtime_llm = OpenAIRealtimeLLMService(
@@ -491,7 +494,7 @@ async def run_inbound_voice_pipeline(
         )
         logger.info(
             f"[InboundVoice] Using OpenAI Realtime engine: model={inbound_model!r} "
-            f"voice={settings.openai_realtime_voice!r}"
+            f"voice={rt_voice!r}"
         )
 
     last_activity = [time.monotonic()]

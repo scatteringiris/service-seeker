@@ -147,6 +147,17 @@ def _install_carrier_dtmf_cache(sample_rate: int = 8000) -> None:
         )
 
 
+_REALTIME_SUPPORTED_VOICES: frozenset[str] = frozenset(
+    {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"}
+)
+
+
+def resolve_realtime_voice(voice: str) -> str:
+    """Return a voice accepted by /v1/realtime, falling back to 'marin' for Live-only voices."""
+    cleaned = (voice or "").strip().lower()
+    return cleaned if cleaned in _REALTIME_SUPPORTED_VOICES else "marin"
+
+
 _FAREWELL_RE = re.compile(
     r"\b(?:goodbye|bye|bye[- ]bye|take care|cheers|"
     r"have a (?:great|good|wonderful|lovely) (?:day|one|rest of your day|weekend))\b",
@@ -2272,7 +2283,9 @@ async def run_voice_pipeline(
                             turn_detection=False,
                             noise_reduction=InputAudioNoiseReduction(type="near_field"),
                         ),
-                        output=AudioOutput(voice=settings.openai_realtime_voice),
+                        output=AudioOutput(
+                            voice=resolve_realtime_voice(settings.openai_realtime_voice)
+                        ),
                     ),
                     tools=tools,
                 ),
@@ -2309,10 +2322,11 @@ async def run_voice_pipeline(
             f"delegation={settings.openai_live_delegation_model!r} voice={settings.openai_realtime_voice!r}"
         )
     else:
+        rt_voice = resolve_realtime_voice(settings.openai_realtime_voice)
         initial_llm = _build_realtime_service(resolved_voice_model)
         logger.info(
             f"[Voice] Using OpenAI Realtime engine: model={resolved_voice_model!r} "
-            f"voice={settings.openai_realtime_voice!r}"
+            f"voice={rt_voice!r}"
         )
 
     llm_switcher = _SwitchableVoiceLLMProcessor(initial_llm)
