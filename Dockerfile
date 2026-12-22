@@ -35,7 +35,7 @@ RUN uv sync --frozen --no-dev
 # Optionally install Playwright Chromium + OS deps + Xvfb/noVNC for Webchat/Portal handoffs
 RUN if [ "$INSTALL_BROWSER" = "true" ]; then \
         apt-get update && apt-get install -y --no-install-recommends \
-            xvfb x11vnc novnc websockify openssh-client \
+            libatomic1 xvfb x11vnc novnc websockify openssh-client \
         && rm -rf /var/lib/apt/lists/* && \
         mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && \
         playwright install --with-deps chromium && \
