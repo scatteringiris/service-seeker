@@ -220,3 +220,124 @@ async def test_gcal_service_account_json_jwt_auth_and_create_event(tmp_path: Pat
         assert ev["id"] == "sa_ev_1"
         assert seen["token_calls"] == 1  # cached in memory across both API calls
         assert "attendees" not in seen["created"]
+
+
+@pytest.mark.asyncio
+async def test_icloud_caldav_read_only_merges_busy_blocks_and_caveat(tmp_path: Path) -> None:
+    """Read-only iCloud Personal/Family events block freebusy windows and emit work-diary caveat."""
+    from unhold.core.calendar import ICloudCalDAVClient, _parse_ics_vevents
+
+    tz = ZoneInfo("Australia/Sydney")
+    # Pick the next weekday >= tomorrow so business-hours window is guaranteed included
+    day = (datetime.now(tz) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    busy_start = day.replace(hour=10, minute=0)
+    busy_end = day.replace(hour=12, minute=0)
+    ics_payload = (
+        "BEGIN:VCALENDAR\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:ev-busy-1\r\n"
+        "SUMMARY:Dentist\\, Dr Smith\r\n"
+        f"DTSTART;TZID=Australia/Sydney:{busy_start.strftime('%Y%m%dT%H%M%S')}\r\n"
+        f"DTEND;TZID=Australia/Sydney:{busy_end.strftime('%Y%m%dT%H%M%S')}\r\n"
+        "END:VEVENT\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:ev-allday-1\r\n"
+        "SUMMARY:Public Holiday\r\n"
+        f"DTSTART;VALUE=DATE:{day.strftime('%Y%m%d')}\r\n"
+        "END:VEVENT\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:ev-cancel-1\r\n"
+        "SUMMARY:Cancelled Dinner\r\n"
+        "STATUS:CANCELLED\r\n"
+        f"DTSTART;TZID=Australia/Sydney:{busy_start.strftime('%Y%m%dT%H%M%S')}\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    parsed = _parse_ics_vevents(ics_payload, tz=tz, calendar_label="iCloud: Personal")
+    assert len(parsed) == 2
+    assert parsed[0]["summary"] == "Dentist, Dr Smith"
+    assert parsed[0]["is_busy"] is True
+    assert parsed[1]["summary"] == "Public Holiday"
+    assert parsed[1]["is_busy"] is False  # all-day event without OPAQUE does not block full day
+
+    token_file = tmp_path / "gcal_token.json"
+    _write_token_file(token_file, expired=False)
+
+    def _gcal_handler(request: httpx.Request) -> httpx.Response:
+        if "/events" in str(request.url) and request.method == "GET":
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(404)
+
+    def _icloud_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "PROPFIND" and url.rstrip("/") == "https://caldav.icloud.com":
+            return httpx.Response(
+                207,
+                text='<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop>'
+                "<d:current-user-principal><d:href>/123/principal/</d:href></d:current-user-principal>"
+                "</d:prop></d:propstat></d:response></d:multistatus>",
+            )
+        if request.method == "PROPFIND" and "/principal/" in url:
+            return httpx.Response(
+                207,
+                text='<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                "<d:response><d:propstat><d:prop><c:calendar-home-set>"
+                "<d:href>https://p60-caldav.icloud.com/123/calendars/</d:href>"
+                "</c:calendar-home-set></d:prop></d:propstat></d:response></d:multistatus>",
+            )
+        if request.method == "PROPFIND" and url.endswith("/calendars/"):
+            return httpx.Response(
+                207,
+                text='<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                "<d:response><d:href>/123/calendars/personal/</d:href><d:propstat><d:prop>"
+                "<d:displayname>Personal</d:displayname>"
+                "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
+                '<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>'
+                "</d:prop></d:propstat></d:response>"
+                "<d:response><d:href>/123/calendars/other/</d:href><d:propstat><d:prop>"
+                "<d:displayname>Other</d:displayname>"
+                "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>"
+                '<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>'
+                "</d:prop></d:propstat></d:response></d:multistatus>",
+            )
+        if request.method == "REPORT" and "/personal/" in url:
+            return httpx.Response(
+                207,
+                text='<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                "<d:response><d:propstat><d:prop>"
+                f"<c:calendar-data>{ics_payload}</c:calendar-data>"
+                "</d:prop></d:propstat></d:response></d:multistatus>",
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        gcal_token_file=str(token_file),
+        gcal_calendar_id="primary",
+        gcal_timezone="Australia/Sydney",
+        icloud_caldav_username="owner@example.com",
+        icloud_caldav_app_password="xxxx-xxxx-xxxx-xxxx",
+        icloud_caldav_calendars="Personal,Family",
+        profile_path="",
+    )
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_gcal_handler)) as g_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(_icloud_handler)) as i_http,
+    ):
+        icloud = ICloudCalDAVClient(settings, http_client=i_http)
+        gcal = GoogleCalendarClient(settings, http_client=g_http, icloud_client=icloud)
+
+        all_events = await gcal.list_events(days_ahead=7)
+        assert any(e["summary"] == "Dentist, Dr Smith" and e["read_only"] for e in all_events)
+
+        avail = await gcal.get_availability(days_ahead=7)
+        assert avail["personal_calendars_checked"] == ["Personal"]
+        assert "work diary is NOT included" in avail["availability_caveat"]
+        assert "work diary not included" in avail["availability_summary"]
+        # Busy 10:00-12:00 must split that weekday into 8:00-10:00 and 12:00-17:00
+        day_slots = [
+            w for w in avail["freebusy_windows"] if w["start"].startswith(day.strftime("%Y-%m-%d"))
+        ]
+        assert any("8:00 AM" in s["label"] and "10:00 AM" in s["label"] for s in day_slots)
+        assert any("12:00 PM" in s["label"] and "5:00 PM" in s["label"] for s in day_slots)

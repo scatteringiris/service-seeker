@@ -107,6 +107,10 @@ class Settings(BaseSettings):
     gcal_freebusy_calendar_ids: list[str] = Field(default_factory=list)
     gcal_timezone: str = "Australia/Sydney"
 
+    icloud_caldav_username: str = ""
+    icloud_caldav_app_password: str = ""
+    icloud_caldav_calendars: str = "Personal,Family"
+
 
 def get_settings() -> Settings:
     """Return a freshly loaded Settings instance, honoring UNHOLD_ENV_FILE if set."""

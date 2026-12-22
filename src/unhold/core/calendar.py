@@ -21,7 +21,8 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
+from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -33,6 +34,13 @@ from unhold.config import Settings, get_settings
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
 GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly"
+ICLOUD_CALDAV_BASE = "https://caldav.icloud.com/"
+
+_WORK_DIARY_CAVEAT = (
+    "Personal & family iCloud calendars checked (work diary is NOT included — "
+    "confirm work availability before finalizing appointments unless an explicit "
+    "'Available:' window is marked on the assistant calendar)."
+)
 
 _AVAIL_PREFIX_RE = re.compile(r"^(?:available|free)(?:\s*[:\-–]\s*(.*))?$", re.IGNORECASE)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -75,8 +83,146 @@ class CalendarNotConfiguredError(RuntimeError):
     """Raised when Google Calendar OAuth token file is missing or incomplete."""
 
 
-class GoogleCalendarClient:
-    """Async Google Calendar REST v3 client backed by a `0600` OAuth refresh token file."""
+def _unfold_ics_lines(ics_text: str) -> list[str]:
+    """Unfold RFC 5545 folded lines (CRLF/LF followed by space or tab)."""
+    unfolded: list[str] = []
+    for raw_line in ics_text.replace("\r\n", "\n").split("\n"):
+        if raw_line.startswith((" ", "\t")) and unfolded:
+            unfolded[-1] += raw_line[1:]
+        else:
+            unfolded.append(raw_line)
+    return unfolded
+
+
+def _unescape_ics_text(val: str) -> str:
+    return (
+        val.replace("\\n", "\n")
+        .replace("\\N", "\n")
+        .replace("\\,", ",")
+        .replace("\\;", ";")
+        .replace("\\\\", "\\")
+    )
+
+
+def _parse_ics_dt(value: str, params: str, default_tz: ZoneInfo) -> tuple[datetime | None, bool]:
+    """Parse an RFC 5545 DTSTART/DTEND value into (tz-aware datetime, is_all_day)."""
+    s = value.strip()
+    if not s:
+        return None, False
+    # All-day date: YYYYMMDD
+    if len(s) == 8 and s.isdigit():
+        try:
+            dt = datetime(int(s[0:4]), int(s[4:6]), int(s[6:8]), tzinfo=default_tz)
+            return dt, True
+        except ValueError:
+            return None, False
+    # UTC timestamp: YYYYMMDDTHHMMSSZ
+    if len(s) >= 16 and s.endswith("Z") and "T" in s:
+        try:
+            dt = datetime.strptime(s[:15], "%Y%m%dT%H%M%S").replace(tzinfo=UTC)
+            return dt.astimezone(default_tz), False
+        except ValueError:
+            return None, False
+    # Floating or TZID timestamp: YYYYMMDDTHHMMSS
+    if len(s) >= 15 and "T" in s:
+        tz = default_tz
+        m_tz = re.search(r"TZID=([^;:]+)", params or "", re.IGNORECASE)
+        if m_tz:
+            with contextlib.suppress(Exception):
+                tz = ZoneInfo(m_tz.group(1).strip().strip('"'))
+        try:
+            dt = datetime.strptime(s[:15], "%Y%m%dT%H%M%S").replace(tzinfo=tz)
+            return dt.astimezone(default_tz), False
+        except ValueError:
+            return None, False
+    return None, False
+
+
+def _parse_ics_vevents(
+    ics_text: str,
+    *,
+    tz: ZoneInfo,
+    calendar_label: str,
+) -> list[dict[str, Any]]:
+    """Parse VEVENT blocks from an iCalendar payload (already expanded by CalDAV)."""
+    events: list[dict[str, Any]] = []
+    in_vevent = False
+    cur: dict[str, tuple[str, str]] = {}
+
+    for line in _unfold_ics_lines(ics_text):
+        upper = line.strip().upper()
+        if upper == "BEGIN:VEVENT":
+            in_vevent = True
+            cur = {}
+            continue
+        if upper == "END:VEVENT":
+            if in_vevent:
+                status_val = cur.get("STATUS", ("", ""))[0].strip().upper()
+                if status_val != "CANCELLED":
+                    st_raw, st_params = cur.get("DTSTART", ("", ""))
+                    en_raw, en_params = cur.get("DTEND", ("", ""))
+                    st_dt, is_all_day = _parse_ics_dt(st_raw, st_params, tz)
+                    en_dt, _ = _parse_ics_dt(en_raw, en_params, tz)
+                    if st_dt is not None:
+                        if en_dt is None or en_dt <= st_dt:
+                            en_dt = st_dt + (
+                                timedelta(days=1) if is_all_day else timedelta(hours=1)
+                            )
+                        transp = cur.get("TRANSP", ("", ""))[0].strip().upper()
+                        # Respect TRANSP:TRANSPARENT; also treat all-day events without explicit
+                        # OPAQUE as non-blocking (birthdays/holidays shouldn't wipe out a full day).
+                        is_busy = transp != "TRANSPARENT" and not (
+                            is_all_day and transp != "OPAQUE"
+                        )
+                        events.append(
+                            {
+                                "id": cur.get("UID", ("", ""))[0].strip(),
+                                "summary": _unescape_ics_text(
+                                    cur.get("SUMMARY", ("(no title)", ""))[0].strip()
+                                    or "(no title)"
+                                ),
+                                "start": st_dt.isoformat(),
+                                "end": en_dt.isoformat(),
+                                "location": _unescape_ics_text(
+                                    cur.get("LOCATION", ("", ""))[0].strip()
+                                ),
+                                "description": _unescape_ics_text(
+                                    cur.get("DESCRIPTION", ("", ""))[0].strip()
+                                )[:300],
+                                "html_link": "",
+                                "is_busy": is_busy,
+                                "calendar": calendar_label,
+                                "read_only": True,
+                            }
+                        )
+            in_vevent = False
+            cur = {}
+            continue
+        if not in_vevent or ":" not in line:
+            continue
+        left, val = line.split(":", 1)
+        if ";" in left:
+            prop_name, params = left.split(";", 1)
+        else:
+            prop_name, params = left, ""
+        key = prop_name.strip().upper()
+        if key in (
+            "UID",
+            "SUMMARY",
+            "DTSTART",
+            "DTEND",
+            "LOCATION",
+            "DESCRIPTION",
+            "STATUS",
+            "TRANSP",
+        ):
+            cur[key] = (val, params)
+
+    return events
+
+
+class ICloudCalDAVClient:
+    """Strictly read-only async Apple iCloud CalDAV client (PROPFIND + REPORT only)."""
 
     def __init__(
         self,
@@ -85,11 +231,167 @@ class GoogleCalendarClient:
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._settings = settings or get_settings()
+        self._external_http = http_client
+        self._cached_calendars: list[tuple[str, str]] | None = None
+        self._discover_lock = asyncio.Lock()
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(
+            (self._settings.icloud_caldav_username or "").strip()
+            and (self._settings.icloud_caldav_app_password or "").strip()
+        )
+
+    @contextlib.asynccontextmanager
+    async def _http(self) -> Any:
+        if self._external_http is not None:
+            yield self._external_http
+        else:
+            auth = (
+                self._settings.icloud_caldav_username.strip(),
+                self._settings.icloud_caldav_app_password.strip(),
+            )
+            async with httpx.AsyncClient(auth=auth, follow_redirects=True, timeout=15.0) as client:
+                yield client
+
+    async def _discover_calendars(self, client: httpx.AsyncClient) -> list[tuple[str, str]]:
+        if self._cached_calendars is not None:
+            return self._cached_calendars
+        async with self._discover_lock:
+            if self._cached_calendars is not None:
+                return self._cached_calendars
+            headers = {"Depth": "0", "Content-Type": "application/xml; charset=utf-8"}
+            r1 = await client.request(
+                "PROPFIND",
+                ICLOUD_CALDAV_BASE,
+                headers=headers,
+                content=(
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>'
+                ),
+            )
+            r1.raise_for_status()
+            principal = ET.fromstring(r1.text).findtext(
+                ".//{DAV:}current-user-principal/{DAV:}href"
+            )
+            if not principal:
+                return []
+
+            r2 = await client.request(
+                "PROPFIND",
+                urljoin(str(r1.url), principal),
+                headers=headers,
+                content=(
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                    "<d:prop><c:calendar-home-set/></d:prop></d:propfind>"
+                ),
+            )
+            r2.raise_for_status()
+            home = ET.fromstring(r2.text).findtext(
+                ".//{urn:ietf:params:xml:ns:caldav}calendar-home-set/{DAV:}href"
+            )
+            if not home:
+                return []
+
+            r3 = await client.request(
+                "PROPFIND",
+                urljoin(str(r2.url), home),
+                headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+                content=(
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                    "<d:prop><d:displayname/><d:resourcetype/>"
+                    "<c:supported-calendar-component-set/></d:prop></d:propfind>"
+                ),
+            )
+            r3.raise_for_status()
+            wanted = {
+                c.strip().lower()
+                for c in (self._settings.icloud_caldav_calendars or "").split(",")
+                if c.strip()
+            }
+            discovered: list[tuple[str, str]] = []
+            for resp in ET.fromstring(r3.text).findall("{DAV:}response"):
+                if resp.find(".//{urn:ietf:params:xml:ns:caldav}calendar") is None:
+                    continue
+                comps = {
+                    e.attrib.get("name", "").upper()
+                    for e in resp.findall(".//{urn:ietf:params:xml:ns:caldav}comp")
+                }
+                if comps and "VEVENT" not in comps:
+                    continue
+                name = (resp.findtext(".//{DAV:}displayname") or "").strip()
+                href = (resp.findtext("{DAV:}href") or "").strip()
+                if not href:
+                    continue
+                if wanted and name.lower() not in wanted:
+                    continue
+                discovered.append((name or "iCloud", urljoin(str(r3.url), href)))
+
+            self._cached_calendars = discovered
+            return discovered
+
+    async def list_events(self, *, days_ahead: int = 14) -> tuple[list[dict[str, Any]], list[str]]:
+        """Fetch read-only expanded events across configured iCloud calendars."""
+        if not self.is_configured:
+            return [], []
+        tz = ZoneInfo(self._settings.gcal_timezone or "Australia/Sydney")
+        now = datetime.now(UTC)
+        end = now + timedelta(days=max(1, min(int(days_ahead), 60)))
+        start_s = now.strftime("%Y%m%dT%H%M%SZ")
+        end_s = end.strftime("%Y%m%dT%H%M%SZ")
+        report_body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+            "<d:prop><d:getetag/><c:calendar-data>"
+            f'<c:expand start="{start_s}" end="{end_s}"/>'
+            "</c:calendar-data></d:prop>"
+            '<c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
+            f'<c:time-range start="{start_s}" end="{end_s}"/>'
+            "</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"
+        )
+        all_events: list[dict[str, Any]] = []
+        cal_names: list[str] = []
+        async with self._http() as client:
+            cals = await self._discover_calendars(client)
+            for name, url in cals:
+                cal_names.append(name)
+                r = await client.request(
+                    "REPORT",
+                    url,
+                    headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
+                    content=report_body,
+                )
+                r.raise_for_status()
+                for cd in ET.fromstring(r.text).findall(
+                    ".//{urn:ietf:params:xml:ns:caldav}calendar-data"
+                ):
+                    if cd.text:
+                        all_events.extend(
+                            _parse_ics_vevents(cd.text, tz=tz, calendar_label=f"iCloud: {name}")
+                        )
+        all_events.sort(key=lambda ev: ev.get("start", ""))
+        return all_events, cal_names
+
+
+class GoogleCalendarClient:
+    """Async Google Calendar REST v3 client backed by a `0600` OAuth refresh token file."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        icloud_client: ICloudCalDAVClient | None = None,
+    ) -> None:
+        self._settings = settings or get_settings()
         self._token_path = Path(self._settings.gcal_token_file).expanduser()
         self._lock_path = self._token_path.with_suffix(".lock")
         self._lock = threading.RLock()
         self._refresh_lock = asyncio.Lock()
         self._external_http = http_client
+        self._icloud = icloud_client or ICloudCalDAVClient(self._settings)
         self._sa_access_token: str = ""
         self._sa_expires_at: float = 0.0
 
@@ -256,6 +558,7 @@ class GoogleCalendarClient:
         days_ahead: int = 14,
         max_results: int = 50,
         calendar_id: str | None = None,
+        include_icloud: bool = True,
     ) -> list[dict[str, Any]]:
         """List upcoming single-expanded events on the assistant's Google Calendar."""
         cal_id = quote(
@@ -308,9 +611,18 @@ class GoogleCalendarClient:
                     "description": str(item.get("description") or "")[:300],
                     "html_link": str(item.get("htmlLink") or ""),
                     "is_busy": is_busy,
+                    "calendar": "Assistant",
+                    "read_only": False,
                 }
             )
-        return events
+        if include_icloud and self._icloud.is_configured:
+            try:
+                ic_events, _ = await self._icloud.list_events(days_ahead=days_ahead)
+                events.extend(ic_events)
+            except Exception as exc:
+                logger.warning(f"[iCloudCalDAV] Read-only calendar fetch failed: {exc}")
+        events.sort(key=lambda ev: ev.get("start", ""))
+        return events[: max(1, min(int(max_results), 100))]
 
     async def get_availability(
         self,
@@ -322,7 +634,19 @@ class GoogleCalendarClient:
     ) -> dict[str, Any]:
         """Return explicit `Available:` blocks on Imogen's calendar plus Free/Busy open windows."""
         tz = ZoneInfo(self._settings.gcal_timezone or "Australia/Sydney")
-        events = await self.list_events(days_ahead=days_ahead, max_results=100)
+        events = await self.list_events(
+            days_ahead=days_ahead, max_results=100, include_icloud=False
+        )
+
+        icloud_events: list[dict[str, Any]] = []
+        icloud_calendars: list[str] = []
+        if self._icloud.is_configured:
+            try:
+                icloud_events, icloud_calendars = await self._icloud.list_events(
+                    days_ahead=days_ahead
+                )
+            except Exception as exc:
+                logger.warning(f"[iCloudCalDAV] Read-only availability fetch failed: {exc}")
 
         explicit_slots: list[dict[str, Any]] = []
         topic_tokens = {t for t in re.findall(r"[a-z0-9]{3,}", (topic or "").lower())}
@@ -366,11 +690,11 @@ class GoogleCalendarClient:
         end_local = now_local + timedelta(days=max(1, min(int(days_ahead), 30)))
         busy_intervals: list[tuple[datetime, datetime]] = []
 
-        # Treat opaque, non-declined, non-`Available:` events on Imogen's calendar as busy too
-        for ev in events:
+        # Treat opaque, non-declined, non-`Available:` events on Imogen's calendar + iCloud as busy
+        for ev in [*events, *icloud_events]:
             if not ev.get("is_busy", True):
                 continue
-            if _AVAIL_PREFIX_RE.match(ev["summary"].strip()):
+            if not ev.get("read_only") and _AVAIL_PREFIX_RE.match(ev["summary"].strip()):
                 continue
             st = _parse_iso_dt(ev["start"], tz)
             en = _parse_iso_dt(ev["end"], tz)
@@ -457,18 +781,34 @@ class GoogleCalendarClient:
             summary = "Open weekday business-hours windows: " + "; ".join(
                 s["label"] for s in freebusy_slots[:6]
             )
+            if icloud_calendars:
+                summary += " (personal/family calendars checked; work diary not included)"
             source = "freebusy"
         else:
             summary = "No open availability windows found."
             source = "none"
 
-        return {
+        result: dict[str, Any] = {
             "source": source,
             "timezone": str(tz),
             "explicit_windows": selected_explicit,
             "freebusy_windows": freebusy_slots,
             "availability_summary": summary,
         }
+        if icloud_calendars:
+            result["personal_calendars_checked"] = icloud_calendars
+            result["personal_events"] = [
+                {
+                    "summary": ev["summary"],
+                    "start": ev["start"],
+                    "end": ev["end"],
+                    "calendar": ev.get("calendar", "iCloud"),
+                    "is_busy": ev.get("is_busy", True),
+                }
+                for ev in icloud_events[:25]
+            ]
+            result["availability_caveat"] = _WORK_DIARY_CAVEAT
+        return result
 
     async def create_event(
         self,

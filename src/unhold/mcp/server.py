@@ -993,9 +993,11 @@ def create_mcp_server(
     @mcp.tool(
         name="get_calendar_availability",
         description=(
-            "Read available appointment windows from the assistant's shared Google Calendar "
-            "(prioritising explicit 'Available: ...' blocks matching the optional topic, "
-            "falling back to Free/Busy weekday business hours across shared calendars)."
+            "Read available appointment windows from the assistant's Google Calendar "
+            "(prioritising explicit 'Available: ...' blocks matching the optional topic) "
+            "plus read-only personal/family iCloud calendars when configured. Note: the "
+            "owner's work diary is NOT included, so treat non-explicit open weekday windows "
+            "as indicative only and confirm with the owner before finalizing work-hours bookings."
         ),
     )
     async def get_calendar_availability(
@@ -1019,7 +1021,10 @@ def create_mcp_server(
 
     @mcp.tool(
         name="list_calendar_events",
-        description="List upcoming booked appointments and events on the assistant's Google Calendar.",
+        description=(
+            "List upcoming booked appointments and events across the assistant's Google "
+            "Calendar and any configured read-only personal/family iCloud calendars."
+        ),
     )
     async def list_calendar_events(days_ahead: int = 14) -> list[dict[str, Any]]:
         """List upcoming events from Google Calendar."""
