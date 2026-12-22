@@ -23,10 +23,10 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from service_seeker.channels.voice.pipeline import run_voice_pipeline
-from service_seeker.config import get_settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession
+from unhold.channels.voice.pipeline import run_voice_pipeline
+from unhold.config import get_settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession
 
 
 def _pcm16_to_mulaw(pcm_bytes: bytes) -> bytes:

@@ -8,21 +8,21 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.email.auto_reply import (
+from unhold.channels.email.auto_reply import (
     classify_email_reply_heuristic,
     extract_ticket_reference,
 )
-from service_seeker.channels.email.driver import EmailChannelDriver
-from service_seeker.channels.email.prompts import build_email_system_instructions
-from service_seeker.channels.email.transport import (
+from unhold.channels.email.driver import EmailChannelDriver
+from unhold.channels.email.prompts import build_email_system_instructions
+from unhold.channels.email.transport import (
     InboundEmail,
     normalize_subject,
     strip_quoted_reply,
 )
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.safety import SafetyError, validate_email_target, validate_target
-from service_seeker.core.session_manager import SessionManager
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.safety import SafetyError, validate_email_target, validate_target
+from unhold.core.session_manager import SessionManager
 
 
 def test_validate_email_target_and_safe_mode() -> None:
@@ -404,7 +404,7 @@ async def test_email_channel_full_lifecycle_persistence_and_auto_ack_filtering(t
 
 @pytest.mark.asyncio
 async def test_email_bounce_fails_fast_and_attachments_saved(tmp_path) -> None:
-    from service_seeker.channels.email.auto_reply import is_bounce_email
+    from unhold.channels.email.auto_reply import is_bounce_email
 
     assert is_bounce_email(
         from_addr="mailer-daemon@googlemail.com",

@@ -1,4 +1,4 @@
-# Production Docker Compose stack for Service Seeker
+# Production Docker Compose stack for Unhold
 #
 # Quick start (behind your own reverse proxy on 127.0.0.1:8765):
 #   cp .env.example .env && cp profile.example.yaml profile.yaml
@@ -6,7 +6,7 @@
 #   docker compose up -d --build
 #
 # Turnkey VPS with automatic Let's Encrypt HTTPS (Caddy):
-#   SERVICE_SEEKER_DOMAIN=assistant.example.com docker compose --profile caddy up -d --build
+#   UNHOLD_DOMAIN=assistant.example.com docker compose --profile caddy up -d --build
 #
 # Optional commercial SIP trunk on the VPS (uses host networking for clean SIP/RTP):
 #   docker compose --profile sip up -d --build
@@ -15,13 +15,13 @@
 #   INSTALL_BROWSER=false docker compose build
 
 services:
-  service-seeker:
+  unhold:
     build:
       context: .
       args:
         INSTALL_BROWSER: ${INSTALL_BROWSER:-true}
-    image: service-seeker:latest
-    container_name: service-seeker
+    image: unhold:latest
+    container_name: unhold
     restart: unless-stopped
     env_file:
       - .env
@@ -43,7 +43,7 @@ services:
       # or your existing Nginx/Apache/Traefik reverse proxy.
       - "127.0.0.1:8765:8765"
     volumes:
-      - service-seeker-data:/data
+      - unhold-data:/data
       - ./profile.yaml:/config/profile.yaml:ro
       - ./inbox:/inbox:ro
     shm_size: "512m"
@@ -53,17 +53,17 @@ services:
       - no-new-privileges:true
 
   # Optional turnkey HTTPS reverse proxy with automatic Let's Encrypt TLS.
-  # Enable with: SERVICE_SEEKER_DOMAIN=assistant.example.com docker compose --profile caddy up -d
+  # Enable with: UNHOLD_DOMAIN=assistant.example.com docker compose --profile caddy up -d
   caddy:
     image: caddy:2-alpine
-    container_name: service-seeker-caddy
+    container_name: unhold-caddy
     profiles: ["caddy"]
     restart: unless-stopped
     depends_on:
-      service-seeker:
+      unhold:
         condition: service_healthy
     environment:
-      SERVICE_SEEKER_DOMAIN: ${SERVICE_SEEKER_DOMAIN:-localhost}
+      UNHOLD_DOMAIN: ${UNHOLD_DOMAIN:-localhost}
     ports:
       - "80:80"
       - "443:443"
@@ -77,8 +77,8 @@ services:
   # residential ISP SIP (run standalone on a home server / Raspberry Pi).
   # Uses host networking so SIP/RTP SDP advertises the real host IP without Docker NAT issues.
   sip-bridge:
-    image: service-seeker:latest
-    container_name: service-seeker-sip-bridge
+    image: unhold:latest
+    container_name: unhold-sip-bridge
     profiles: ["sip"]
     restart: unless-stopped
     network_mode: host
@@ -93,6 +93,6 @@ services:
       - no-new-privileges:true
 
 volumes:
-  service-seeker-data:
+  unhold-data:
   caddy-data:
   caddy-config:

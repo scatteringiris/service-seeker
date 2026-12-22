@@ -1,5 +1,5 @@
-# Service Seeker Personal & Verification Profile (Template)
-# Copy to ~/.config/service-seeker/profile.yaml and lock down with `chmod 600`.
+# Unhold Personal & Verification Profile (Template)
+# Copy to ~/.config/unhold/profile.yaml and lock down with `chmod 600`.
 # NEVER commit your populated profile to git.
 #
 # How it works:

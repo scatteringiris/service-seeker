@@ -24,15 +24,13 @@ from typing import Any
 
 import numpy as np
 
-from service_seeker.channels.voice.pipeline import run_voice_pipeline
-from service_seeker.channels.voice.sip_bridge import InProcessWebSocketPair
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession
+from unhold.channels.voice.pipeline import run_voice_pipeline
+from unhold.channels.voice.sip_bridge import InProcessWebSocketPair
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession
 
-ARLO_WAV = Path(
-    "/home/antigravity/inbox/service-seeker-recordings/2026-11-24_101808_arlo_1ffcf838ceaf.wav"
-)
+ARLO_WAV = Path("/home/antigravity/inbox/unhold-recordings/2026-11-24_101808_arlo_1ffcf838ceaf.wav")
 
 _ROBOTIC_SILENT_RE = re.compile(
     r"(?:stay quiet while|keep quiet while|listen for the next update|"

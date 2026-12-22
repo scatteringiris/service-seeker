@@ -5,12 +5,12 @@ import wave
 
 import numpy as np
 
-from service_seeker.channels.voice.pipeline import (
+from unhold.channels.voice.pipeline import (
     _StereoCallRecorder,
     _write_recording_files,
 )
-from service_seeker.core.models import CaseBrief
-from service_seeker.core.session_manager import ManagedSession
+from unhold.core.models import CaseBrief
+from unhold.core.session_manager import ManagedSession
 
 
 def test_stereo_call_recorder_and_wav_export(tmp_path) -> None:
@@ -72,7 +72,7 @@ def test_stereo_call_recorder_bursty_24khz_agent_chunks_never_overwrite() -> Non
 
 
 async def test_hold_classifier_uses_gemini_decisions_and_falls_back(monkeypatch) -> None:
-    from service_seeker.channels.voice import pipeline as pl
+    from unhold.channels.voice import pipeline as pl
 
     called: dict[str, object] = {}
 
@@ -118,7 +118,7 @@ async def test_hold_classifier_uses_gemini_decisions_and_falls_back(monkeypatch)
 
 
 def test_telstra_human_pickup_patterns_match_in_0ms() -> None:
-    from service_seeker.core.loop_detector import classify_hold_utterance_heuristic
+    from unhold.core.loop_detector import classify_hold_utterance_heuristic
 
     assert (
         classify_hold_utterance_heuristic(
@@ -138,7 +138,7 @@ def test_telstra_human_pickup_patterns_match_in_0ms() -> None:
 async def test_decisions_api_parses_verdicts_and_sends_context() -> None:
     import httpx
 
-    from service_seeker.channels.voice.pipeline import (
+    from unhold.channels.voice.pipeline import (
         classify_ambiguous_utterance_with_decisions_api,
     )
 
@@ -194,7 +194,7 @@ async def test_hold_classifier_gemini_timeout_triggers_openai_fallback_and_close
 
     import httpx
 
-    from service_seeker.channels.voice import pipeline as pl
+    from unhold.channels.voice import pipeline as pl
 
     def _timeout_handler(_request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("Gemini timeout")
@@ -244,8 +244,8 @@ async def test_run_max_hold_watchdog_fails_session_on_queue_exceeded() -> None:
 
     from pipecat.frames.frames import EndFrame
 
-    from service_seeker.channels.voice.pipeline import _run_max_hold_watchdog
-    from service_seeker.core.models import SessionState, utc_now
+    from unhold.channels.voice.pipeline import _run_max_hold_watchdog
+    from unhold.core.models import SessionState, utc_now
 
     brief = CaseBrief(
         target="+611300123456",
@@ -280,8 +280,8 @@ async def test_voice_output_gate_processor_drops_audio_in_queue_and_passes_in_co
     from pipecat.frames.frames import TTSAudioRawFrame
     from pipecat.processors.frame_processor import FrameDirection
 
-    from service_seeker.channels.voice.pipeline import _VoiceOutputGateProcessor
-    from service_seeker.core.models import SessionState
+    from unhold.channels.voice.pipeline import _VoiceOutputGateProcessor
+    from unhold.core.models import SessionState
 
     session = ManagedSession(
         CaseBrief(
@@ -316,7 +316,7 @@ def test_stereo_call_recorder_write_stereo_wav_matches_render_and_sets_0600_perm
 ) -> None:
     import stat
 
-    from service_seeker.channels.voice.pipeline import _write_recorder_files
+    from unhold.channels.voice.pipeline import _write_recorder_files
 
     recorder = _StereoCallRecorder(sample_rate=8000)
     remote_pcm = (np.arange(1200, dtype=np.int16) * 10).tobytes()

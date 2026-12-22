@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from service_seeker.channels.email.prompts import build_email_system_instructions
-from service_seeker.channels.sms_driver import SmsChannelDriver
-from service_seeker.channels.webchat.prompts import build_webchat_system_instructions
-from service_seeker.channels.webform.prompts import build_webform_system_instructions
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType
-from service_seeker.core.session_manager import ManagedSession
-from service_seeker.core.text_style import sanitize_written_text
+from unhold.channels.email.prompts import build_email_system_instructions
+from unhold.channels.sms_driver import SmsChannelDriver
+from unhold.channels.webchat.prompts import build_webchat_system_instructions
+from unhold.channels.webform.prompts import build_webform_system_instructions
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType
+from unhold.core.session_manager import ManagedSession
+from unhold.core.text_style import sanitize_written_text
 
 
 def test_sanitize_written_text_strips_ai_punctuation() -> None:

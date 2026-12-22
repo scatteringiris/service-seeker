@@ -12,16 +12,16 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.portal.driver import (
+from unhold.channels.portal.driver import (
     PortalChannelDriver,
     detect_login_wall,
     is_credential_or_otp_field,
     is_high_risk_mutating_action,
     try_saved_password_login,
 )
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import SessionManager
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import SessionManager
 
 
 def test_is_high_risk_mutating_action_guardrail() -> None:

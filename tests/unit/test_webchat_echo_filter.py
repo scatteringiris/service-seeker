@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.webchat.adapters import (
+from unhold.channels.webchat.adapters import (
     ChatSurface,
     attach_mutation_observer,
     click_quick_reply_in_surface,

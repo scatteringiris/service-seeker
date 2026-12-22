@@ -11,18 +11,18 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from service_seeker.channels.email.driver import EmailChannelDriver, _EmailRuntime
-from service_seeker.channels.email.transport import InboundEmail
-from service_seeker.channels.payment_guard import detect_payment_screen, extract_payment_urls
-from service_seeker.channels.sms_driver import SmsChannelDriver
-from service_seeker.channels.voice.conference import (
+from unhold.channels.email.driver import EmailChannelDriver, _EmailRuntime
+from unhold.channels.email.transport import InboundEmail
+from unhold.channels.payment_guard import detect_payment_screen, extract_payment_urls
+from unhold.channels.sms_driver import SmsChannelDriver
+from unhold.channels.voice.conference import (
     ConferenceBridgeWebSocket,
     OwnerConferenceState,
 )
-from service_seeker.channels.voice.inbound import create_inbound_voice_router
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.channels.voice.inbound import create_inbound_voice_router
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _FakeWS:
@@ -177,7 +177,7 @@ def test_private_payment_conference_whisper_twiml() -> None:
     settings = Settings(
         _env_file=None,
         allow_unauthenticated_webhooks=True,
-        public_base_url="https://example.com/service-seeker",
+        public_base_url="https://example.com/unhold",
     )
     mgr = SessionManager()
     brief = CaseBrief(

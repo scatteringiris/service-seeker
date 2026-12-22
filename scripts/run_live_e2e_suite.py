@@ -1,4 +1,4 @@
-"""Live-API End-to-End Smoke Suite for Service Seeker.
+"""Live-API End-to-End Smoke Suite for Unhold.
 
 Runs safe, non-intrusive checks against real configured services (never contacts real
 businesses):
@@ -25,9 +25,9 @@ from typing import Any
 import httpx
 from openai import AsyncOpenAI
 
-from service_seeker.channels.email.transport import GmailSmtpImapTransport
-from service_seeker.config import get_settings
-from service_seeker.core.calendar import GoogleCalendarClient
+from unhold.channels.email.transport import GmailSmtpImapTransport
+from unhold.config import get_settings
+from unhold.core.calendar import GoogleCalendarClient
 
 
 @dataclass
@@ -107,7 +107,7 @@ async def _check_live_voice_sim() -> str:
         sys.path.insert(0, scripts_dir)
     from run_realtime_sim_scenarios import build_scenarios
 
-    from service_seeker.testing.realtime_rep_sim import run_simulated_call
+    from unhold.testing.realtime_rep_sim import run_simulated_call
 
     scenarios = build_scenarios()
     sc = scenarios["live_refresh"]
@@ -169,7 +169,7 @@ async def main_async(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Service Seeker live-API E2E smoke suite.")
+    parser = argparse.ArgumentParser(description="Run Unhold live-API E2E smoke suite.")
     parser.add_argument(
         "--quick",
         action="store_true",

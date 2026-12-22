@@ -7,16 +7,16 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.channels.voice.caller_verify import (
+from unhold.channels.base import ChannelDriver
+from unhold.channels.voice.caller_verify import (
     KnownCallersStore,
     verify_caller_and_get_task_context,
 )
-from service_seeker.channels.voice.inbound import build_safe_active_tasks_summary
-from service_seeker.config import Settings
-from service_seeker.core.case_store import CaseEvent, CaseStatus, CaseStore
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.channels.voice.inbound import build_safe_active_tasks_summary
+from unhold.config import Settings
+from unhold.core.case_store import CaseEvent, CaseStatus, CaseStore
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _StubVoiceDriver(ChannelDriver):

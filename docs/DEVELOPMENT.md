@@ -3,9 +3,9 @@
 ## 1. Repository Layout
 
 ```text
-src/service_seeker/
+src/unhold/
 ├── app.py                     # FastAPI + Streamable HTTP MCP + CLI entrypoint (http / stdio / sip-bridge)
-├── config.py                  # Pydantic Settings (loaded from .env or SERVICE_SEEKER_ENV_FILE)
+├── config.py                  # Pydantic Settings (loaded from .env or UNHOLD_ENV_FILE)
 ├── mcp/server.py              # FastMCP tool definitions (sessions, scheduler, mailbox, cases, missions, calendar)
 ├── core/
 │   ├── models.py              # ChannelType, SessionState, CaseBrief, SessionStatus, TranscriptTurn
@@ -41,7 +41,7 @@ src/service_seeker/
 
 ---
 
-## 2. How to Extend `service-seeker`
+## 2. How to Extend `unhold`
 
 ### Adding a New Channel
 1. Add a value to `ChannelType` in `core/models.py` and target validation in `core/safety.py`.
@@ -70,13 +70,13 @@ uv run pytest -q
 
 ### Tier 1 — Fast \$0 Unit & Integration Tests (Default, CI-Friendly)
 - **Unit tests (`tests/unit/`):** Cover safety/attachments (`test_attachments.py`), hold gate (`test_voice_hardening.py`), outbound voice FIFO queuing (`test_voice_queue.py`), portal 2FA & SMS webhooks (`test_sms_otp_handoff.py`), inbound receptionist (`test_inbound_receptionist.py`), 3-tier caller verification (`test_caller_verify.py`), 3-way conference mixer & routes (`test_owner_conference.py`), `CaseStore` (`test_case_store.py`), MCP OAuth 2.1 (`test_mcp_oauth.py`), Missions & SMS (`test_mission_and_webform.py`), Google Calendar (`test_calendar.py`), MailboxMonitor FYI forwards (`test_mailbox_monitor.py`), and hardening regressions (`test_review_fixes_batch.py`).
-- **Full-Stack Hermetic E2E (`tests/e2e/`):** Boots the real FastAPI `create_app()` + `lifespan` under a realistic `<tmp>/service-seeker/` data directory (catching real startup/shutdown, restart-recovery, and path-safety bugs in ~8 seconds at **\$0 API cost** in CI):
+- **Full-Stack Hermetic E2E (`tests/e2e/`):** Boots the real FastAPI `create_app()` + `lifespan` under a realistic `<tmp>/unhold/` data directory (catching real startup/shutdown, restart-recovery, and path-safety bugs in ~8 seconds at **\$0 API cost** in CI):
   - `test_daemon_lifecycle_e2e.py`: `MailboxMonitor`, `SessionScheduler`, and `MissionRunner` lifespan startup/shutdown and post-restart observer/escalation recovery.
-  - `test_email_case_attachment_mcp_e2e.py`: Owner forward-and-hold → `CaseStore` + `service-seeker/case_attachments` PDF → authenticated HTTP `/mcp` → outbound email with attachment.
+  - `test_email_case_attachment_mcp_e2e.py`: Owner forward-and-hold → `CaseStore` + `unhold/case_attachments` PDF → authenticated HTTP `/mcp` → outbound email with attachment.
   - `test_scheduler_and_voice_queue_e2e.py`: Voice FIFO serialization, parallel email execution, inbound-voice non-blocking, and `only_if_no_case_reply` (`owner_note` vs forwarded provider FYI).
   - `test_mission_and_sms_webhook_e2e.py`: Signed `/twilio/sms` webhook → `parallel_quotes` Mission → vendor quote → owner `GO` → provider confirmation → `COMPLETED` + sibling cancellation.
   - `test_oauth_and_mcp_http_e2e.py`: Full OAuth 2.1 discovery, DCR, PKCE S256 authorize/token exchange, authenticated `/mcp` JSON-RPC tool calls, and refresh rotation.
-  - `test_webform_portal_playwright_e2e.py`: Real headless Playwright Chromium filling a local form, uploading a held Case PDF from `service-seeker/case_attachments/`, and verifying submission.
+  - `test_webform_portal_playwright_e2e.py`: Real headless Playwright Chromium filling a local form, uploading a held Case PDF from `unhold/case_attachments/`, and verifying submission.
   - `test_voice_sip_pipeline_e2e.py`: Real UDP loopback SIP/RTP → `VoiceChannelDriver` → `SipCallSession` → `InProcessMediaWebSocket` → Pipecat (`FastAPIWebsocketTransport`, `_OutputJitterBufferProcessor`, `_StereoCallRecorder`), verifying `180 Ringing` pre-warm, CRLF NAT keepalive, remote `SIP BYE` + stereo WAV, and RTP-loss `OPTIONS` → `481` teardown.
 - **Multi-channel Case E2E (`tests/integration/test_case_e2e.py`):** Exercises `CaseStore` persistence across 3 simulated server restarts, cross-company guards, self-verification/injection blocking, alias callbacks, signed `/twilio/sms`, and conditional follow-ups in ~2 seconds at **\$0 API cost**.
 - **Webchat Chromium E2E (`tests/integration/test_webchat_e2e.py`):** Runs real headless Chromium against `testing/webchat_sim.py` (no external sites or API keys needed).
@@ -102,6 +102,6 @@ When writing custom synthetic voice harnesses against OpenAI Realtime (`audio/pc
 ## 4. Production Deployment Notes
 
 - **Docker Compose on a VPS (Recommended for most users):** `Dockerfile`, `docker-compose.yml`, and `deploy/Caddyfile` run everything in a non-root container (`shm_size: 512m`, `cap_drop: [ALL]`) with persistent `/data` volume, path-allowlisted Caddy HTTPS (`--profile caddy`), and an optional host-networked `--profile sip` bridge for commercial SIP trunks (or standalone on a home Pi/NAS for residential ISP SIP).
-- **Local HTTP daemon + VPS reverse proxy:** Running `python -m service_seeker.app --transport http` locally behind a persistent SSH reverse tunnel (`-R 127.0.0.1:8766:127.0.0.1:8765`) lets a public VPS Apache/Nginx proxy route `/mcp`, `/.well-known/oauth-*`, `/oauth/*`, `/twilio/*`, and `/sip-bridge/*` straight to your home machine without opening router ports. Ensure WebSocket proxy rules for `/twilio/voice-ws/(.*)` and `/twilio/owner-leg-ws/(.*)` preserve the captured `$1` session ID in both `RewriteRule` and `ProxyPassMatch`.
+- **Local HTTP daemon + VPS reverse proxy:** Running `python -m unhold.app --transport http` locally behind a persistent SSH reverse tunnel (`-R 127.0.0.1:8766:127.0.0.1:8765`) lets a public VPS Apache/Nginx proxy route `/mcp`, `/.well-known/oauth-*`, `/oauth/*`, `/twilio/*`, and `/sip-bridge/*` straight to your home machine without opening router ports. Ensure WebSocket proxy rules for `/twilio/voice-ws/(.*)` and `/twilio/owner-leg-ws/(.*)` preserve the captured `$1` session ID in both `RewriteRule` and `ProxyPassMatch`.
 - **Graceful restart note:** When an MCP client holds an idle HTTP keep-alive connection, Uvicorn waits for connections to close on `SIGTERM` before exiting.
 - **Code & Privacy Hygiene:** Never commit personal details, credentials, or hardcoded assistant persona names. Keep all tests using synthetic placeholders (`Alex Taylor`, `Sam Taylor`, `Harbour Motor Insurance`, `example.com`, `+61290001111`).

@@ -1,10 +1,10 @@
 """Unit tests for voice system prompt generation and spoken digit formatting."""
 
-from service_seeker.channels.voice.prompts import (
+from unhold.channels.voice.prompts import (
     build_voice_system_instructions,
     format_spoken_digits,
 )
-from service_seeker.core.models import CaseBrief
+from unhold.core.models import CaseBrief
 
 
 class TestFormatSpokenDigits:

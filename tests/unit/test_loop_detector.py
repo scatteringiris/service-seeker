@@ -2,7 +2,7 @@
 
 import pytest
 
-from service_seeker.core.loop_detector import (
+from unhold.core.loop_detector import (
     TfidfLoopDetector,
     classify_hold_utterance_heuristic,
 )

@@ -14,11 +14,11 @@ from typing import Any
 import pytest
 import uvicorn
 
-from service_seeker.channels.webchat.driver import WebchatChannelDriver
-from service_seeker.config import Settings
-from service_seeker.core.models import TERMINAL_STATES, CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import SessionManager
-from service_seeker.testing.webchat_sim import create_webchat_sim_app
+from unhold.channels.webchat.driver import WebchatChannelDriver
+from unhold.config import Settings
+from unhold.core.models import TERMINAL_STATES, CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import SessionManager
+from unhold.testing.webchat_sim import create_webchat_sim_app
 
 
 def _find_free_port() -> int:

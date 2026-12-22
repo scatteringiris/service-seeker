@@ -2,18 +2,18 @@
 
 import pytest
 
-from service_seeker.channels.webchat.adapters import KNOWN_WIDGET_ADAPTERS
-from service_seeker.channels.webchat.prompts import (
+from unhold.channels.webchat.adapters import KNOWN_WIDGET_ADAPTERS
+from unhold.channels.webchat.prompts import (
     WEBCHAT_TOOLS,
     build_webchat_system_instructions,
 )
-from service_seeker.core.loop_detector import (
+from unhold.core.loop_detector import (
     TfidfLoopDetector,
     classify_hold_utterance_heuristic,
     is_inactivity_prompt,
 )
-from service_seeker.core.models import CaseBrief, ChannelType
-from service_seeker.core.safety import SafetyError, validate_https_url, validate_target
+from unhold.core.models import CaseBrief, ChannelType
+from unhold.core.safety import SafetyError, validate_https_url, validate_target
 
 
 def test_validate_https_url_local_http_flag() -> None:
@@ -128,7 +128,7 @@ def test_known_widget_adapters_include_major_enterprise_platforms() -> None:
 
 
 def test_profile_enrichment_scopes_per_company_and_ignores_placeholders(tmp_path) -> None:
-    from service_seeker.core.profile import enrich_brief_from_profile
+    from unhold.core.profile import enrich_brief_from_profile
 
     profile_file = tmp_path / "profile.yaml"
     profile_file.write_text(
@@ -176,7 +176,7 @@ accounts:
 
 
 def test_profile_enrichment_rejects_short_generic_company_substring_leak(tmp_path) -> None:
-    from service_seeker.core.profile import enrich_brief_from_profile
+    from unhold.core.profile import enrich_brief_from_profile
 
     profile_file = tmp_path / "profile.yaml"
     profile_file.write_text(
@@ -217,10 +217,10 @@ async def test_webchat_live_instruction_uses_developer_role_and_sanitizes_remote
     from types import SimpleNamespace
     from typing import Any
 
-    from service_seeker.channels.webchat.adapters import ChatSurface
-    from service_seeker.channels.webchat.driver import WebchatChannelDriver, _WebchatRuntime
-    from service_seeker.config import Settings
-    from service_seeker.core.session_manager import ManagedSession
+    from unhold.channels.webchat.adapters import ChatSurface
+    from unhold.channels.webchat.driver import WebchatChannelDriver, _WebchatRuntime
+    from unhold.config import Settings
+    from unhold.core.session_manager import ManagedSession
 
     class _NoopLLM:
         def __init__(self) -> None:
@@ -276,7 +276,7 @@ async def test_webchat_live_instruction_uses_developer_role_and_sanitizes_remote
 
 
 def test_trim_messages_and_parse_user_facts() -> None:
-    from service_seeker.channels.webchat.driver import (
+    from unhold.channels.webchat.driver import (
         _parse_user_facts_instruction,
         _trim_messages,
     )
@@ -309,10 +309,10 @@ async def test_invoke_llm_turn_retries_transient_error_and_survives_failure(monk
     from types import SimpleNamespace
     from typing import Any
 
-    from service_seeker.channels.webchat.adapters import ChatSurface
-    from service_seeker.channels.webchat.driver import WebchatChannelDriver, _WebchatRuntime
-    from service_seeker.config import Settings
-    from service_seeker.core.session_manager import ManagedSession
+    from unhold.channels.webchat.adapters import ChatSurface
+    from unhold.channels.webchat.driver import WebchatChannelDriver, _WebchatRuntime
+    from unhold.config import Settings
+    from unhold.core.session_manager import ManagedSession
 
     orig_sleep = asyncio.sleep
 
@@ -374,14 +374,14 @@ async def test_invoke_llm_turn_retries_transient_error_and_survives_failure(monk
 async def test_concurrent_user_data_dir_guard(tmp_path) -> None:
     import asyncio
 
-    from service_seeker.channels.webchat.driver import (
+    from unhold.channels.webchat.driver import (
         _ACTIVE_USER_DATA_DIRS,
         WebchatChannelDriver,
         _WebchatRuntime,
     )
-    from service_seeker.config import Settings
-    from service_seeker.core.models import SessionState
-    from service_seeker.core.session_manager import ManagedSession
+    from unhold.config import Settings
+    from unhold.core.models import SessionState
+    from unhold.core.session_manager import ManagedSession
 
     profile_dir = tmp_path / "chrome-profile"
     profile_dir.mkdir()

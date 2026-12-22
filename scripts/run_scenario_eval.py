@@ -1,7 +1,7 @@
-"""Offline 11-scenario multi-channel real-LLM evaluation suite for Service Seeker.
+"""Offline 11-scenario multi-channel real-LLM evaluation suite for Unhold.
 
 Runs zero real phone calls, zero real emails, and zero external websites.
-Uses real production prompts, real ~/.config/service-seeker/profile.yaml enrichment,
+Uses real production prompts, real ~/.config/unhold/profile.yaml enrichment,
 and real OpenAI models (gpt-5.4-mini) against simulated customer service reps, then
 scores every transcript with hard assertions + an LLM-as-judge rubric.
 """
@@ -20,15 +20,15 @@ from typing import Any
 import uvicorn
 from openai import AsyncOpenAI
 
-from service_seeker.channels.email.driver import EmailChannelDriver
-from service_seeker.channels.email.transport import InboundEmail, normalize_subject
-from service_seeker.channels.voice.prompts import build_voice_system_instructions
-from service_seeker.channels.webchat.driver import WebchatChannelDriver
-from service_seeker.config import Settings, get_settings
-from service_seeker.core.models import TERMINAL_STATES, CaseBrief, ChannelType, SessionState
-from service_seeker.core.profile import enrich_brief_from_profile
-from service_seeker.core.session_manager import SessionManager
-from service_seeker.testing.webchat_sim import create_webchat_sim_app
+from unhold.channels.email.driver import EmailChannelDriver
+from unhold.channels.email.transport import InboundEmail, normalize_subject
+from unhold.channels.voice.prompts import build_voice_system_instructions
+from unhold.channels.webchat.driver import WebchatChannelDriver
+from unhold.config import Settings, get_settings
+from unhold.core.models import TERMINAL_STATES, CaseBrief, ChannelType, SessionState
+from unhold.core.profile import enrich_brief_from_profile
+from unhold.core.session_manager import SessionManager
+from unhold.testing.webchat_sim import create_webchat_sim_app
 
 
 @dataclass

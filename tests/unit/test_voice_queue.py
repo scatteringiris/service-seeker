@@ -10,18 +10,18 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.channels.voice.driver import VoiceChannelDriver
-from service_seeker.config import Settings
-from service_seeker.core.models import (
+from unhold.channels.base import ChannelDriver
+from unhold.channels.voice.driver import VoiceChannelDriver
+from unhold.config import Settings
+from unhold.core.models import (
     TERMINAL_STATES,
     CaseBrief,
     ChannelType,
     SessionState,
     utc_now,
 )
-from service_seeker.core.scheduler import SessionScheduler
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.core.scheduler import SessionScheduler
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class FakeSipCall:
@@ -437,7 +437,7 @@ async def test_scheduler_plus_adhoc_voice_plus_parallel_email_no_collision(
 async def test_mcp_start_service_session_surfaces_queued_metadata(tmp_path: Path) -> None:
     import json
 
-    from service_seeker.mcp.server import create_mcp_server
+    from unhold.mcp.server import create_mcp_server
 
     settings = _make_settings(tmp_path)
     tracker = _new_tracker()

@@ -5,25 +5,25 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from service_seeker.app import create_app
-from service_seeker.config import Settings
-from service_seeker.core.attachments import (
+from unhold.app import create_app
+from unhold.config import Settings
+from unhold.core.attachments import (
     AttachmentTokenStore,
     fence_untrusted_attachment_text,
     list_safe_case_attachments,
     resolve_safe_case_attachment,
 )
-from service_seeker.core.safety import SafetyError
+from unhold.core.safety import SafetyError
 
 
 def test_resolve_safe_case_attachment_blocks_traversal_and_sensitive_files(tmp_path) -> None:
-    root = tmp_path / "service-seeker" / "case_attachments"
+    root = tmp_path / "unhold" / "case_attachments"
     portal_dir = root / "portal"
     portal_dir.mkdir(parents=True)
     pdf = portal_dir / "sess123_receipt.pdf"
     pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
 
-    secret = tmp_path / "service-seeker" / "cases.json"
+    secret = tmp_path / "unhold" / "cases.json"
     secret.write_text("{}")
 
     # Valid lookups: full path, relative path, and basename
@@ -41,7 +41,7 @@ def test_resolve_safe_case_attachment_blocks_traversal_and_sensitive_files(tmp_p
 
 
 def test_list_case_attachments_filters_by_session_and_case(tmp_path) -> None:
-    root = tmp_path / "service-seeker" / "case_attachments"
+    root = tmp_path / "unhold" / "case_attachments"
     (root / "portal").mkdir(parents=True)
     (root / "case_abc").mkdir(parents=True)
     (root / "portal" / "sess1_amnesty.pdf").write_bytes(b"%PDF-1.4")
@@ -58,7 +58,7 @@ def test_list_case_attachments_filters_by_session_and_case(tmp_path) -> None:
 
 
 def test_attachment_download_http_endpoint_enforces_token_and_filename(tmp_path) -> None:
-    data_dir = tmp_path / "service-seeker"
+    data_dir = tmp_path / "unhold"
     att_dir = data_dir / "case_attachments" / "portal"
     att_dir.mkdir(parents=True)
     pdf = att_dir / "abc_tax.pdf"
@@ -69,7 +69,7 @@ def test_attachment_download_http_endpoint_enforces_token_and_filename(tmp_path)
         allow_unauthenticated_http=True,
         allow_unauthenticated_webhooks=True,
         case_attachments_dir=str(data_dir / "case_attachments"),
-        public_base_url="https://example.com/service-seeker",
+        public_base_url="https://example.com/unhold",
         cases_state_file=str(data_dir / "cases.json"),
         scheduler_state_file=str(data_dir / "sched.json"),
         missions_state_file=str(data_dir / "missions.json"),
@@ -95,7 +95,7 @@ def test_attachment_download_http_endpoint_enforces_token_and_filename(tmp_path)
 
 
 def test_stateless_hmac_attachment_token_works_across_processes(tmp_path) -> None:
-    att_root = tmp_path / "service-seeker" / "case_attachments"
+    att_root = tmp_path / "unhold" / "case_attachments"
     case_dir = att_root / "case_99"
     case_dir.mkdir(parents=True)
     pdf = case_dir / "receipt.pdf"

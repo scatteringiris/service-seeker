@@ -1,6 +1,6 @@
 # Security Model & Invariants
 
-`service-seeker` interacts with untrusted external callers, texters, email senders, and websites while holding scoped access to the owner's profile and local files. The invariants below must be preserved in any future changes.
+`unhold` interacts with untrusted external callers, texters, email senders, and websites while holding scoped access to the owner's profile and local files. The invariants below must be preserved in any future changes.
 
 ---
 
@@ -64,7 +64,7 @@ Implemented in `core/safety.py` and re-enforced inside `channels/email/transport
 
 - **User-only allowlist:** LLMs can only attach files explicitly passed in `CaseBrief.attachments` or `send_session_instruction(..., attachments=[...])`.
 - **Defense-in-depth re-validation:** `GmailSmtpImapTransport._send_sync` re-runs `validate_attachment_paths()` and enforces a base64-aware cap (**13 MB raw / 18 MB base64-encoded**, max 5 files).
-- **Deny-list:** Blocks system paths (`/etc/`, `/proc/`, `/sys/`, `/dev/`, `/root/`, `/var/`, `/run/secrets/`), sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.git`, `.mozilla`, `.gcloud`, `recordings`, `service-seeker`), sensitive filenames (`.env*`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.bashrc`, `.bash_profile`, `.zshrc`, `.profile`, `.gitconfig`, `.git-credentials`, shell/python histories, `profile.yaml`, `cases.json`, `missions.json`, `known_callers.json`, `email_sessions.json`, `mailbox_state.json`, `scheduled_sessions.json`, `oauth_state.json`, `gcal_token.json`, `client_secret*.json`, `*.apps.googleusercontent.com.json`, SSH/TLS keys), plus configured `profile_path`, `recordings_dir`, and `gcal_token_file`.
+- **Deny-list:** Blocks system paths (`/etc/`, `/proc/`, `/sys/`, `/dev/`, `/root/`, `/var/`, `/run/secrets/`), sensitive directories (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.git`, `.mozilla`, `.gcloud`, `recordings`, `unhold`), sensitive filenames (`.env*`, `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.bashrc`, `.bash_profile`, `.zshrc`, `.profile`, `.gitconfig`, `.git-credentials`, shell/python histories, `profile.yaml`, `cases.json`, `missions.json`, `known_callers.json`, `email_sessions.json`, `mailbox_state.json`, `scheduled_sessions.json`, `oauth_state.json`, `gcal_token.json`, `client_secret*.json`, `*.apps.googleusercontent.com.json`, SSH/TLS keys), plus configured `profile_path`, `recordings_dir`, and `gcal_token_file`.
 - Set `ATTACHMENT_ALLOWED_DIRS` in `.env` (e.g. `["~/inbox","~/Downloads","~/Documents"]`) to confine attachments to specific directories.
 
 ---
@@ -96,4 +96,4 @@ Implemented in `core/safety.py` and re-enforced inside `channels/email/transport
 ## 7. Dialing & Repo Privacy Guardrails
 
 - Emergency shortcodes/numbers (`000`, `911`, `112`, `999`, `106`) and premium-rate prefixes (`+61190`, `+1900`, etc.) are hard-blocked.
-- **Zero personal data in tracked repo files & commit metadata:** Never commit real names, phone numbers, email addresses, home addresses, account/claim numbers, or hardcoded assistant persona names anywhere in tracked `src/`, `tests/`, `scripts/`, or `docs/`. `scripts/check_secrets_and_pii.py --ci` enforces both tracked-file scanning and noreply git commit author/committer emails in pre-commit and GitHub Actions CI. Always drive persona and contact details from `.env` and out-of-repo `~/.config/service-seeker/profile.yaml` (`chmod 600`).
+- **Zero personal data in tracked repo files & commit metadata:** Never commit real names, phone numbers, email addresses, home addresses, account/claim numbers, or hardcoded assistant persona names anywhere in tracked `src/`, `tests/`, `scripts/`, or `docs/`. `scripts/check_secrets_and_pii.py --ci` enforces both tracked-file scanning and noreply git commit author/committer emails in pre-commit and GitHub Actions CI. Always drive persona and contact details from `.env` and out-of-repo `~/.config/unhold/profile.yaml` (`chmod 600`).

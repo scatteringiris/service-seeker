@@ -10,22 +10,22 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.channels.email.driver import (
+from unhold.channels.base import ChannelDriver
+from unhold.channels.email.driver import (
     EmailChannelDriver,
     _EmailRuntime,
     compute_adaptive_poll_interval,
 )
-from service_seeker.channels.email.mailbox_monitor import (
+from unhold.channels.email.mailbox_monitor import (
     MailboxMonitor,
     classify_inbox_noise,
     is_verified_owner_email,
 )
-from service_seeker.channels.email.transport import InboundEmail
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.notifier import UserNotifier
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.channels.email.transport import InboundEmail
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.notifier import UserNotifier
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _FakeTransport:
@@ -68,9 +68,7 @@ class _FakeTransport:
     ) -> list[InboundEmail]:
         return list(self.inbox[-limit:])
 
-    async def archive_messages(
-        self, uids: list[str], *, label: str = "ServiceSeeker/Archived"
-    ) -> int:
+    async def archive_messages(self, uids: list[str], *, label: str = "Unhold/Archived") -> int:
         self.archived.append((list(uids), label))
         return len(uids)
 
@@ -278,7 +276,7 @@ def test_compute_adaptive_poll_interval() -> None:
 async def test_owner_forward_creates_new_case_saves_attachments_and_never_starts_session(
     tmp_path: Path,
 ) -> None:
-    from service_seeker.core.case_store import CaseStatus
+    from unhold.core.case_store import CaseStatus
 
     settings = _make_settings(tmp_path)
     transport = _FakeTransport(
@@ -368,7 +366,7 @@ async def test_owner_forward_creates_new_case_saves_attachments_and_never_starts
     assert f"Saved to new case {case.case_id}" in reply_body
     assert "invoice.pdf" in reply_body
     assert "No outbound contact was initiated." in reply_body
-    assert (["10"], "ServiceSeeker/Handled") in transport.archived
+    assert (["10"], "Unhold/Handled") in transport.archived
 
 
 @pytest.mark.asyncio
@@ -534,9 +532,9 @@ async def test_mailbox_monitor_cc_reply_spoof_and_noise_housekeeping(tmp_path: P
     assert res["spoofed_rejected"] == 1
     assert res["archived_noise"] == 1
     assert len(res["attention_items"]) == 2  # spoofed + security alert
-    assert any("[Service] Inbox Needs Attention" in s["subject"] for s in transport.sent)
-    assert (["33"], "ServiceSeeker/Archived") in transport.archived
-    assert (["32", "34"], "ServiceSeeker/Notified") in transport.archived
+    assert any("[Unhold] Inbox Needs Attention" in s["subject"] for s in transport.sent)
+    assert (["33"], "Unhold/Archived") in transport.archived
+    assert (["32", "34"], "Unhold/Notified") in transport.archived
     # SolarEdge CC email (#31) was NOT archived because the session is still active
     all_archived_uids = [u for uids, _ in transport.archived for u in uids]
     assert "31" not in all_archived_uids
@@ -546,7 +544,7 @@ async def test_mailbox_monitor_cc_reply_spoof_and_noise_housekeeping(tmp_path: P
 async def test_owner_forward_bare_forward_cannot_close_case_and_falls_back_without_llm(
     tmp_path: Path,
 ) -> None:
-    from service_seeker.core.case_store import CaseStatus, CaseStore
+    from unhold.core.case_store import CaseStatus, CaseStore
 
     settings = _make_settings(tmp_path)
     case_store = CaseStore(tmp_path / "cases.json")
@@ -666,7 +664,7 @@ async def test_owner_forward_bare_forward_cannot_close_case_and_falls_back_witho
 async def test_owner_forward_fyi_logs_to_matching_case_without_starting_session(
     tmp_path: Path,
 ) -> None:
-    from service_seeker.core.case_store import CaseStatus, CaseStore
+    from unhold.core.case_store import CaseStatus, CaseStore
 
     settings = _make_settings(tmp_path)
     case_store = CaseStore(tmp_path / "cases.json")
@@ -761,14 +759,14 @@ async def test_owner_forward_fyi_logs_to_matching_case_without_starting_session(
         for ev in updated.timeline
     )
     assert f"Logged to case {vero_case.case_id}" in transport.sent[-1]["body"]
-    assert (["50"], "ServiceSeeker/Handled") in transport.archived
+    assert (["50"], "Unhold/Handled") in transport.archived
 
 
 @pytest.mark.asyncio
 async def test_owner_forward_fyi_fallback_matches_by_reference_and_resolves(
     tmp_path: Path,
 ) -> None:
-    from service_seeker.core.case_store import CaseStatus, CaseStore
+    from unhold.core.case_store import CaseStatus, CaseStore
 
     settings = _make_settings(tmp_path)
     case_store = CaseStore(tmp_path / "cases.json")
@@ -844,7 +842,7 @@ async def test_owner_forward_fyi_fallback_matches_by_reference_and_resolves(
 
 @pytest.mark.asyncio
 async def test_owner_forward_fyi_unmatched_case_replies_cleanly(tmp_path: Path) -> None:
-    from service_seeker.core.case_store import CaseStore
+    from unhold.core.case_store import CaseStore
 
     settings = _make_settings(tmp_path)
     case_store = CaseStore(tmp_path / "cases.json")
@@ -908,7 +906,7 @@ async def test_owner_forward_fyi_unmatched_case_replies_cleanly(tmp_path: Path) 
     assert res["owner_forwards_logged"][0]["company_name"] == "Unknown Co"
     assert "Saved to new case" in transport.sent[-1]["body"]
     assert "Held for your assistant" in transport.sent[-1]["body"]
-    assert (["52"], "ServiceSeeker/Handled") in transport.archived
+    assert (["52"], "Unhold/Handled") in transport.archived
 
 
 @pytest.mark.asyncio
@@ -977,7 +975,7 @@ async def test_owner_reply_all_with_assistant_in_to_and_vendor_in_cc_does_not_do
 async def test_fastapi_lifespan_starts_and_stops_mailbox_monitor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from service_seeker.app import create_app
+    from unhold.app import create_app
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     settings = Settings(
@@ -1196,12 +1194,12 @@ async def test_active_session_bare_forward_and_vendor_domain_reply_all_log_only(
     assert transport.sent == []
 
 
-def test_case_attachments_allowed_under_service_seeker_dir_while_secrets_blocked(
+def test_case_attachments_allowed_under_unhold_dir_while_secrets_blocked(
     tmp_path: Path,
 ) -> None:
-    from service_seeker.core.safety import SafetyError, validate_attachment_paths
+    from unhold.core.safety import SafetyError, validate_attachment_paths
 
-    ss_dir = tmp_path / "service-seeker"
+    ss_dir = tmp_path / "unhold"
     case_att_dir = ss_dir / "case_attachments"
     case_dir = case_att_dir / "case_abc123"
     case_dir.mkdir(parents=True)
@@ -1210,14 +1208,14 @@ def test_case_attachments_allowed_under_service_seeker_dir_while_secrets_blocked
     secret_env = ss_dir / "cases.json"
     secret_env.write_text("{}", encoding="utf-8")
 
-    # Held case attachment inside .../service-seeker/case_attachments/ succeeds
+    # Held case attachment inside .../unhold/case_attachments/ succeeds
     validated = validate_attachment_paths(
         [str(invoice)],
         case_attachments_dir=str(case_att_dir),
     )
     assert validated == [str(invoice.resolve())]
 
-    # Sensitive files inside .../service-seeker/ remain blocked
+    # Sensitive files inside .../unhold/ remain blocked
     with pytest.raises(SafetyError):
         validate_attachment_paths(
             [str(secret_env)],
@@ -1226,8 +1224,8 @@ def test_case_attachments_allowed_under_service_seeker_dir_while_secrets_blocked
 
 
 def test_email_prompt_skips_reintroduction_on_prior_contact(tmp_path: Path) -> None:
-    from service_seeker.channels.email.prompts import build_email_system_instructions
-    from service_seeker.core.case_store import CaseEvent, CaseStore
+    from unhold.channels.email.prompts import build_email_system_instructions
+    from unhold.core.case_store import CaseEvent, CaseStore
 
     store = CaseStore(tmp_path / "cases.json")
     # Held case with only an owner-forwarded email (NO outbound assistant contact yet)

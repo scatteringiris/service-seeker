@@ -27,20 +27,20 @@ from run_voice_edge_replays import (
     build_fixture_wav,
 )
 
-from service_seeker.channels.voice.pipeline import run_voice_pipeline
-from service_seeker.channels.voice.sip_bridge import InProcessWebSocketPair
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession
+from unhold.channels.voice.pipeline import run_voice_pipeline
+from unhold.channels.voice.sip_bridge import InProcessWebSocketPair
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession
 
 TELSTRA_WAV = Path(
-    "/home/antigravity/inbox/service-seeker-recordings/2026-11-23_110619_telstra_a0d74ccbf7de.wav"
+    "/home/antigravity/inbox/unhold-recordings/2026-11-23_110619_telstra_a0d74ccbf7de.wav"
 )
 OPTUS_WAV = Path(
-    "/home/antigravity/inbox/service-seeker-recordings/2026-11-19_160921_optus_fedca1163b2e.wav"
+    "/home/antigravity/inbox/unhold-recordings/2026-11-19_160921_optus_fedca1163b2e.wav"
 )
 VODAFONE_WAV = Path(
-    "/home/antigravity/inbox/service-seeker-recordings/2026-11-19_162925_vodafone_b23602ede989.wav"
+    "/home/antigravity/inbox/unhold-recordings/2026-11-19_162925_vodafone_b23602ede989.wav"
 )
 
 _FORBIDDEN_META_RE = re.compile(

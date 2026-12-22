@@ -13,9 +13,9 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from service_seeker.config import Settings
-from service_seeker.core.calendar import CalendarNotConfiguredError, GoogleCalendarClient
-from service_seeker.core.safety import SafetyError, validate_attachment_paths
+from unhold.config import Settings
+from unhold.core.calendar import CalendarNotConfiguredError, GoogleCalendarClient
+from unhold.core.safety import SafetyError, validate_attachment_paths
 
 
 def _write_token_file(path: Path, *, expired: bool = False) -> None:

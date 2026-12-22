@@ -11,12 +11,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from service_seeker.channels.sms_driver import SmsChannelDriver
-from service_seeker.channels.sms_webhook import _STOP_OPTOUT_RE
-from service_seeker.config import Settings
-from service_seeker.core.calendar import GoogleCalendarClient
-from service_seeker.core.llm_compat import _convert_messages_to_responses_input
-from service_seeker.core.mission import (
+from unhold.channels.sms_driver import SmsChannelDriver
+from unhold.channels.sms_webhook import _STOP_OPTOUT_RE
+from unhold.config import Settings
+from unhold.core.calendar import GoogleCalendarClient
+from unhold.core.llm_compat import _convert_messages_to_responses_input
+from unhold.core.mission import (
     CandidateStatus,
     Mission,
     MissionCandidate,
@@ -24,11 +24,11 @@ from service_seeker.core.mission import (
     MissionStatus,
     MissionStore,
 )
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.oauth import OAuthStateStore, _client_ip
-from service_seeker.core.safety import SafetyError, validate_attachment_paths
-from service_seeker.core.scheduler import SessionScheduler
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.oauth import OAuthStateStore, _client_ip
+from unhold.core.safety import SafetyError, validate_attachment_paths
+from unhold.core.scheduler import SessionScheduler
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 @pytest.mark.asyncio

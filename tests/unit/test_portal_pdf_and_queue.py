@@ -10,15 +10,15 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.portal.driver import PortalChannelDriver, _PortalRuntime
-from service_seeker.channels.webchat.driver import acquire_browser_profile
-from service_seeker.config import Settings
-from service_seeker.core.case_store import CaseStore
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.notifier import UserNotifier
-from service_seeker.core.scheduler import SessionScheduler
-from service_seeker.core.session_manager import ManagedSession, SessionManager
-from service_seeker.mcp.server import _SERVER_INSTRUCTIONS
+from unhold.channels.portal.driver import PortalChannelDriver, _PortalRuntime
+from unhold.channels.webchat.driver import acquire_browser_profile
+from unhold.config import Settings
+from unhold.core.case_store import CaseStore
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.notifier import UserNotifier
+from unhold.core.scheduler import SessionScheduler
+from unhold.core.session_manager import ManagedSession, SessionManager
+from unhold.mcp.server import _SERVER_INSTRUCTIONS
 
 
 @pytest.mark.asyncio
@@ -26,7 +26,7 @@ async def test_portal_save_page_pdf_and_notifier_attaches_to_completion_email(
     tmp_path: Path,
 ) -> None:
     """save_page_pdf uses CDP Page.printToPDF and UserNotifier attaches it on completion."""
-    att_dir = tmp_path / "service-seeker" / "case_attachments"
+    att_dir = tmp_path / "unhold" / "case_attachments"
     settings = Settings(
         _env_file=None,
         case_attachments_dir=str(att_dir),

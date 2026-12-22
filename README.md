@@ -1,14 +1,14 @@
-# Service Seeker
+# Unhold
 
 **A self-hosted AI personal assistant that handles customer service on your behalf — across phone calls, email, SMS, web forms, webchat, and customer portals.**
 
-Exposed as a local or remote **Model Context Protocol (MCP)** server (with built-in OAuth 2.1 for Claude, ChatGPT, and Gemini) and controllable via SMS or forwarded email, Service Seeker sits on hold, navigates IVR menus, chases ongoing multi-week disputes, gathers quotes from multiple providers, and checks your Google Calendar — while keeping your personal data local and under your control.
+Exposed as a local or remote **Model Context Protocol (MCP)** server (with built-in OAuth 2.1 for Claude, ChatGPT, and Gemini) and controllable via SMS or forwarded email, Unhold sits on hold, navigates IVR menus, chases ongoing multi-week disputes, gathers quotes from multiple providers, and checks your Google Calendar — while keeping your personal data local and under your control.
 
 ## Demo Video (1m 40s)
 
 https://github.com/user-attachments/assets/97497d1f-b047-454b-9ac0-40f4e68d21f5
 
-> Click above to watch **[service-seeker-demo.mp4](https://github.com/scatteringiris/service-seeker/releases/download/v0.1.0/service-seeker-demo.mp4)** — covering Multi-Provider Missions, live Playwright webforms with payment gates, Zero-Token Hold Defense, Press-1 3-way owner conferencing, persistent Cases, and MCP/OAuth 2.1.
+> Click above to watch **[unhold-demo.mp4](https://github.com/scatteringiris/unhold/releases/download/v0.1.0/unhold-demo.mp4)** — covering Multi-Provider Missions, live Playwright webforms with payment gates, Zero-Token Hold Defense, Press-1 3-way owner conferencing, persistent Cases, and MCP/OAuth 2.1.
 
 ---
 
@@ -37,7 +37,7 @@ https://github.com/user-attachments/assets/97497d1f-b047-454b-9ac0-40f4e68d21f5
                                       │
                                       ▼
                      ┌────────────────────────────────┐
-                     │        Service Seeker          │
+                     │        Unhold          │
                      │   MCP + OAuth 2.1 + Webhooks   │
                      ├────────────────────────────────┤
                      │  Cases · Missions · Scheduler  │
@@ -60,8 +60,8 @@ https://github.com/user-attachments/assets/97497d1f-b047-454b-9ac0-40f4e68d21f5
 Deploy on any Linux VPS with Docker Compose — includes a persistent `/data` volume, built-in OAuth 2.1 for remote MCP clients, and optional automatic HTTPS via Caddy:
 
 ```bash
-git clone https://github.com/scatteringiris/service-seeker.git
-cd service-seeker
+git clone https://github.com/scatteringiris/unhold.git
+cd unhold
 
 cp .env.example .env && chmod 600 .env
 cp profile.example.yaml profile.yaml && chmod 600 profile.yaml
@@ -72,7 +72,7 @@ Configure `.env` (`OPENAI_API_KEY`, `PUBLIC_BASE_URL`, `MCP_OAUTH_PASSPHRASE` �
 
 ```bash
 # With automatic Let's Encrypt HTTPS (Caddy):
-SERVICE_SEEKER_DOMAIN=assistant.example.com docker compose --profile caddy up -d --build
+UNHOLD_DOMAIN=assistant.example.com docker compose --profile caddy up -d --build
 
 # Or behind your own Nginx / Apache / Traefik proxy (binds 127.0.0.1:8765):
 docker compose up -d --build
@@ -91,15 +91,15 @@ INSTALL_BROWSER=false docker compose build
 Requires **Python 3.12+**, [`uv`](https://docs.astral.sh/uv/), and an **OpenAI API key** (plus optional Gemini key for fast hold classification, SIP/Twilio for voice/SMS, Gmail App Password for email, and Playwright Chromium for browser channels).
 
 ```bash
-git clone https://github.com/scatteringiris/service-seeker.git
-cd service-seeker
+git clone https://github.com/scatteringiris/unhold.git
+cd unhold
 
 uv sync --extra dev
 uv run playwright install --with-deps chromium   # skip if Voice/Email only
 
 cp .env.example .env && chmod 600 .env
-mkdir -p ~/.config/service-seeker && chmod 700 ~/.config/service-seeker
-cp profile.example.yaml ~/.config/service-seeker/profile.yaml && chmod 600 ~/.config/service-seeker/profile.yaml
+mkdir -p ~/.config/unhold && chmod 700 ~/.config/unhold
+cp profile.example.yaml ~/.config/unhold/profile.yaml && chmod 600 ~/.config/unhold/profile.yaml
 ```
 
 *(Optional)* Authorize two-way Google Calendar sync once:
@@ -113,18 +113,18 @@ uv run python scripts/setup_gcal_oauth.py --client-secret-file /path/to/client_s
 ```json
 {
   "mcpServers": {
-    "service-seeker": {
-      "command": "/absolute/path/to/service-seeker/.venv/bin/python",
-      "args": ["-m", "service_seeker.app", "--transport", "stdio"],
+    "unhold": {
+      "command": "/absolute/path/to/unhold/.venv/bin/python",
+      "args": ["-m", "unhold.app", "--transport", "stdio"],
       "env": {
-        "SERVICE_SEEKER_ENV_FILE": "/absolute/path/to/service-seeker/.env"
+        "UNHOLD_ENV_FILE": "/absolute/path/to/unhold/.env"
       }
     }
   }
 }
 ```
 
-**Remote HTTP / OAuth 2.1:** Run `python -m service_seeker.app --transport http` behind HTTPS and point your MCP client at `https://<your-domain>/mcp`.
+**Remote HTTP / OAuth 2.1:** Run `python -m unhold.app --transport http` behind HTTPS and point your MCP client at `https://<your-domain>/mcp`.
 
 ### Run the Test Suite
 

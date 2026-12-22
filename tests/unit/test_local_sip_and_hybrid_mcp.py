@@ -12,14 +12,14 @@ from fastapi import WebSocketDisconnect
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.websockets import WebSocketState
 
-from service_seeker.channels.voice.driver import VoiceChannelDriver
-from service_seeker.channels.voice.sip_bridge import (
+from unhold.channels.voice.driver import VoiceChannelDriver
+from unhold.channels.voice.sip_bridge import (
     InProcessWebSocketPair,
 )
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
-from service_seeker.mcp.server import create_mcp_server
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
+from unhold.mcp.server import create_mcp_server
 
 
 def _extract_tool_data(result: Any) -> Any:
@@ -166,7 +166,7 @@ async def test_voice_driver_direct_local_sip_routes_au_numbers_and_runs_pipeline
         sip_username="sip-user-01",
         sip_password="secret",
         sip_registrar="sip.example.com",
-        service_seeker_remote_mcp_url="",
+        unhold_remote_mcp_url="",
     )
     driver = VoiceChannelDriver(
         settings=settings,
@@ -217,7 +217,7 @@ async def test_voice_driver_routes_twilio_and_non_au_to_twilio() -> None:
         twilio_account_sid="AC_TEST",
         twilio_auth_token="tok",
         twilio_phone_number="+61280009999",
-        service_seeker_remote_mcp_url="",
+        unhold_remote_mcp_url="",
     )
     driver = VoiceChannelDriver(
         settings=settings,
@@ -263,7 +263,7 @@ async def test_hybrid_mcp_server_routes_au_locally_and_twilio_or_intl_remotely()
     settings = Settings(
         sip_username="sip-user-01",
         sip_password="secret",
-        service_seeker_remote_mcp_url="https://your-vps.example.com/service-seeker/mcp",
+        unhold_remote_mcp_url="https://your-vps.example.com/unhold/mcp",
         mcp_bearer_token="test-token",
     )
 

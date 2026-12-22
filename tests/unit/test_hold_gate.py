@@ -16,12 +16,12 @@ from pipecat.frames.frames import (
 )
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import UserTurnStoppedParams
 
-from service_seeker.channels.voice.driver import VoiceChannelDriver
-from service_seeker.channels.voice.hold_gate import HoldAndIVRTurnStopStrategy
-from service_seeker.channels.voice.webhooks import create_voice_router
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.channels.voice.driver import VoiceChannelDriver
+from unhold.channels.voice.hold_gate import HoldAndIVRTurnStopStrategy
+from unhold.channels.voice.webhooks import create_voice_router
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 def _make_session(state: SessionState = SessionState.WAITING_IN_QUEUE) -> ManagedSession:
@@ -452,7 +452,7 @@ class TestVoiceChannelDriverAndWebhooks:
             twilio_account_sid="AC123",
             twilio_auth_token="secret",
             twilio_phone_number="+61299990000",
-            public_base_url="https://your-vps.example.com/service-seeker",
+            public_base_url="https://your-vps.example.com/unhold",
             sip_username="",
             sip_password="",
         )
@@ -506,7 +506,7 @@ class TestVoiceChannelDriverAndWebhooks:
 
     def test_webhooks_twiml_status_callback_and_websocket(self) -> None:
         settings = Settings(
-            public_base_url="https://your-vps.example.com/service-seeker",
+            public_base_url="https://your-vps.example.com/unhold",
             sip_username="",
             sip_password="",
         )
@@ -555,7 +555,7 @@ class TestVoiceChannelDriverAndWebhooks:
         )
         assert ok_resp.status_code == 200
         assert "<Connect>" in ok_resp.text
-        assert "wss://your-vps.example.com/service-seeker/ws/sess_wh01" in ok_resp.text
+        assert "wss://your-vps.example.com/unhold/ws/sess_wh01" in ok_resp.text
 
         # WebSocket handshake
         with client.websocket_connect("/ws/sess_wh01") as ws:
@@ -589,8 +589,8 @@ class TestVoiceChannelDriverAndWebhooks:
         from pipecat.audio.dtmf.types import KeypadEntry
         from pipecat.audio.dtmf.utils import load_dtmf_audio
 
-        from service_seeker.testing.contact_centre_sim import FRAME_BYTES_PCM16, detect_dtmf_in_pcm
-        from service_seeker.testing.twilio_loopback_router import create_twilio_loopback_router
+        from unhold.testing.contact_centre_sim import FRAME_BYTES_PCM16, detect_dtmf_in_pcm
+        from unhold.testing.twilio_loopback_router import create_twilio_loopback_router
 
         pcm_2 = await load_dtmf_audio(KeypadEntry("2"), sample_rate=8000)
         detected = [
@@ -640,7 +640,7 @@ class TestVoiceChannelDriverAndWebhooks:
         from starlette.websockets import WebSocketDisconnect
 
         settings = Settings(
-            public_base_url="https://your-vps.example.com/service-seeker",
+            public_base_url="https://your-vps.example.com/unhold",
             sip_username="",
             sip_password="",
         )

@@ -1,7 +1,7 @@
 [project]
-name = "service-seeker"
+name = "unhold"
 version = "0.1.0"
-description = "Multi-channel autonomous customer service seeker MCP tool (Voice IVR/Hold/S2S MVP + Webchat/Messaging architecture)"
+description = "Unhold: multi-channel autonomous customer service MCP agent (Voice IVR/Hold/S2S, Portals, Webchat, Webforms, Email & SMS)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -31,14 +31,14 @@ dev = [
 ]
 
 [project.scripts]
-service-seeker = "service_seeker.app:main"
+unhold = "unhold.app:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/service_seeker"]
+packages = ["src/unhold"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

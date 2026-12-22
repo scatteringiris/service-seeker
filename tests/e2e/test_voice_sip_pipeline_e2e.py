@@ -36,27 +36,27 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketTransport,
 )
 
-from service_seeker.channels.voice.driver import VoiceChannelDriver
-from service_seeker.channels.voice.pipeline import (
+from unhold.channels.voice.driver import VoiceChannelDriver
+from unhold.channels.voice.pipeline import (
     _AudioTapProcessor,
     _build_recording_stem,
     _OutputJitterBufferProcessor,
     _save_recorder_artifacts,
     _StereoCallRecorder,
 )
-from service_seeker.channels.voice.sip_bridge import (
+from unhold.channels.voice.sip_bridge import (
     SipCallSession,
     build_rtp_packet,
     parse_sdp_remote_rtp,
     parse_sip_message,
     strip_rtp_header,
 )
-from service_seeker.core.models import (
+from unhold.core.models import (
     CaseBrief,
     ChannelType,
     SessionState,
 )
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 from .conftest import make_e2e_settings
 
@@ -385,7 +385,7 @@ async def test_local_sip_ringing_prewarm_audio_bridge_and_remote_bye_e2e(
         assert session.status.state == SessionState.RESOLVED
 
         # Verify stereo 8kHz WAV recording was written with non-zero audio on BOTH channels
-        wav_files = list((tmp_path / "service-seeker" / "recordings").glob("*.wav"))
+        wav_files = list((tmp_path / "unhold" / "recordings").glob("*.wav"))
         assert len(wav_files) == 1
         with wave.open(str(wav_files[0]), "rb") as wf:
             assert wf.getnchannels() == 2

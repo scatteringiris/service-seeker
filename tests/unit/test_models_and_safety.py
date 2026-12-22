@@ -4,8 +4,8 @@ from datetime import UTC
 
 import pytest
 
-from service_seeker.config import Settings, get_settings
-from service_seeker.core.models import (
+from unhold.config import Settings, get_settings
+from unhold.core.models import (
     ActionEvent,
     CaseBrief,
     ChannelType,
@@ -14,7 +14,7 @@ from service_seeker.core.models import (
     TranscriptTurn,
     utc_now,
 )
-from service_seeker.core.safety import (
+from unhold.core.safety import (
     SafetyError,
     e164_to_aussie_dial_string,
     normalize_e164,

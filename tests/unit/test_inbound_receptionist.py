@@ -9,15 +9,15 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from twilio.request_validator import RequestValidator
 
-from service_seeker.channels.sms_webhook import create_sms_webhook_router, is_replyable_sender
-from service_seeker.channels.voice.inbound import (
+from unhold.channels.sms_webhook import create_sms_webhook_router, is_replyable_sender
+from unhold.channels.voice.inbound import (
     build_inbound_receptionist_prompt,
     build_safe_active_tasks_summary,
     create_inbound_voice_router,
 )
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 def test_is_replyable_sender() -> None:
@@ -62,7 +62,7 @@ def test_build_safe_active_tasks_and_prompt_exclude_pii() -> None:
 
 def test_external_sms_triage_urgency_reply_and_rate_limit() -> None:
     auth_token = "test_token_inbound_sms"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
     settings = Settings(
         twilio_account_sid="AC_TEST_ACCOUNT_SID",
         twilio_auth_token=auth_token,
@@ -171,7 +171,7 @@ def test_external_sms_triage_urgency_reply_and_rate_limit() -> None:
 
 def test_inbound_voice_webhook_security_and_twiml() -> None:
     auth_token = "test_token_inbound_voice"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
     settings = Settings(
         twilio_account_sid="AC_TEST_ACCOUNT_SID",
         twilio_auth_token=auth_token,
@@ -209,12 +209,12 @@ def test_inbound_voice_webhook_security_and_twiml() -> None:
     sig = validator.compute_signature(url, params)
     ok = client.post("/twilio/voice-inbound", data=params, headers={"X-Twilio-Signature": sig})
     assert ok.status_code == 200
-    assert "wss://portal.example.com/service-seeker/twilio/voice-ws/" in ok.text
+    assert "wss://portal.example.com/unhold/twilio/voice-ws/" in ok.text
     assert len(mgr.list_sessions()) == 1
 
 
 def test_outbound_prompt_includes_assistant_followup_contact_details() -> None:
-    from service_seeker.channels.voice.prompts import build_voice_system_instructions
+    from unhold.channels.voice.prompts import build_voice_system_instructions
 
     brief = CaseBrief(
         channel=ChannelType.VOICE,
@@ -243,7 +243,7 @@ def test_outbound_prompt_includes_assistant_followup_contact_details() -> None:
 
 
 def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> None:
-    from service_seeker.channels.voice.inbound import sanitize_untrusted_text
+    from unhold.channels.voice.inbound import sanitize_untrusted_text
 
     # 1. Recording notice included when record_calls=True, omitted when False;
     #    active_tasks are NEVER leaked into the live prompt.
@@ -276,7 +276,7 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
 
     # 3. Concurrency cap & per-caller cooldown return busy TwiML instead of creating sessions
     auth_token = "test_token_limits"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
     settings = Settings(
         twilio_account_sid="AC_TEST_ACCOUNT_SID",
         twilio_auth_token=auth_token,

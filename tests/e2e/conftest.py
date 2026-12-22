@@ -1,7 +1,7 @@
 """Shared fixtures and helpers for hermetic full-stack E2E tests (`tests/e2e/`).
 
-All E2E tests use a realistic `<tmp_path>/service-seeker/` data directory so
-path-based safety guards (such as `_SENSITIVE_DIR_PARTS = {"service-seeker"}`)
+All E2E tests use a realistic `<tmp_path>/unhold/` data directory so
+path-based safety guards (such as `_SENSITIVE_DIR_PARTS = {"unhold"}`)
 are exercised identically to production.
 """
 
@@ -16,8 +16,8 @@ from typing import Any
 import httpx
 import pytest
 
-from service_seeker.channels.email.transport import InboundEmail
-from service_seeker.config import Settings
+from unhold.channels.email.transport import InboundEmail
+from unhold.config import Settings
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +29,7 @@ def _isolate_e2e_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         default_pw_cache = Path.home() / ".cache" / "ms-playwright"
         if default_pw_cache.exists():
             monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(default_pw_cache))
-    monkeypatch.delenv("SERVICE_SEEKER_ENV_FILE", raising=False)
+    monkeypatch.delenv("UNHOLD_ENV_FILE", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -42,8 +42,8 @@ VALID_OWNER_AUTH = (
 
 
 def make_e2e_settings(tmp_path: Path, **overrides: Any) -> Settings:
-    """Create realistic Settings rooted under `<tmp_path>/service-seeker/`."""
-    data_dir = tmp_path / "service-seeker"
+    """Create realistic Settings rooted under `<tmp_path>/unhold/`."""
+    data_dir = tmp_path / "unhold"
     data_dir.mkdir(parents=True, exist_ok=True)
     defaults: dict[str, Any] = {
         "allow_unauthenticated_http": False,
@@ -51,7 +51,7 @@ def make_e2e_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "mcp_bearer_token": "e2e-bearer-token-0123456789abcdef",
         "mcp_oauth_passphrase": "e2e-strong-passphrase-0123456789",
         "mcp_oauth_state_file": str(data_dir / "oauth_state.json"),
-        "public_base_url": "https://vps.example.com/service-seeker",
+        "public_base_url": "https://vps.example.com/unhold",
         "email_username": "assistant@example.com",
         "email_app_password": "app-password-e2e",
         "email_sender_name": "Alex Assistant",
@@ -99,7 +99,7 @@ class InMemoryEmailTransport:
         references: list[str] | None = None,
         attachments: list[str] | None = None,
     ) -> str:
-        from service_seeker.core.safety import validate_attachment_paths
+        from unhold.core.safety import validate_attachment_paths
 
         validated = validate_attachment_paths(attachments) if attachments else []
         msg_id = f"<e2e-{secrets.token_hex(4)}@example.com>"
@@ -139,7 +139,7 @@ class InMemoryEmailTransport:
         self,
         uids: list[str],
         *,
-        label: str = "ServiceSeeker/Archived",
+        label: str = "Unhold/Archived",
     ) -> int:
         self.archived.append((list(uids), label))
         return len(uids)

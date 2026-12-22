@@ -8,16 +8,16 @@ from pathlib import Path
 import httpx
 import pytest
 
-from service_seeker.app import create_app
-from service_seeker.channels.email.driver import EmailChannelDriver, _EmailRuntime
-from service_seeker.core.mission import (
+from unhold.app import create_app
+from unhold.channels.email.driver import EmailChannelDriver, _EmailRuntime
+from unhold.core.mission import (
     CandidateStatus,
     Mission,
     MissionCandidate,
     MissionStatus,
 )
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession
 
 from .conftest import make_e2e_settings
 
@@ -120,7 +120,7 @@ async def test_daemon_lifespan_starts_background_loops_and_recovers_after_restar
     assert monitor1._task is None
     assert scheduler1._runner_task is None or scheduler1._runner_task.done()
 
-    # --- Boot 2: fresh create_app() against the same service-seeker state dir ---
+    # --- Boot 2: fresh create_app() against the same unhold state dir ---
     app2 = create_app(settings=settings)
     monitor2 = app2.state.mailbox_monitor
     assert monitor2 is not None

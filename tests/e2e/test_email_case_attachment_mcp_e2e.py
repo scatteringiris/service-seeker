@@ -7,10 +7,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from service_seeker.app import create_app
-from service_seeker.channels.email.driver import EmailChannelDriver
-from service_seeker.channels.email.transport import InboundEmail
-from service_seeker.core.models import ChannelType
+from unhold.app import create_app
+from unhold.channels.email.driver import EmailChannelDriver
+from unhold.channels.email.transport import InboundEmail
+from unhold.core.models import ChannelType
 
 from .conftest import (
     VALID_OWNER_AUTH,
@@ -28,7 +28,7 @@ async def test_forward_hold_case_attachment_mcp_to_outbound_email_e2e(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the full Forward -> Held Case -> MCP -> Outbound Email with PDF attachment flow."""
-    monkeypatch.setenv("SERVICE_SEEKER_ENV_FILE", "")
+    monkeypatch.setenv("UNHOLD_ENV_FILE", "")
     settings = make_e2e_settings(tmp_path)
     app = create_app(settings=settings)
     sm = app.state.session_manager
@@ -94,10 +94,10 @@ async def test_forward_hold_case_attachment_mcp_to_outbound_email_e2e(
     )
 
     # Patch get_settings() so safety.py default case_attachments_dir resolves to our test settings
-    monkeypatch.setattr("service_seeker.config.get_settings", lambda: settings)
+    monkeypatch.setattr("unhold.config.get_settings", lambda: settings)
 
     async with app.router.lifespan_context(app):
-        # 1. MailboxMonitor captures the forwarded email + PDF into .../service-seeker/case_attachments/
+        # 1. MailboxMonitor captures the forwarded email + PDF into .../unhold/case_attachments/
         sweep = await monitor.run_sweep(archive_noise=True, notify_digest=True)
         assert len(sweep["owner_forwards_logged"]) == 1
         logged = sweep["owner_forwards_logged"][0]
@@ -105,7 +105,7 @@ async def test_forward_hold_case_attachment_mcp_to_outbound_email_e2e(
         assert logged["created"] is True
         assert len(logged["attachments"]) == 1
         saved_pdf = logged["attachments"][0]
-        assert "service-seeker" in saved_pdf
+        assert "unhold" in saved_pdf
         assert Path(saved_pdf).is_file()
 
         # 2. MCP client connects over HTTP /mcp with Bearer token, lists & reads the held Case
@@ -147,7 +147,7 @@ async def test_forward_hold_case_attachment_mcp_to_outbound_email_e2e(
             )
 
             # 3. MCP client launches an outbound email session WITH the held PDF attachment!
-            #    This exercises validate_attachment_paths() against .../service-seeker/case_attachments/
+            #    This exercises validate_attachment_paths() against .../unhold/case_attachments/
             started = await mcp_call_tool(
                 client,
                 name="start_service_session",

@@ -27,12 +27,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from twilio.request_validator import RequestValidator
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.channels.sms_webhook import create_sms_webhook_router
-from service_seeker.channels.webform.driver import WebformChannelDriver
-from service_seeker.config import Settings, get_settings
-from service_seeker.core.case_store import CaseStore
-from service_seeker.core.mission import (
+from unhold.channels.base import ChannelDriver
+from unhold.channels.sms_webhook import create_sms_webhook_router
+from unhold.channels.webform.driver import WebformChannelDriver
+from unhold.config import Settings, get_settings
+from unhold.core.case_store import CaseStore
+from unhold.core.mission import (
     CandidateStatus,
     Mission,
     MissionCandidate,
@@ -40,10 +40,10 @@ from service_seeker.core.mission import (
     MissionStatus,
     MissionStore,
 )
-from service_seeker.core.models import ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
-from service_seeker.mcp.server import create_mcp_server
-from service_seeker.testing.webform_sim import WebformSimState, create_webform_sim_app
+from unhold.core.models import ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
+from unhold.mcp.server import create_mcp_server
+from unhold.testing.webform_sim import WebformSimState, create_webform_sim_app
 
 
 def _get_free_port() -> int:
@@ -139,7 +139,7 @@ async def test_mission_mcp_paid_gate_sms_go_and_escalation_on_gpt62_sol(tmp_path
     base_url, sim_state, server, thread = _start_sim_server()
     try:
         auth_token = "test_twilio_auth_token_e2e"
-        public_base = "https://portal.example.com/service-seeker"
+        public_base = "https://portal.example.com/unhold"
         settings = Settings(
             openai_api_key=api_key,
             mission_model="gpt-6.2-sol",

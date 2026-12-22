@@ -1,6 +1,6 @@
 # Architecture & Design Decisions
 
-This document captures the core architectural patterns, non-obvious telephony/Pipecat gotchas, and operational invariants behind `service-seeker`. Read this alongside [docs/DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) (design principles & numbered ADR log) before modifying voice pipelines, conferencing, or persistent state.
+This document captures the core architectural patterns, non-obvious telephony/Pipecat gotchas, and operational invariants behind `unhold`. Read this alongside [docs/DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) (design principles & numbered ADR log) before modifying voice pipelines, conferencing, or persistent state.
 
 ---
 
@@ -81,11 +81,11 @@ Implemented in `channels/voice/conference.py`, `pipeline.py`, and `inbound.py`:
 ## 6. Persistent Cases vs. Ephemeral Sessions
 
 - **`ManagedSession` (`core/session_manager.py`):** Represents one single contact on one channel. Outbound voice/webchat/portal sessions live in memory; email threads persist in `email_sessions.json`.
-- **`ServiceCase` (`core/case_store.py`):** Represents an overarching multi-channel issue persisted to `~/.local/share/service-seeker/cases.json` (`0600` atomic temp write + `fsync`, cross-process `fcntl.flock`, and `.corrupt.<ts>` backup on parse errors).
+- **`ServiceCase` (`core/case_store.py`):** Represents an overarching multi-channel issue persisted to `~/.local/share/unhold/cases.json` (`0600` atomic temp write + `fsync`, cross-process `fcntl.flock`, and `.corrupt.<ts>` backup on parse errors).
   - Supports `aliases` (e.g. an insurer case linked to a repairer or assessment centre).
   - Passing `case_id` to `start_service_session` verifies org/alias match, injects non-sensitive `references` + fenced verified `prior_case_history`, and auto-records `session_started` / `session_completed`.
 - **Owner FYI / Forward-to-Case (`channels/email/mailbox_monitor.py`):**
-  - Verified owner forwards (`SPF=pass`, `DKIM=pass`, `DMARC=pass`) are always captured and held in `CaseStore` (matching an existing open Case by `case_id`/reference/org or creating a new Case) with full email context and safe attachments saved under `case_attachments_dir` (`0700`/`0600`), archived under `ServiceSeeker/Handled`, and confirmed by reply — never initiating outbound contact until you pick up the case in your MCP client. (Closing a case via `"resolved"` still requires an explicit owner top note.)
+  - Verified owner forwards (`SPF=pass`, `DKIM=pass`, `DMARC=pass`) are always captured and held in `CaseStore` (matching an existing open Case by `case_id`/reference/org or creating a new Case) with full email context and safe attachments saved under `case_attachments_dir` (`0700`/`0600`), archived under `Unhold/Handled`, and confirmed by reply — never initiating outbound contact until you pick up the case in your MCP client. (Closing a case via `"resolved"` still requires an explicit owner top note.)
 - **Conditional Scheduled Follow-Ups (`core/scheduler.py`):**
   - Combining `scheduled_for`, `case_id`, and `only_if_no_case_reply=True` records `only_if_no_reply_since`.
   - Right before firing, the scheduler polls any active email sessions linked to `case_id` via IMAP and automatically marks the job `"skipped"` (emailing the owner) if the case is resolved/closed or received a genuine verified inbound provider reply (`direction == "inbound"` for `inbound_email`, `inbound_call`, or `inbound_sms`). Internal `owner_note` updates, automated email receipts (`auto_acknowledgement`), and unverified inbound spam never suppress a scheduled follow-up.
@@ -96,7 +96,7 @@ Implemented in `channels/voice/conference.py`, `pipeline.py`, and `inbound.py`:
 
 - **`MissionStore` & `MissionRunner` (`core/mission.py`):**
   - Coordinates multi-day, multi-vendor goals (e.g. booking a trade or comparing quotes) across `webform`, `email`, `sms`, and `voice` in `sequential` or `parallel_quotes` mode.
-  - Persisted to `~/.local/share/service-seeker/missions.json` (`flock` + `0600` atomic write + corrupt/partial backups).
+  - Persisted to `~/.local/share/unhold/missions.json` (`flock` + `0600` atomic write + corrupt/partial backups).
   - **Strict vendor isolation:** Automatically creates one isolated `ServiceCase` per candidate so quotes and details never leak across competing businesses.
   - Uses `mission_model` (`gpt-6.2-sol`) to classify resolved outcomes (`booked` vs `awaiting_reply` vs `needs_owner_approval` vs `declined`), schedules `wait_before_escalate_hours` timers, tears down sibling sessions on completion, recovers stale in-memory session pointers on restart, and integrates with owner SMS commands (`status`, `go`, `next`, `cancel`, `help` — all case-insensitive).
 - **`WebformChannelDriver` (`channels/webform/`):**
@@ -116,7 +116,7 @@ Implemented in `channels/voice/conference.py`, `pipeline.py`, and `inbound.py`:
 
 ## 9. Two-Way Google Calendar Integration (`core/calendar.py`)
 
-- Lightweight async REST v3 client (`httpx`, zero heavy Google SDKs) backed by a `0600` OAuth 2.0 refresh token file (`~/.config/service-seeker/gcal_token.json`, created once via `scripts/setup_gcal_oauth.py`). Concurrent token refreshes are serialized via an `asyncio.Lock` while holding `fcntl.flock` only during short disk reads/writes (never across an `await`).
+- Lightweight async REST v3 client (`httpx`, zero heavy Google SDKs) backed by a `0600` OAuth 2.0 refresh token file (`~/.config/unhold/gcal_token.json`, created once via `scripts/setup_gcal_oauth.py`). Concurrent token refreshes are serialized via an `asyncio.Lock` while holding `fcntl.flock` only during short disk reads/writes (never across an `await`).
 - **Availability reading:** Prioritizes explicit `Available` / `Available: <topic>` events on the assistant's shared calendar and falls back to weekday business-hours Free/Busy across the assistant's calendar + any configured `GCAL_FREEBUSY_CALENDAR_IDS`. Ignores `"transparent"` (Free) and declined events, and strips private trailing labels from non-matching fallback `Available:` blocks so personal notes never leak into outbound prompts or SMS.
 - **Booking creation:** `create_calendar_event` writes confirmed appointments to the assistant's calendar and optionally invites the owner so bookings sync immediately to phone and Mac. `MissionRunner.start_mission` auto-populates `availability` from Google Calendar when omitted.
 

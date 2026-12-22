@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-time Google Calendar OAuth 2.0 setup for Service Seeker.
+"""One-time Google Calendar OAuth 2.0 setup for Unhold.
 
 Usage:
     python scripts/setup_gcal_oauth.py --client-secret-file ~/Downloads/client_secret_xxx.json
@@ -10,7 +10,7 @@ Works both locally and over headless SSH:
 3. Your browser will redirect to `http://127.0.0.1:8769/callback?code=...` (it's fine if
    the browser shows "can't connect" on a remote machine — just copy the full URL from the
    address bar and paste it back here!).
-4. Exchanges the code for a refresh token, writes `~/.config/service-seeker/gcal_token.json`
+4. Exchanges the code for a refresh token, writes `~/.config/unhold/gcal_token.json`
    (`chmod 600`), and verifies live calendar read access.
 """
 
@@ -27,8 +27,8 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
-from service_seeker.config import get_settings
-from service_seeker.core.calendar import (
+from unhold.config import get_settings
+from unhold.core.calendar import (
     GOOGLE_CALENDAR_SCOPE,
     GOOGLE_OAUTH_TOKEN_URL,
     GoogleCalendarClient,
@@ -61,13 +61,13 @@ async def _verify_live(token_path: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Authorize Service Seeker for Google Calendar.")
+    parser = argparse.ArgumentParser(description="Authorize Unhold for Google Calendar.")
     parser.add_argument("--client-secret-file", default="", help="Google Desktop OAuth JSON file")
     parser.add_argument("--client-id", default="", help="OAuth Client ID (if not using JSON file)")
     parser.add_argument("--client-secret", default="", help="OAuth Client Secret")
     parser.add_argument(
         "--output",
-        default="~/.config/service-seeker/gcal_token.json",
+        default="~/.config/unhold/gcal_token.json",
         help="Output token path (chmod 600)",
     )
     args = parser.parse_args()

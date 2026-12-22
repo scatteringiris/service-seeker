@@ -10,12 +10,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState, utc_now
-from service_seeker.core.notifier import UserNotifier
-from service_seeker.core.scheduler import SessionScheduler, parse_scheduled_time
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.channels.base import ChannelDriver
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState, utc_now
+from unhold.core.notifier import UserNotifier
+from unhold.core.scheduler import SessionScheduler, parse_scheduled_time
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _FakeVoiceDriver(ChannelDriver):

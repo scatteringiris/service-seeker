@@ -8,9 +8,9 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from service_seeker.app import create_app
-from service_seeker.channels.voice.driver import VoiceChannelDriver
-from service_seeker.channels.voice.sip_bridge import (
+from unhold.app import create_app
+from unhold.channels.voice.driver import VoiceChannelDriver
+from unhold.channels.voice.sip_bridge import (
     InProcessWebSocketPair,
     SipBridgeClient,
     SipBridgeHub,
@@ -26,16 +26,16 @@ from service_seeker.channels.voice.sip_bridge import (
     sdp_supports_pcmu,
     strip_rtp_header,
 )
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.safety import (
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.safety import (
     SafetyError,
     e164_to_aussie_dial_string,
     is_australian_inn_number,
     normalize_e164,
     validate_voice_target,
 )
-from service_seeker.core.session_manager import ManagedSession
+from unhold.core.session_manager import ManagedSession
 
 
 @pytest.mark.parametrize(
@@ -237,7 +237,7 @@ async def test_voice_driver_auto_routes_inn_to_sip_bridge() -> None:
     await hub.attach(fake_ws)
 
     twilio_mock = MagicMock()
-    settings = Settings(public_base_url="https://your-vps.example.com/service-seeker")
+    settings = Settings(public_base_url="https://your-vps.example.com/unhold")
     driver = VoiceChannelDriver(
         settings=settings,
         twilio_client=twilio_mock,
@@ -398,7 +398,7 @@ def test_sdp_supports_pcmu() -> None:
 
 
 def test_extract_via_nat_address_parses_received_and_rport() -> None:
-    from service_seeker.channels.voice.sip_bridge import extract_via_nat_address
+    from unhold.channels.voice.sip_bridge import extract_via_nat_address
 
     via = "SIP/2.0/UDP 192.168.1.42:34796;branch=z9hG4bKabc;received=203.0.113.55;rport=41234"
     assert extract_via_nat_address(via) == ("203.0.113.55", 41234)

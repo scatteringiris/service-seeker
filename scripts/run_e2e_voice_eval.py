@@ -10,11 +10,11 @@ from typing import Any
 
 import uvicorn
 
-from service_seeker.app import create_app
-from service_seeker.config import get_settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
-from service_seeker.testing.contact_centre_sim import (
+from unhold.app import create_app
+from unhold.config import get_settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
+from unhold.testing.contact_centre_sim import (
     TwilioContactCentreSimulator,
     generate_hold_music_ulaw,
     generate_silence_ulaw,

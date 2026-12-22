@@ -10,9 +10,9 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.webform.driver import WebformChannelDriver
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession
+from unhold.channels.webform.driver import WebformChannelDriver
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession
 
 from .conftest import ScriptedToolAndJsonLLM, make_e2e_settings
 
@@ -88,13 +88,13 @@ async def test_webform_real_playwright_fills_uploads_case_pdf_and_submits_e2e(
             webchat_headless=True,
             webchat_allow_local_http=True,
         )
-        # Save a real PDF under .../service-seeker/case_attachments/<case_id>/
+        # Save a real PDF under .../unhold/case_attachments/<case_id>/
         case_att_dir = Path(settings.case_attachments_dir) / "case_e2e_wf"
         case_att_dir.mkdir(parents=True, exist_ok=True)
         pdf_path = case_att_dir / "site_plan.pdf"
         pdf_path.write_bytes(b"%PDF-1.4 e2e site plan content")
 
-        monkeypatch.setattr("service_seeker.config.get_settings", lambda: settings)
+        monkeypatch.setattr("unhold.config.get_settings", lambda: settings)
 
         scripted_llm = ScriptedToolAndJsonLLM(
             tool_calls=[
@@ -136,7 +136,7 @@ async def test_webform_real_playwright_fills_uploads_case_pdf_and_submits_e2e(
 
         # Patch AsyncOpenAI inside webform driver so no external API calls are made
         monkeypatch.setattr(
-            "service_seeker.channels.webform.driver.AsyncOpenAI",
+            "unhold.channels.webform.driver.AsyncOpenAI",
             lambda **_kw: scripted_llm,
         )
 

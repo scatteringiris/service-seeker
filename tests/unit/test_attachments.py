@@ -8,17 +8,17 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.email.driver import EmailChannelDriver, _EmailRuntime
-from service_seeker.channels.email.transport import GmailSmtpImapTransport
-from service_seeker.channels.webchat.driver import WebchatChannelDriver, _WebchatRuntime
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType
-from service_seeker.core.safety import (
+from unhold.channels.email.driver import EmailChannelDriver, _EmailRuntime
+from unhold.channels.email.transport import GmailSmtpImapTransport
+from unhold.channels.webchat.driver import WebchatChannelDriver, _WebchatRuntime
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType
+from unhold.core.safety import (
     SafetyError,
     resolve_allowed_attachments,
     validate_attachment_paths,
 )
-from service_seeker.core.session_manager import ManagedSession
+from unhold.core.session_manager import ManagedSession
 
 
 def test_attachment_validation_and_allowlist_enforcement(tmp_path: Path) -> None:

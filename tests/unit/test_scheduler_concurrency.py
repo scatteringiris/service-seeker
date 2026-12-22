@@ -9,11 +9,11 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState, utc_now
-from service_seeker.core.scheduler import SessionScheduler
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.channels.base import ChannelDriver
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState, utc_now
+from unhold.core.scheduler import SessionScheduler
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _HoldingDriver(ChannelDriver):

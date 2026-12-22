@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
-from service_seeker.app import create_app
+from unhold.app import create_app
 
 from .conftest import make_e2e_settings, mcp_call_tool, mcp_jsonrpc
 
@@ -24,7 +24,7 @@ async def test_oauth21_pkce_dcr_to_authenticated_mcp_http_e2e(tmp_path: Path) ->
         tmp_path,
         mcp_bearer_token="",  # Exercise pure OAuth 2.1 mode
         mcp_oauth_passphrase="very-strong-e2e-passphrase-9999",
-        public_base_url="https://vps.example.com/service-seeker",
+        public_base_url="https://vps.example.com/unhold",
     )
     app = create_app(settings=settings)
 
@@ -43,12 +43,12 @@ async def test_oauth21_pkce_dcr_to_authenticated_mcp_http_e2e(tmp_path: Path) ->
             # 2. Discovery metadata
             prm = await client.get("/.well-known/oauth-protected-resource")
             assert prm.status_code == 200
-            assert prm.json()["resource"] == "https://vps.example.com/service-seeker/mcp"
+            assert prm.json()["resource"] == "https://vps.example.com/unhold/mcp"
 
             asm = await client.get("/.well-known/oauth-authorization-server")
             assert asm.status_code == 200
             meta = asm.json()
-            assert meta["issuer"] == "https://vps.example.com/service-seeker"
+            assert meta["issuer"] == "https://vps.example.com/unhold"
             assert "S256" in meta["code_challenge_methods_supported"]
 
             # 3. Dynamic Client Registration (DCR)

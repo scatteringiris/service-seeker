@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from service_seeker.testing.realtime_rep_sim import (
+from unhold.testing.realtime_rep_sim import (
     CHUNK_BYTES_ULAW,
     SAMPLE_RATE_8K,
     RealtimeRepSimulator,

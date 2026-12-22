@@ -11,9 +11,9 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from fastapi.testclient import TestClient
 
-from service_seeker.app import create_app
-from service_seeker.config import Settings
-from service_seeker.core.oauth import OAuthStateStore, is_allowed_redirect_uri
+from unhold.app import create_app
+from unhold.config import Settings
+from unhold.core.oauth import OAuthStateStore, is_allowed_redirect_uri
 
 
 def _s256(verifier: str) -> str:
@@ -26,7 +26,7 @@ def test_mcp_oauth21_full_pkce_dcr_and_refresh_flow(tmp_path: Path) -> None:
     oauth_file = tmp_path / "oauth_state.json"
     cases_file = tmp_path / "cases.json"
     settings = Settings(
-        public_base_url="https://portal.example.com/service-seeker",
+        public_base_url="https://portal.example.com/unhold",
         mcp_bearer_token="static-local-token",
         mcp_oauth_passphrase="correct-horse-battery-staple",
         mcp_oauth_state_file=str(oauth_file),
@@ -50,15 +50,15 @@ def test_mcp_oauth21_full_pkce_dcr_and_refresh_flow(tmp_path: Path) -> None:
         # 2. Protected Resource Metadata & Authorization Server Metadata
         prm = client.get("/.well-known/oauth-protected-resource")
         assert prm.status_code == 200
-        assert prm.json()["resource"] == "https://portal.example.com/service-seeker/mcp"
-        assert prm.json()["authorization_servers"] == ["https://portal.example.com/service-seeker"]
+        assert prm.json()["resource"] == "https://portal.example.com/unhold/mcp"
+        assert prm.json()["authorization_servers"] == ["https://portal.example.com/unhold"]
 
         as_meta = client.get("/.well-known/oauth-authorization-server")
         assert as_meta.status_code == 200
         assert as_meta.json()["code_challenge_methods_supported"] == ["S256"]
         assert (
             as_meta.json()["registration_endpoint"]
-            == "https://portal.example.com/service-seeker/oauth/register"
+            == "https://portal.example.com/unhold/oauth/register"
         )
 
         # 3. DCR rejects untrusted redirect hosts, accepts Claude / ChatGPT / Gemini
@@ -90,7 +90,7 @@ def test_mcp_oauth21_full_pkce_dcr_and_refresh_flow(tmp_path: Path) -> None:
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
                 "state": "xyz_state_123",
-                "resource": "https://portal.example.com/service-seeker/mcp",
+                "resource": "https://portal.example.com/unhold/mcp",
             },
         )
         assert auth_get.status_code == 200
@@ -113,7 +113,7 @@ def test_mcp_oauth21_full_pkce_dcr_and_refresh_flow(tmp_path: Path) -> None:
                 "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
                 "code_challenge": challenge,
                 "state": "xyz_state_123",
-                "resource": "https://portal.example.com/service-seeker/mcp",
+                "resource": "https://portal.example.com/unhold/mcp",
                 "passphrase": "wrong-password",
             },
             follow_redirects=False,
@@ -129,7 +129,7 @@ def test_mcp_oauth21_full_pkce_dcr_and_refresh_flow(tmp_path: Path) -> None:
                 "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
                 "code_challenge": challenge,
                 "state": "xyz_state_123",
-                "resource": "https://portal.example.com/service-seeker/mcp",
+                "resource": "https://portal.example.com/unhold/mcp",
                 "passphrase": "correct-horse-battery-staple",
             },
             follow_redirects=False,
@@ -139,7 +139,7 @@ def test_mcp_oauth21_full_pkce_dcr_and_refresh_flow(tmp_path: Path) -> None:
         assert loc.startswith("https://claude.ai/api/mcp/auth_callback?")
         qs = parse_qs(urlparse(loc).query)
         assert qs["state"] == ["xyz_state_123"]
-        assert qs["iss"] == ["https://portal.example.com/service-seeker"]
+        assert qs["iss"] == ["https://portal.example.com/unhold"]
         code = qs["code"][0]
 
         # 5. Exchange code with valid PKCE verifier succeeds; replay fails
@@ -243,7 +243,7 @@ def test_mcp_oauth21_full_pkce_dcr_and_refresh_flow(tmp_path: Path) -> None:
 
 def test_oauth_startup_rejects_whitespace_and_short_passphrase(tmp_path: Path) -> None:
     base_kwargs = dict(
-        public_base_url="https://portal.example.com/service-seeker",
+        public_base_url="https://portal.example.com/unhold",
         mcp_bearer_token="",
         mcp_oauth_state_file=str(tmp_path / "oauth.json"),
         cases_state_file=str(tmp_path / "cases.json"),
@@ -294,7 +294,7 @@ def test_oauth_redirect_prefix_and_security_hardening(tmp_path: Path) -> None:
         client_id="mcp_test",
         redirect_uri="https://claude.ai/api/mcp/auth_callback",
         code_challenge=_s256("a" * 48),
-        resource="https://portal.example.com/service-seeker/mcp",
+        resource="https://portal.example.com/unhold/mcp",
         scope="mcp:tools",
     )
     assert (
@@ -315,7 +315,7 @@ def test_oauth_redirect_prefix_and_security_hardening(tmp_path: Path) -> None:
     store._issue_token_pair(
         client_id=active_client["client_id"],
         scope="mcp:tools",
-        resource="https://portal.example.com/service-seeker/mcp",
+        resource="https://portal.example.com/unhold/mcp",
     )
     for idx in range(55):
         store.register_client(

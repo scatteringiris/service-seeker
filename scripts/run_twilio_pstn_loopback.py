@@ -12,9 +12,9 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from service_seeker.channels.voice.driver import create_twilio_client
-from service_seeker.config import get_settings
-from service_seeker.core.models import TERMINAL_STATES
+from unhold.channels.voice.driver import create_twilio_client
+from unhold.config import get_settings
+from unhold.core.models import TERMINAL_STATES
 
 
 async def run_stage2_pstn_loopback(
@@ -236,7 +236,7 @@ def main() -> None:
     parser.add_argument(
         "--base-url",
         default="http://127.0.0.1:8765",
-        help="Local base URL of the running service-seeker server.",
+        help="Local base URL of the running unhold server.",
     )
     parser.add_argument(
         "--target",

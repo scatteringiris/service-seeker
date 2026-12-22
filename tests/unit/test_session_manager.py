@@ -5,11 +5,11 @@ from typing import Any
 
 import pytest
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.safety import SafetyError
-from service_seeker.core.session_manager import (
+from unhold.channels.base import ChannelDriver
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.safety import SafetyError
+from unhold.core.session_manager import (
     ManagedSession,
     SessionManager,
     SessionNotFoundError,

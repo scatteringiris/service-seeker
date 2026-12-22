@@ -10,11 +10,11 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp.server.mcpserver.exceptions import ToolError
 
-from service_seeker.app import create_app
-from service_seeker.channels.voice.driver import VoiceChannelDriver
-from service_seeker.config import Settings
-from service_seeker.core.models import SessionState
-from service_seeker.core.session_manager import SessionManager
+from unhold.app import create_app
+from unhold.channels.voice.driver import VoiceChannelDriver
+from unhold.config import Settings
+from unhold.core.models import SessionState
+from unhold.core.session_manager import SessionManager
 
 
 class FakeTwilioCallHandle:
@@ -63,12 +63,12 @@ def _make_test_app(
         twilio_auth_token="test_auth_token",
         twilio_phone_number="+61280009999",
         openai_api_key="sk-test",
-        public_base_url="https://your-vps.example.com/service-seeker",
+        public_base_url="https://your-vps.example.com/unhold",
         mcp_bearer_token=bearer_token,
         allow_unauthenticated_http=not bool(bearer_token),
         sip_username="",
         sip_password="",
-        service_seeker_remote_mcp_url="",
+        unhold_remote_mcp_url="",
     )
     fake_twilio = FakeTwilioClient()
     session_manager = SessionManager(settings=settings)
@@ -159,9 +159,7 @@ async def test_full_mcp_and_voice_webhook_lifecycle() -> None:
         root = ET.fromstring(good_twiml.text)
         stream_el = root.find("./Connect/Stream")
         assert stream_el is not None
-        assert (
-            stream_el.attrib["url"] == f"wss://your-vps.example.com/service-seeker/ws/{session_id}"
-        )
+        assert stream_el.attrib["url"] == f"wss://your-vps.example.com/unhold/ws/{session_id}"
         params = {p.attrib["name"]: p.attrib["value"] for p in stream_el.findall("Parameter")}
         assert params["token"] == session.ws_token
         assert params["call_sid"] == "CA_FAKE_0001"
@@ -361,7 +359,7 @@ async def test_mcp_bearer_auth_and_streamable_http_endpoint() -> None:
             headers={**mcp_headers, "Authorization": "Bearer super-secret-token"},
         )
         assert ok_resp.status_code == 200
-        assert "service-seeker" in ok_resp.text
+        assert "unhold" in ok_resp.text
 
         # Voice TwiML webhook remains accessible using per-session ws_token (not MCP bearer token)
         mcp_server = app.state.mcp_server
@@ -442,7 +440,7 @@ async def test_http_security_hardening_and_default_max_hold_minutes() -> None:
         twilio_account_sid="AC_TEST",
         twilio_auth_token="test_auth_token",
         twilio_phone_number="+61280009999",
-        public_base_url="https://your-vps.example.com/service-seeker",
+        public_base_url="https://your-vps.example.com/unhold",
         allow_unauthenticated_http=True,
         enable_test_loopback_routes=True,
         default_max_hold_minutes=17,

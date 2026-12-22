@@ -1,8 +1,8 @@
-# Automatic HTTPS reverse proxy for Service Seeker (used by `docker compose --profile caddy`).
-# Set SERVICE_SEEKER_DOMAIN in .env or your shell (e.g. assistant.example.com) and match
+# Automatic HTTPS reverse proxy for Unhold (used by `docker compose --profile caddy`).
+# Set UNHOLD_DOMAIN in .env or your shell (e.g. assistant.example.com) and match
 # PUBLIC_BASE_URL=https://assistant.example.com in .env.
 
-{$SERVICE_SEEKER_DOMAIN:localhost} {
+{$UNHOLD_DOMAIN:localhost} {
 	encode zstd gzip
 
 	header {
@@ -14,10 +14,10 @@
 		max_size 25MB
 	}
 
-	# Explicit allow-list of Service Seeker endpoints (keeps /health internal-only)
+	# Explicit allow-list of Unhold endpoints (keeps /health internal-only)
 	@allowed path /mcp /mcp/* /.well-known/* /oauth/* /twilio/* /twiml/* /ws/* /status-callback/* /sip-bridge/* /attachments/*
 	handle @allowed {
-		reverse_proxy service-seeker:8765 {
+		reverse_proxy unhold:8765 {
 			flush_interval -1
 		}
 	}

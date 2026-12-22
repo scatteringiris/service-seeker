@@ -19,17 +19,17 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from twilio.request_validator import RequestValidator
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.channels.sms_webhook import create_sms_webhook_router
-from service_seeker.channels.voice.caller_verify import (
+from unhold.channels.base import ChannelDriver
+from unhold.channels.sms_webhook import create_sms_webhook_router
+from unhold.channels.voice.caller_verify import (
     KnownCallersStore,
     verify_caller_and_get_task_context,
 )
-from service_seeker.channels.voice.inbound import build_safe_active_tasks_summary
-from service_seeker.config import Settings
-from service_seeker.core.case_store import CaseEvent, CaseStatus, CaseStore
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.channels.voice.inbound import build_safe_active_tasks_summary
+from unhold.config import Settings
+from unhold.core.case_store import CaseEvent, CaseStatus, CaseStore
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _StubChannelDriver(ChannelDriver):
@@ -57,7 +57,7 @@ async def test_multi_channel_case_full_lifecycle_e2e(tmp_path: Path) -> None:
     cases_file = tmp_path / "cases.json"
     known_file = tmp_path / "known_callers.json"
     auth_token = "e2e_case_twilio_token"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
 
     settings = Settings(
         cases_state_file=str(cases_file),
@@ -244,8 +244,8 @@ async def test_conditional_case_followup_skips_on_verified_reply_and_fires_other
 ) -> None:
     from datetime import timedelta
 
-    from service_seeker.core.models import utc_now
-    from service_seeker.core.scheduler import SessionScheduler
+    from unhold.core.models import utc_now
+    from unhold.core.scheduler import SessionScheduler
 
     cases_file = tmp_path / "cases.json"
     sched_file = tmp_path / "scheduled_sessions.json"
@@ -367,9 +367,9 @@ def test_case_store_backs_up_partial_invalid_records(tmp_path: Path) -> None:
 async def test_email_reply_never_plants_case_references_and_tags_unverified_domain(
     tmp_path: Path,
 ) -> None:
-    from service_seeker.channels.email.driver import EmailChannelDriver, _EmailRuntime
-    from service_seeker.channels.email.transport import InboundEmail
-    from service_seeker.core.session_manager import ManagedSession
+    from unhold.channels.email.driver import EmailChannelDriver, _EmailRuntime
+    from unhold.channels.email.transport import InboundEmail
+    from unhold.core.session_manager import ManagedSession
 
     cases_file = tmp_path / "cases.json"
     settings = Settings(

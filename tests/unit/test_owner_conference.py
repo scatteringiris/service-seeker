@@ -11,18 +11,18 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from service_seeker.channels.voice.conference import (
+from unhold.channels.voice.conference import (
     ConferenceBridgeWebSocket,
     OwnerConferenceState,
     mix_mulaw_frames,
     mulaw_to_pcm16,
     pcm16_to_mulaw,
 )
-from service_seeker.channels.voice.inbound import create_inbound_voice_router
-from service_seeker.channels.voice.sip_bridge import InProcessWebSocketPair
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.channels.voice.inbound import create_inbound_voice_router
+from unhold.channels.voice.sip_bridge import InProcessWebSocketPair
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 def test_mulaw_roundtrip_and_mixing() -> None:
@@ -141,7 +141,7 @@ async def test_conference_bridge_mutes_ai_and_bridges_owner_and_rep() -> None:
 
 def test_owner_conference_whisper_and_press1_routes() -> None:
     settings = Settings(
-        public_base_url="https://portal.example.com/service-seeker",
+        public_base_url="https://portal.example.com/unhold",
         allow_unauthenticated_http=True,
         allow_unauthenticated_webhooks=True,
     )
@@ -184,7 +184,7 @@ def test_owner_conference_whisper_and_press1_routes() -> None:
     # Press 1 -> returns Connect/Stream to owner-leg-ws
     g1 = client.post(f"/twilio/owner-conference-gather/{sid}?token={tok}", data={"Digits": "1"})
     assert g1.status_code == 200
-    assert f"wss://portal.example.com/service-seeker/twilio/owner-leg-ws/{sid}" in g1.text
+    assert f"wss://portal.example.com/unhold/twilio/owner-leg-ws/{sid}" in g1.text
 
     # Any other digit -> sets owner_declined and hangs up
     g2 = client.post(f"/twilio/owner-conference-gather/{sid}?token={tok}", data={"Digits": "2"})
@@ -195,7 +195,7 @@ def test_owner_conference_whisper_and_press1_routes() -> None:
 
 @pytest.mark.asyncio
 async def test_au_ringback_tone_and_40ms_jitter_buffer() -> None:
-    from service_seeker.channels.voice.conference import generate_au_ringback_frames
+    from unhold.channels.voice.conference import generate_au_ringback_frames
 
     frames = generate_au_ringback_frames()
     assert len(frames) == 150  # 3.0s at 20ms per frame

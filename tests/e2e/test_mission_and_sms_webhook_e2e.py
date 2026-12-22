@@ -9,16 +9,16 @@ import httpx
 import pytest
 from twilio.request_validator import RequestValidator
 
-from service_seeker.app import create_app
-from service_seeker.channels.email.driver import EmailChannelDriver
-from service_seeker.channels.sms_driver import SmsChannelDriver
-from service_seeker.core.mission import (
+from unhold.app import create_app
+from unhold.channels.email.driver import EmailChannelDriver
+from unhold.channels.sms_driver import SmsChannelDriver
+from unhold.core.mission import (
     CandidateStatus,
     Mission,
     MissionCandidate,
     MissionStatus,
 )
-from service_seeker.core.models import ChannelType, SessionState
+from unhold.core.models import ChannelType, SessionState
 
 from .conftest import (
     InMemoryEmailTransport,

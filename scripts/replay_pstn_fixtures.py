@@ -1,7 +1,7 @@
 """Replay local chopped real-world PSTN Left-channel fixtures through `run_voice_pipeline`.
 
 Fixtures live strictly outside the git repository (default:
-`~/.local/share/service-seeker/replay_fixtures/manifest.json`) so real call audio
+`~/.local/share/unhold/replay_fixtures/manifest.json`) so real call audio
 and personal details are never committed to version control.
 
 Usage:
@@ -24,10 +24,10 @@ from typing import Any
 
 from starlette.websockets import WebSocketState
 
-from service_seeker.channels.voice.pipeline import run_voice_pipeline
-from service_seeker.config import get_settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession
+from unhold.channels.voice.pipeline import run_voice_pipeline
+from unhold.config import get_settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession
 
 
 class _ReplayTwilioWS:
@@ -297,7 +297,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--fixtures-dir",
-        default="~/.local/share/service-seeker/replay_fixtures",
+        default="~/.local/share/unhold/replay_fixtures",
         help="Directory containing local manifest.json and chopped WAV clips.",
     )
     parser.add_argument(

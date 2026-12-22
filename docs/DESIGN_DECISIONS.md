@@ -1,6 +1,6 @@
 # Design Principles & Decision Log
 
-This document records the core design principles and architectural decision records (ADRs) behind `service-seeker`. Its goal is to preserve **why** the system is built the way it is—including rejected alternatives and empirical lessons from live PSTN, email, SMS, and browser runs—so future changes do not accidentally re-introduce solved problems.
+This document records the core design principles and architectural decision records (ADRs) behind `unhold`. Its goal is to preserve **why** the system is built the way it is—including rejected alternatives and empirical lessons from live PSTN, email, SMS, and browser runs—so future changes do not accidentally re-introduce solved problems.
 
 ---
 
@@ -19,7 +19,7 @@ This document records the core design principles and architectural decision reco
 6. **Zero-LLM Handling of Sensitive Credentials & Human-Only Gates**
    Never pass 2FA/OTP codes, bank/card credentials, or passwords through an LLM when a direct human handoff (noVNC / SMS / 3-way owner conference) can handle it cleanly. Never bypass CAPTCHAs or WAF blocks.
 7. **Every Production Bug Becomes a Permanent Test**
-   Hermetic full-stack E2E tests (`tests/e2e/`) must exercise realistic production paths (including `.../service-seeker/` data directories, real FastAPI lifespans, real Chromium, real signed webhooks, and real OAuth PKCE) at \$0 in CI, complemented by opt-in `--live`/`--full` real-API harnesses for telephony and external services.
+   Hermetic full-stack E2E tests (`tests/e2e/`) must exercise realistic production paths (including `.../unhold/` data directories, real FastAPI lifespans, real Chromium, real signed webhooks, and real OAuth PKCE) at \$0 in CI, complemented by opt-in `--live`/`--full` real-API harnesses for telephony and external services.
 
 ---
 
@@ -61,7 +61,7 @@ This document records the core design principles and architectural decision reco
 - **Rationale:** Prevents mobile voicemail from ever bridging onto a live rep's line, keeps audio smooth under network jitter, and lets the assistant seamlessly resume after the owner hangs up.
 
 ### ADR-007: Forward-and-Hold (Option A) for Inbound Owner Emails
-- **Decision:** When the owner forwards an email to the assistant's inbox, `MailboxMonitor` verifies `SPF=pass`, `DKIM=pass`, `DMARC=pass`, stages the full email and safe attachments onto a matching or new `ServiceCase` (`case_attachments_dir`), archives the message under `ServiceSeeker/Handled`, and replies with the `case_id`—without autonomously launching outbound sessions. Forwarded vendor emails (FYI forwards) count as verified provider replies for `only_if_no_case_reply` scheduled follow-ups.
+- **Decision:** When the owner forwards an email to the assistant's inbox, `MailboxMonitor` verifies `SPF=pass`, `DKIM=pass`, `DMARC=pass`, stages the full email and safe attachments onto a matching or new `ServiceCase` (`case_attachments_dir`), archives the message under `Unhold/Handled`, and replies with the `case_id`—without autonomously launching outbound sessions. Forwarded vendor emails (FYI forwards) count as verified provider replies for `only_if_no_case_reply` scheduled follow-ups.
 - **Alternatives Rejected:**
   - *Autonomous email-to-outbound-session execution*: Lacked rich user context, risked unintended calls/emails on bare forwards, and couldn't cleanly handle missing phone numbers or portal logins.
   - *Excluding FYI forwards from `only_if_no_case_reply`*: Vendors frequently drop the assistant's CC and reply directly to the owner; forwarding that reply onto the case *should* suppress redundant scheduled chase calls.
@@ -88,9 +88,9 @@ This document records the core design principles and architectural decision reco
 - **Rationale:** Residential VoIP SIP trunks support 1 active outbound RTP stream and Chromium enforces a single `SingletonLock` per user data dir; queueing prevents dropped calls and browser crashes without blocking non-conflicting channels.
 
 ### ADR-012: Scoped Attachment Allowlist with `case_attachments_dir` Exemption
-- **Decision:** Validate every outbound attachment against `attachment_allowed_dirs`, a sensitive filename/extension/path deny-list (including `profile.yaml`, `recordings_dir`, `client_secret*.json`, `gcal_token_file`, `.env`, `.ssh`, `.git`), and symlink resolution—while narrowly exempting the `"service-seeker"` directory-part check **only** when the resolved path is strictly inside `case_attachments_dir`.
-- **Alternatives Rejected:** Removing `"service-seeker"` from `_SENSITIVE_DIR_PARTS` (would expose `cases.json`, `oauth_state.json`, `missions.json`).
-- **Rationale:** Unblocks forwarding attachments saved under `~/.local/share/service-seeker/case_attachments/` without weakening protection on state/secret files in the parent directory.
+- **Decision:** Validate every outbound attachment against `attachment_allowed_dirs`, a sensitive filename/extension/path deny-list (including `profile.yaml`, `recordings_dir`, `client_secret*.json`, `gcal_token_file`, `.env`, `.ssh`, `.git`), and symlink resolution—while narrowly exempting the `"unhold"` directory-part check **only** when the resolved path is strictly inside `case_attachments_dir`.
+- **Alternatives Rejected:** Removing `"unhold"` from `_SENSITIVE_DIR_PARTS` (would expose `cases.json`, `oauth_state.json`, `missions.json`).
+- **Rationale:** Unblocks forwarding attachments saved under `~/.local/share/unhold/case_attachments/` without weakening protection on state/secret files in the parent directory.
 
 ### ADR-013: Lightweight Async Google Calendar REST Client & Label-Stripping Privacy
 - **Decision:** Integrate Google Calendar via direct `httpx` REST v3 calls with a `0600` OAuth refresh token (`asyncio.Lock` around refresh; `fcntl.flock` only during short disk I/O, never across `await`). Ignore `transparent` (Free) and `declined` events, and strip trailing private labels from non-matching fallback `Available:` blocks before sharing availability externally.

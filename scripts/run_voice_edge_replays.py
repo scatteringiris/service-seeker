@@ -16,18 +16,18 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from service_seeker.channels.voice.pipeline import _resample_pcm16_mono, run_voice_pipeline
-from service_seeker.channels.voice.sip_bridge import InProcessWebSocketPair
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession
+from unhold.channels.voice.pipeline import _resample_pcm16_mono, run_voice_pipeline
+from unhold.channels.voice.sip_bridge import InProcessWebSocketPair
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession
 
-FIXTURES_DIR = Path.home() / ".local" / "share" / "service-seeker" / "test-fixtures"
+FIXTURES_DIR = Path.home() / ".local" / "share" / "unhold" / "test-fixtures"
 TELSTRA_WAV = Path(
-    "/home/antigravity/inbox/service-seeker-recordings/2026-11-23_093211_telstra_4498a4728a1c.wav"
+    "/home/antigravity/inbox/unhold-recordings/2026-11-23_093211_telstra_4498a4728a1c.wav"
 )
 OPTUS_WAV = Path(
-    "/home/antigravity/inbox/service-seeker-recordings/2026-11-19_160921_optus_fedca1163b2e.wav"
+    "/home/antigravity/inbox/unhold-recordings/2026-11-19_160921_optus_fedca1163b2e.wav"
 )
 
 

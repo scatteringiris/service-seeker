@@ -12,12 +12,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from twilio.request_validator import RequestValidator
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.channels.sms_driver import SmsChannelDriver
-from service_seeker.channels.sms_webhook import create_sms_webhook_router
-from service_seeker.config import Settings
-from service_seeker.core.case_store import CaseStore
-from service_seeker.core.mission import (
+from unhold.channels.base import ChannelDriver
+from unhold.channels.sms_driver import SmsChannelDriver
+from unhold.channels.sms_webhook import create_sms_webhook_router
+from unhold.config import Settings
+from unhold.core.case_store import CaseStore
+from unhold.core.mission import (
     CandidateStatus,
     Mission,
     MissionCandidate,
@@ -25,9 +25,9 @@ from service_seeker.core.mission import (
     MissionStatus,
     MissionStore,
 )
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.safety import SafetyError
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.safety import SafetyError
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _ControllableDriver(ChannelDriver):
@@ -165,7 +165,7 @@ async def test_mission_sms_owner_next_and_go_flow(tmp_path: Path) -> None:
     cases_file = tmp_path / "cases.json"
     missions_file = tmp_path / "missions.json"
     auth_token = "test_twilio_auth_token_123456"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
     settings = Settings(
         cases_state_file=str(cases_file),
         missions_state_file=str(missions_file),
@@ -328,7 +328,7 @@ async def test_mission_flagship_model_caps_and_sms_stop_optout(tmp_path: Path) -
     cases_file = tmp_path / "cases.json"
     missions_file = tmp_path / "missions.json"
     auth_token = "test_twilio_auth_token_999"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
     settings = Settings(
         cases_state_file=str(cases_file),
         missions_state_file=str(missions_file),

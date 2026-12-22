@@ -19,14 +19,14 @@ import time
 import wave
 from pathlib import Path
 
-from service_seeker.channels.voice.pipeline import run_voice_pipeline
-from service_seeker.channels.voice.sip_bridge import InProcessWebSocketPair
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession
+from unhold.channels.voice.pipeline import run_voice_pipeline
+from unhold.channels.voice.sip_bridge import InProcessWebSocketPair
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession
 
 OPTUS_WAV = Path(
-    "/home/antigravity/inbox/service-seeker-recordings/2026-11-19_160921_optus_fedca1163b2e.wav"
+    "/home/antigravity/inbox/unhold-recordings/2026-11-19_160921_optus_fedca1163b2e.wav"
 )
 
 

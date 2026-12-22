@@ -11,9 +11,9 @@ import argparse
 import asyncio
 from typing import Any
 
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.testing.realtime_rep_sim import RepPersona, run_simulated_call
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.testing.realtime_rep_sim import RepPersona, run_simulated_call
 
 
 def build_scenarios() -> dict[str, dict[str, Any]]:

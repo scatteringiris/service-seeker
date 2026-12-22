@@ -1,0 +1,26 @@
+[Unit]
+Description=Unhold Autonomous Customer Service Agent & MCP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=unhold
+Group=unhold
+WorkingDirectory=/opt/unhold
+EnvironmentFile=-/opt/unhold/.env
+ExecStart=/opt/unhold/.venv/bin/unhold --transport http
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=unhold
+StateDirectory=unhold
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/unhold /var/lib/unhold
+
+[Install]
+WantedBy=multi-user.target

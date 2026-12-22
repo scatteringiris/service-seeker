@@ -3,7 +3,7 @@
 Contains ZERO personal data itself:
 - In `--ci` mode (GitHub Actions): blocks tracked sensitive filenames and real API/private key patterns.
 - In `--staged` mode (local `.git/hooks/pre-commit`): also dynamically loads out-of-repo
-  `~/.config/service-seeker/profile.yaml` and `.env` (if present) and blocks any staged diff
+  `~/.config/unhold/profile.yaml` and `.env` (if present) and blocks any staged diff
   containing personal identity values, phone numbers, emails, account numbers, or private hosts.
 """
 
@@ -96,7 +96,7 @@ def _collect_local_pii_terms(repo_root: Path) -> list[tuple[str, str]]:
         terms.append((label, val))
 
     profile_path = Path(
-        os.environ.get("PROFILE_PATH", "~/.config/service-seeker/profile.yaml")
+        os.environ.get("PROFILE_PATH", "~/.config/unhold/profile.yaml")
     ).expanduser()
     if profile_path.is_file():
         try:

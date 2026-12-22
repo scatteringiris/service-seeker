@@ -11,9 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 from twilio.request_validator import RequestValidator
 
-from service_seeker.app import create_app
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.channels.portal.driver import (
+from unhold.app import create_app
+from unhold.channels.base import ChannelDriver
+from unhold.channels.portal.driver import (
     PortalChannelDriver,
     _PortalRuntime,
     extract_otp_code,
@@ -22,13 +22,13 @@ from service_seeker.channels.portal.driver import (
     is_high_risk_mutating_action,
     submit_otp_code,
 )
-from service_seeker.channels.sms_webhook import (
+from unhold.channels.sms_webhook import (
     create_sms_webhook_router,
     normalize_phone_number,
 )
-from service_seeker.config import Settings
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState
-from service_seeker.core.session_manager import ManagedSession, SessionManager
+from unhold.config import Settings
+from unhold.core.models import CaseBrief, ChannelType, SessionState
+from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _FakeDriver(ChannelDriver):
@@ -179,7 +179,7 @@ async def test_submit_otp_code_single_input_and_handoff_resume() -> None:
 
 def test_twilio_inbound_sms_webhook_signature_and_routing(tmp_path: Any) -> None:
     auth_token = "test_twilio_auth_token_12345"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
     settings = Settings(
         twilio_account_sid="AC_TEST_ACCOUNT_SID",
         twilio_auth_token=auth_token,
@@ -324,7 +324,7 @@ def test_twilio_inbound_sms_new_requests_and_commands() -> None:
     from fastapi import FastAPI
 
     auth_token = "test_twilio_auth_token_999"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
     settings = Settings(
         twilio_auth_token=auth_token,
         notify_sms_to="+61412345678",
@@ -412,7 +412,7 @@ def test_sms_hardening_cancel_ttl_dedupe_and_otp_redaction() -> None:
     from fastapi import FastAPI
 
     auth_token = "test_twilio_auth_token_hardening"
-    public_base = "https://portal.example.com/service-seeker"
+    public_base = "https://portal.example.com/unhold"
     settings = Settings(
         twilio_auth_token=auth_token,
         notify_sms_to="+61412345678",
@@ -546,7 +546,7 @@ def test_origin_check_mutating_guards_and_handoff_redaction() -> None:
         )
     )
     s.status.pending_question = (
-        "2FA required\nLive browser handoff: https://example.com/service-seeker/handoff/SECRET123/"
+        "2FA required\nLive browser handoff: https://example.com/unhold/handoff/SECRET123/"
     )
     mgr._sessions[s.status.session_id] = s
     listed = mgr.list_sessions()
@@ -557,7 +557,7 @@ def test_origin_check_mutating_guards_and_handoff_redaction() -> None:
 
 @pytest.mark.asyncio
 async def test_otp_routing_prefers_otp_session_and_caps_retries() -> None:
-    from service_seeker.channels.sms_webhook import _select_waiting_session
+    from unhold.channels.sms_webhook import _select_waiting_session
 
     mgr = SessionManager(settings=Settings(allow_unauthenticated_http=True))
     s_otp = ManagedSession(
@@ -684,7 +684,7 @@ async def test_capture_snapshot_retries_on_navigation_context_destroyed() -> Non
 
 
 def test_normalize_sms_text_gsm7_and_1200_cap() -> None:
-    from service_seeker.core.notifier import normalize_sms_text
+    from unhold.core.notifier import normalize_sms_text
 
     # Curly quotes, em-dash, ellipsis, and NBSP normalize to GSM-7 ASCII
     raw = "Next milestone \u201cWe\u2019ve got it\u201d \u2014 ETA\u00a0soon\u2026"

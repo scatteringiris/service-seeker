@@ -36,20 +36,20 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.channels.voice.driver import VoiceChannelDriver
-from service_seeker.config import Settings, get_settings
-from service_seeker.core.models import (
+from unhold.channels.base import ChannelDriver
+from unhold.channels.voice.driver import VoiceChannelDriver
+from unhold.config import Settings, get_settings
+from unhold.core.models import (
     TERMINAL_STATES,
     CaseBrief,
     ChannelType,
     SessionState,
     utc_now,
 )
-from service_seeker.core.scheduler import SessionScheduler
-from service_seeker.core.session_manager import ManagedSession, SessionManager
-from service_seeker.mcp.server import create_mcp_server
-from service_seeker.testing.realtime_rep_sim import RealtimeRepSimulator, RepPersona
+from unhold.core.scheduler import SessionScheduler
+from unhold.core.session_manager import ManagedSession, SessionManager
+from unhold.mcp.server import create_mcp_server
+from unhold.testing.realtime_rep_sim import RealtimeRepSimulator, RepPersona
 
 
 def _wav_channel_rms(wav_path: Path) -> tuple[float, float, float]:

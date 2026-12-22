@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from service_seeker.app import create_app
-from service_seeker.channels.base import ChannelDriver
-from service_seeker.core.case_store import CaseEvent
-from service_seeker.core.models import CaseBrief, ChannelType, SessionState, utc_now
-from service_seeker.core.session_manager import ManagedSession
+from unhold.app import create_app
+from unhold.channels.base import ChannelDriver
+from unhold.core.case_store import CaseEvent
+from unhold.core.models import CaseBrief, ChannelType, SessionState, utc_now
+from unhold.core.session_manager import ManagedSession
 
 from .conftest import make_e2e_settings
 
