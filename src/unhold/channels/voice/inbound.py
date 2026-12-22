@@ -197,11 +197,10 @@ def build_inbound_receptionist_prompt(
     _ = active_tasks  # retained for signature compatibility; matching is post-call only
     recording_clause = " Just letting you know this call may be recorded." if record_calls else ""
     intro_name = (
-        f"Hi, you've reached {assistant_first_name}, {owner_first_name}'s AI assistant."
+        f"Hi, this is {assistant_first_name}, {owner_first_name}'s AI assistant."
         f"{recording_clause} How can I help?"
         if assistant_first_name != "the assistant"
-        else f"Hi, you've reached {owner_first_name}'s AI assistant."
-        f"{recording_clause} How can I help?"
+        else f"Hi, this is {owner_first_name}'s AI assistant.{recording_clause} How can I help?"
     )
 
     return f"""You are {assistant_first_name}, {owner_first_name}'s personal AI assistant answering an incoming phone call on their behalf.
