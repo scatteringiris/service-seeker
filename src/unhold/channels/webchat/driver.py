@@ -630,6 +630,7 @@ class WebchatChannelDriver(ChannelDriver):
         deadline = loop.time() + self._widget_discovery_timeout
         launcher_clicked = False
         launcher_clicked_at = 0.0
+        launcher_retried = False
         child_launcher_clicked = False
         prechat_submitted = False
 
@@ -738,6 +739,17 @@ class WebchatChannelDriver(ChannelDriver):
                 # Some widgets (e.g. Sprinklr) open a menu-first iframe with a "Start chat" button
                 child_launcher_clicked = True
                 if await _try_click_launcher(page, child_frames_only=True):
+                    deadline = max(deadline, loop.time() + 10.0)
+                    await page.wait_for_timeout(1200)
+                    continue
+            elif (
+                not launcher_retried
+                and launcher_clicked_at > 0
+                and (loop.time() - launcher_clicked_at) >= 5.0
+            ):
+                # Some SPAs render the launcher button before attaching its JS click handler
+                launcher_retried = True
+                if await _try_click_launcher(page):
                     deadline = max(deadline, loop.time() + 10.0)
                     await page.wait_for_timeout(1200)
                     continue

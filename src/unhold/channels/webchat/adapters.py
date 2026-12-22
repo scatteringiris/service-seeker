@@ -143,15 +143,17 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
         ),
         messages_container_selectors=(
             ".messageArea",
+            ".embeddedMessagingConversation",
             "[role='log']",
-            "[aria-live]",
-            "[role='region']",
+            "body",
         ),
         remote_message_selectors=(
             ".chatMessage.agent",
             ".embeddedMessagingConversationMessage.agent",
             ".embeddedMessagingConversationMessage",
+            ".embeddedMessagingChatMessage",
             "[role='log'] [role='listitem']",
+            "embeddedmessaging-chat-message",
         ),
         input_selectors=(
             "textarea.chasitorText",
@@ -264,6 +266,7 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
         ),
         messages_container_selectors=(
             "[role='log']",
+            ".frame-content",
             "[aria-live='polite']",
             "[aria-live='assertive']",
             "[aria-live]",
@@ -282,6 +285,9 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
             ".message.bot",
             ".message.incoming",
             ".chat-message.remote",
+            ".workflowMessage",
+            ".messageContent",
+            ".operator",
         ),
         input_selectors=(
             "textarea[data-chat-input]",
@@ -309,6 +315,8 @@ KNOWN_WIDGET_ADAPTERS: tuple[WidgetAdapter, ...] = (
             "[data-quick-reply]",
             ".quick-replies button",
             ".quick-reply",
+            ".picklistOption",
+            ".frame-content button",
         ),
     ),
 )
@@ -373,7 +381,7 @@ class ChatSurface:
     frame: Any  # playwright.async_api.Frame
     messages_selector: str
     remote_message_selector: str
-    input_selector: str
+    input_selector: str | None
     send_button_selector: str | None
     quick_reply_selector: str
 
@@ -734,6 +742,12 @@ async def discover_chat_surface(
     return None
 
 
+_NON_CHAT_FRAME_URL_RE = re.compile(
+    r"(?:medallia|qualtrics|surveymonkey|typeform|doubleclick|googletagmanager|facebook\.com|twitter\.com|adsrvr|demdex)",
+    re.IGNORECASE,
+)
+
+
 async def _scan_frames_for_surface(page: Any) -> ChatSurface | None:
     frames = list(page.frames)
 
@@ -746,6 +760,8 @@ async def _scan_frames_for_surface(page: Any) -> ChatSurface | None:
     for adapter in KNOWN_WIDGET_ADAPTERS:
         for frame in ordered_frames:
             frame_url = (frame.url or "").lower()
+            if frame != page.main_frame and _NON_CHAT_FRAME_URL_RE.search(frame_url):
+                continue
             if adapter.frame_url_patterns and not any(
                 pat.lower() in frame_url for pat in adapter.frame_url_patterns
             ):
@@ -754,14 +770,22 @@ async def _scan_frames_for_surface(page: Any) -> ChatSurface | None:
             input_sel = await _first_visible_selector(frame, adapter.input_selectors)
             if not input_sel and adapter.name == "generic" and frame != page.main_frame:
                 input_sel = await _first_visible_selector(frame, ("input[type='text']",))
-            msg_sel = await _first_existing_selector(frame, adapter.messages_container_selectors)
-            if input_sel and msg_sel:
+            msg_sel = await _first_visible_selector(
+                frame, adapter.messages_container_selectors
+            ) or await _first_existing_selector(frame, adapter.messages_container_selectors)
+            has_menu_only = (
+                not input_sel
+                and msg_sel is not None
+                and frame != page.main_frame
+                and bool(await _first_visible_selector(frame, adapter.quick_reply_selectors))
+            )
+            if msg_sel and (input_sel or has_menu_only):
                 send_sel = await _first_visible_selector(frame, adapter.send_button_selectors)
                 remote_sel = ", ".join(adapter.remote_message_selectors)
                 qr_sel = ", ".join(adapter.quick_reply_selectors)
                 logger.info(
                     f"[Webchat] Discovered chat surface using adapter={adapter.name!r} "
-                    f"in frame={frame.url!r}"
+                    f"in frame={frame.url!r} (menu_only={has_menu_only})"
                 )
                 return ChatSurface(
                     adapter_name=adapter.name,
@@ -778,7 +802,41 @@ async def _scan_frames_for_surface(page: Any) -> ChatSurface | None:
 
 _OBSERVER_JS = r"""
 ({ messagesSelector, remoteSelector, quickReplySelector, callbackName }) => {
-    const container = document.querySelector(messagesSelector);
+    const deepQuerySelectorAll = (root, selector) => {
+        const out = [];
+        if (!root || !selector) return out;
+        const walk = (node) => {
+            try {
+                if (node.querySelectorAll) {
+                    for (const hit of node.querySelectorAll(selector)) out.push(hit);
+                    for (const el of node.querySelectorAll('*')) {
+                        if (el.shadowRoot) walk(el.shadowRoot);
+                    }
+                }
+            } catch (_e) {}
+        };
+        walk(root);
+        return out;
+    };
+
+    const deepQuerySelector = (root, selector) => {
+        const all = deepQuerySelectorAll(root, selector);
+        for (const el of all) {
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (r && r.width > 0 && r.height > 0) return el;
+        }
+        return all[0] || null;
+    };
+
+    let container = deepQuerySelector(document, messagesSelector);
+    if (!container) {
+        container = document.body;
+    } else if (container.getBoundingClientRect) {
+        const rect = container.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) {
+            container = document.body;
+        }
+    }
     if (!container) return { initialMessages: [], initialQuickReplies: [] };
 
     const emittedText = new WeakMap();
@@ -795,8 +853,8 @@ _OBSERVER_JS = r"""
         'lp_visitor',
         'lpc_message_visitor',
     ];
-    const CHROME_BUTTON_RE = /^(?:show more|show less|close|minimize|send|attach|emoji|sound|print|like|dislike|end chat|end conversation)$/i;
-    const STATUS_LINE_RE = /^(?:delivered|read|sent|sending|show more|show less|\d{1,2}:\d{2}\s*(?:am|pm)?)$/i;
+    const CHROME_BUTTON_RE = /^(?:show more|show less|close|close chat|go back|more actions|minimize|minimise|minimize chat pane|minimise chat pane|open the chat menu|minimize the chat window|send|attach|emoji|sound|print|like|dislike|end chat|end conversation)$/i;
+    const STATUS_LINE_RE = /^(?:delivered|read|sent|sending|just now|show more|show less|\d{1,2}:\d{2}\s*(?:am|pm)?)$/i;
 
     const isSelfElement = (el) => {
         let cur = el;
@@ -811,7 +869,7 @@ _OBSERVER_JS = r"""
                     if (cur.classList.contains(cls)) return true;
                 }
             }
-            cur = cur.parentElement;
+            cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
         }
         return false;
     };
@@ -880,7 +938,7 @@ _OBSERVER_JS = r"""
 
     const extractInitialMessage = (el) => {
         if (!el || isSelfElement(el)) return null;
-        const raw = (el.innerText || el.textContent || '').trim();
+        const raw = (el.innerText || '').trim();
         if (!raw || isTypingPlaceholder(raw)) return null;
         const clean = extractRemoteText(el, raw);
         emittedText.set(el, raw);
@@ -891,7 +949,7 @@ _OBSERVER_JS = r"""
 
     const collectQuickReplies = () => {
         if (!quickReplySelector) return [];
-        const btns = Array.from(document.querySelectorAll(quickReplySelector));
+        const btns = deepQuerySelectorAll(document, quickReplySelector);
         return btns
             .filter((b) => {
                 const style = window.getComputedStyle(b);
@@ -903,7 +961,7 @@ _OBSERVER_JS = r"""
 
     const collectCandidates = () => {
         if (remoteSelector) {
-            const matched = Array.from(container.querySelectorAll(remoteSelector));
+            const matched = deepQuerySelectorAll(container, remoteSelector);
             if (matched.length > 0) return matched;
         }
         return Array.from(container.children);
@@ -931,7 +989,7 @@ _OBSERVER_JS = r"""
 
     const scheduleNodeCheck = (node) => {
         if (!node || isSelfElement(node)) return;
-        const text = (node.innerText || node.textContent || '').trim();
+        const text = (node.innerText || '').trim();
         if (!text || isTypingPlaceholder(text)) return;
         if (emittedText.get(node) === text) return;
         const prevTimer = pendingTimers.get(node);
@@ -940,8 +998,8 @@ _OBSERVER_JS = r"""
             node,
             setTimeout(() => {
                 pendingTimers.delete(node);
-                if (!document.contains(node) || isSelfElement(node)) return;
-                const settled = (node.innerText || node.textContent || '').trim();
+                if (!node.isConnected || isSelfElement(node)) return;
+                const settled = (node.innerText || '').trim();
                 if (!settled || isTypingPlaceholder(settled)) return;
                 if (emittedText.get(node) === settled) return;
                 emittedText.set(node, settled);
@@ -953,8 +1011,29 @@ _OBSERVER_JS = r"""
         );
     };
 
+    const observedRoots = new WeakSet();
+    const attachShadowObservers = (root) => {
+        if (!root || observedRoots.has(root)) return;
+        observedRoots.add(root);
+        try {
+            observer.observe(root, {
+                childList: true,
+                subtree: true,
+                characterData: true,
+            });
+        } catch (_e) {}
+        try {
+            if (root.querySelectorAll) {
+                for (const el of root.querySelectorAll('*')) {
+                    if (el.shadowRoot) attachShadowObservers(el.shadowRoot);
+                }
+            }
+        } catch (_e) {}
+    };
+
     let qrTimer = null;
     const observer = new MutationObserver(() => {
+        attachShadowObservers(document.body);
         for (const node of collectCandidates()) {
             scheduleNodeCheck(node);
         }
@@ -973,11 +1052,7 @@ _OBSERVER_JS = r"""
         }
     });
 
-    observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-    });
+    attachShadowObservers(document.body);
 
     window.__serviceSeekerObserver = observer;
 
@@ -1031,6 +1106,20 @@ async def _record_sent_text_in_surface(surface: ChatSurface, text: str) -> None:
 
 async def send_message_in_surface(surface: ChatSurface, text: str) -> None:
     """Type `text` into the chat input and submit it via send button or Enter key."""
+    if not surface.input_selector:
+        # Menu-first widgets may reveal the text composer only after clicking a topic option
+        surface.input_selector = await _first_visible_selector(
+            surface.frame,
+            (
+                "textarea",
+                "input[type='text']",
+                "[contenteditable='true'][role='textbox']",
+                "[contenteditable='true']",
+            ),
+        )
+        if not surface.input_selector:
+            raise ValueError("Chat widget has no active text input (menu-only mode).")
+
     await _record_sent_text_in_surface(surface, text)
 
     input_loc = surface.frame.locator(surface.input_selector).first

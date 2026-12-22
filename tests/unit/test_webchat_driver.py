@@ -412,3 +412,58 @@ async def test_concurrent_user_data_dir_guard(tmp_path) -> None:
             pass
     finally:
         _ACTIVE_USER_DATA_DIRS.discard(resolved)
+
+
+@pytest.mark.asyncio
+async def test_shadow_dom_observer_launcher_dismiss_guard_and_survey_filter() -> None:
+    from playwright.async_api import async_playwright
+
+    from unhold.channels.webchat.adapters import (
+        _NON_CHAT_FRAME_URL_RE,
+        ChatSurface,
+        _try_click_launcher,
+        attach_mutation_observer,
+    )
+
+    assert _NON_CHAT_FRAME_URL_RE.search("https://survey.medallia.com.au/?x=1")
+    assert not _NON_CHAT_FRAME_URL_RE.search("https://auspost.my.site.com/ESWReceiverWeb/")
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(
+                """
+                <button aria-label="Close chat" id="close-btn" onclick="window._clicked='close'">Close chat</button>
+                <button id="start-btn" onclick="window._clicked='start'">Start chat</button>
+                <div id="shadow-host"></div>
+                <script>
+                  const host = document.getElementById('shadow-host');
+                  const root = host.attachShadow({ mode: 'open' });
+                  root.innerHTML = `
+                    <div role="log">
+                      <div class="embeddedMessagingConversationMessage">Hello from Shadow DOM bot!</div>
+                      <button class="quickReplyButton">Track parcel</button>
+                    </div>
+                  `;
+                </script>
+                """
+            )
+            clicked = await _try_click_launcher(page)
+            assert clicked is True
+            assert await page.evaluate("() => window._clicked") == "start"
+
+            surface = ChatSurface(
+                adapter_name="salesforce",
+                frame=page.main_frame,
+                messages_selector="[role='log']",
+                remote_message_selector=".embeddedMessagingConversationMessage",
+                input_selector=None,
+                send_button_selector=None,
+                quick_reply_selector=".quickReplyButton",
+            )
+            msgs, qrs = await attach_mutation_observer(surface)
+            assert any("Hello from Shadow DOM bot!" in m["text"] for m in msgs)
+            assert "Track parcel" in qrs
+        finally:
+            await browser.close()
