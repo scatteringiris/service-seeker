@@ -14,6 +14,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from unhold import __version__
 from unhold.channels.email.driver import EmailChannelDriver
 from unhold.channels.portal.driver import PortalChannelDriver
 from unhold.channels.sms_driver import SmsChannelDriver
@@ -267,11 +268,13 @@ def create_app(
         finally:
             if mailbox_monitor is not None:
                 await mailbox_monitor.stop()
+            await mission_runner.stop()
             await scheduler.stop()
+            await session_manager.shutdown()
 
     app = FastAPI(
         title="Unhold",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
     )
     app.state.settings = resolved_settings
@@ -290,7 +293,7 @@ def create_app(
         )
         return {
             "status": "ok",
-            "version": "0.1.0",
+            "version": __version__,
             "active_sessions": active_sessions,
             "sip_bridge_connected": resolved_hub.is_connected,
         }
@@ -383,12 +386,17 @@ def main(argv: list[str] | None = None) -> None:
         description="Multi-channel autonomous customer service seeking agent & MCP server.",
     )
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
         "--transport",
         choices=["http", "stdio", "sip-bridge"],
         default="http",
         help=(
             "Transport mode: 'http' runs FastAPI + Streamable HTTP MCP; "
-            "'stdio' runs stdio MCP; 'sip-bridge' runs the local Aussie Broadband SIP-to-WS bridge."
+            "'stdio' runs stdio MCP; 'sip-bridge' runs the local SIP-to-WS bridge."
         ),
     )
     parser.add_argument(

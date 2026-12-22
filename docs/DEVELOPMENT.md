@@ -4,12 +4,16 @@
 
 ```text
 src/unhold/
-├── app.py                     # FastAPI + Streamable HTTP MCP + CLI entrypoint (http / stdio / sip-bridge)
+├── app.py                     # FastAPI + Streamable HTTP MCP + CLI entrypoint (http / stdio / sip-bridge / --doctor)
 ├── config.py                  # Pydantic Settings (loaded from .env or UNHOLD_ENV_FILE)
-├── mcp/server.py              # FastMCP tool definitions (sessions, scheduler, mailbox, cases, missions, calendar)
+├── doctor.py                  # Read-only `unhold --doctor` self-diagnostic CLI
+├── mcp/
+│   ├── server.py              # FastMCP tool definitions (sessions, scheduler, mailbox, cases, missions, calendar)
+│   └── proxy.py               # `unhold-mcp-proxy` stdio-to-HTTP forwarder for shared daemon setups
 ├── core/
 │   ├── models.py              # ChannelType, SessionState, CaseBrief, SessionStatus, TranscriptTurn
-│   ├── session_manager.py     # ManagedSession lifecycle, CaseStore/Mission hooks, UserNotifier dispatch
+│   ├── attachments.py         # Stateless HMAC attachment tokens + pdftotext/pypdf extraction
+│   ├── session_manager.py     # ManagedSession lifecycle, CaseStore/Mission hooks, clean SIGTERM shutdown
 │   ├── case_store.py          # Persistent multi-channel ServiceCase store (cases.json + flock)
 │   ├── mission.py             # Persistent multi-candidate MissionStore & MissionRunner orchestrator
 │   ├── calendar.py            # Two-way async Google Calendar API v3 client (OAuth 2.0 + Free/Busy)

@@ -33,6 +33,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from loguru import logger
 from starlette.websockets import WebSocketState
 
+from unhold import __version__
 from unhold.config import Settings, get_settings
 from unhold.core.models import TERMINAL_STATES, SessionState
 from unhold.core.safety import format_sip_dial_string, is_disallowed_ip
@@ -861,7 +862,7 @@ class SipCallSession:
             f"CSeq: {cseq} INVITE",
             f"Contact: {self._contact_header()}",
             "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE",
-            "User-Agent: Unhold-SIPBridge/0.1",
+            f"User-Agent: Unhold-SIPBridge/{__version__}",
         ]
         if auth_header_name and auth_header_value:
             lines.append(f"{auth_header_name}: {auth_header_value}")

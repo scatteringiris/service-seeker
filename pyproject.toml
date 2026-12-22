@@ -1,9 +1,18 @@
 [project]
 name = "unhold"
-version = "0.1.0"
+version = "1.0.0"
 description = "Unhold: multi-channel autonomous customer service MCP agent (Voice IVR/Hold/S2S, Portals, Webchat, Webforms, Email & SMS)"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
+keywords = ["mcp", "voice-ai", "sip", "twilio", "playwright", "personal-assistant", "automation"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Communications :: Telephony",
+]
 dependencies = [
     "pipecat-ai[openai,rnnoise,silero]>=1.16.0,<1.17.0",
     "mcp[cli]>=2.0.0,<3.0.0",
@@ -31,8 +40,15 @@ dev = [
     "ruff>=0.8.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/scatteringiris/unhold"
+Repository = "https://github.com/scatteringiris/unhold"
+Documentation = "https://github.com/scatteringiris/unhold/blob/main/docs/SETUP.md"
+Issues = "https://github.com/scatteringiris/unhold/issues"
+
 [project.scripts]
 unhold = "unhold.app:main"
+unhold-mcp-proxy = "unhold.mcp.proxy:main"
 
 [build-system]
 requires = ["hatchling"]

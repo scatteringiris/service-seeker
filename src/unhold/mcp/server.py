@@ -11,6 +11,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from unhold import __version__
 from unhold.channels.email.driver import EmailChannelDriver
 from unhold.channels.email.mailbox_monitor import MailboxMonitor
 from unhold.channels.portal.driver import PortalChannelDriver
@@ -237,7 +238,7 @@ def create_mcp_server(
         name="unhold",
         title="Unhold",
         instructions=_SERVER_INSTRUCTIONS,
-        version="0.1.0",
+        version=__version__,
     )
 
     def _has_local_session(session_id: str) -> bool:

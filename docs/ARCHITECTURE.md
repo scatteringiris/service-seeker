@@ -114,11 +114,12 @@ Implemented in `channels/voice/conference.py`, `pipeline.py`, and `inbound.py`:
 
 ---
 
-## 9. Two-Way Google Calendar Integration (`core/calendar.py`)
+## 9. Two-Way Google Calendar & Read-Only iCloud CalDAV (`core/calendar.py`)
 
-- Lightweight async REST v3 client (`httpx`, zero heavy Google SDKs) backed by a `0600` OAuth 2.0 refresh token file (`~/.config/unhold/gcal_token.json`, created once via `scripts/setup_gcal_oauth.py`). Concurrent token refreshes are serialized via an `asyncio.Lock` while holding `fcntl.flock` only during short disk reads/writes (never across an `await`).
-- **Availability reading:** Prioritizes explicit `Available` / `Available: <topic>` events on the assistant's shared calendar and falls back to weekday business-hours Free/Busy across the assistant's calendar + any configured `GCAL_FREEBUSY_CALENDAR_IDS`. Ignores `"transparent"` (Free) and declined events, and strips private trailing labels from non-matching fallback `Available:` blocks so personal notes never leak into outbound prompts or SMS.
-- **Booking creation:** `create_calendar_event` writes confirmed appointments to the assistant's calendar and optionally invites the owner so bookings sync immediately to phone and Mac. `MissionRunner.start_mission` auto-populates `availability` from Google Calendar when omitted.
+- Lightweight async Google Calendar API v3 client (`httpx`, zero heavy SDKs) supporting **Google Cloud Service Account RS256 JWT** (zero 7-day expiry, recommended) or standard OAuth 2.0 refresh tokens (`~/.config/unhold/gcal_token.json`). Service Account `token_uri` is host-validated (`https://*.googleapis.com`), and concurrent OAuth refreshes are serialized via an `asyncio.Lock` while holding `fcntl.flock` only during short disk reads/writes.
+- **Optional Read-Only Apple iCloud CalDAV (`ICloudCalDAVClient`):** Merges personal/family Apple Calendar events (with RFC 5545 `DURATION` support and strict `https://*.icloud.com` host/redirect validation) strictly read-only into `list_events()` and `get_availability()` with an explicit work-diary caveat.
+- **Availability reading:** Prioritizes explicit `Available` / `Available: <topic>` events on the assistant's shared calendar and falls back to weekday business-hours Free/Busy across Google + iCloud calendars. Ignores `"transparent"` (Free) and declined events, and strips private trailing labels from non-matching fallback `Available:` blocks so personal notes never leak into outbound prompts or SMS.
+- **Booking creation:** `create_calendar_event` writes confirmed appointments to the assistant's Google Calendar and optionally invites the owner so bookings sync immediately to phone and Mac. `MissionRunner.start_mission` auto-populates `availability` from Calendar when omitted.
 
 ---
 
@@ -137,7 +138,9 @@ Implemented in `channels/voice/conference.py`, `pipeline.py`, and `inbound.py`:
 - `GET /.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` — OAuth 2.1 discovery for Claude, ChatGPT, and Gemini connectors.
 - `POST /oauth/register`, `GET/POST /oauth/authorize`, `POST /oauth/token`, `POST /oauth/revoke` — Single-user OAuth 2.1 + PKCE (`S256`) + DCR server.
 - `POST /twilio/sms` — Signed Twilio inbound SMS webhook (owner commands + external SMS receptionist).
-- `POST /twilio/voice-inbound`, `WS /twilio/voice-ws/{session_id}` — Signed inbound voice receptionist webhook and Twilio Media Streams WebSocket.
+- `POST /twilio/voice-inbound`, `WS /twilio/voice-ws/{session_id}` — Signed inbound voice receptionist webhook (with `_PrewarmedTwilioWebSocket` ringback pre-warm for ~150 ms post-answer speech) and Twilio Media Streams WebSocket.
+- `GET /attachments/{token}/{filename}` — Stateless HMAC-SHA256 short-lived download endpoint for Case/Portal attachments (`Content-Security-Policy: default-src 'none'; sandbox`).
+- `GET /handoff/{token}/`, `GET /unhold/handoff/{token}/`, `POST .../resume`, `WS .../websockify` — On-demand token-gated noVNC live browser takeover gateway (port `6080`, supporting Docker+Caddy, direct VPS, and SSH-tunnel deployments).
 - `POST /twilio/owner-conference-twiml/{session_id}`, `POST /twilio/owner-conference-gather/{session_id}`, `POST /twilio/owner-conference-status/{session_id}`, `WS /twilio/owner-leg-ws/{session_id}` — Live 3-way owner conferencing whisper, Press-1 screen, status callback, and media bridge.
 - `POST /twiml/{session_id}`, `WS /ws/{session_id}`, `POST /status-callback/{session_id}` — Outbound Twilio voice TwiML, media WebSocket, and call lifecycle webhook.
 - `WS /sip-bridge/control` — Authenticated remote SIP bridge control channel.

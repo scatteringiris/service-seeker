@@ -30,7 +30,7 @@ services:
       PORT: "8765"
       WEBCHAT_HANDOFF_HOST: "0.0.0.0"
       PROFILE_PATH: "/config/profile.yaml"
-      GCAL_TOKEN_FILE: "/config/gcal_token.json"
+      GCAL_TOKEN_FILE: "/data/gcal_token.json"
       ATTACHMENT_ALLOWED_DIRS: '["/inbox"]'
       RECORDINGS_DIR: "/data/recordings"
       CASE_ATTACHMENTS_DIR: "/data/case_attachments"

@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -77,3 +78,14 @@ jobs:
           done
           echo "Container failed healthcheck"
           exit 1
+
+      - name: Build full browser Docker image (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          docker build --build-arg INSTALL_BROWSER=true -t unhold:ci-full .
+          docker run --rm \
+            -e PROFILE_PATH="" \
+            -e PUBLIC_BASE_URL=https://assistant.example.com \
+            -e WEBCHAT_HANDOFF_ENABLED=true \
+            unhold:ci-full --doctor --offline | tee /tmp/full-doctor.txt
+          grep -q "Xvfb, x11vnc, websockify found" /tmp/full-doctor.txt

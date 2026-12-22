@@ -59,6 +59,13 @@ def validate_profile_schema(profile_path: str) -> DoctorCheck:
             f"Profile file not found at {path}",
             f"Copy profile.example.yaml to {path} && chmod 600 {path}",
         )
+    if path.is_dir():
+        return DoctorCheck(
+            "profile.yaml schema",
+            "FAIL",
+            f"{path} is a directory (often created by Docker when profile.yaml is missing on first boot)",
+            f"Run: rm -rf {path} && cp profile.example.yaml {path} && chmod 600 {path}",
+        )
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except Exception as exc:

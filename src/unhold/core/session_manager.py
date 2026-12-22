@@ -8,6 +8,8 @@ import secrets
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
+from loguru import logger
+
 if TYPE_CHECKING:
     from unhold.core.notifier import UserNotifier
 
@@ -399,3 +401,29 @@ class SessionManager:
         if session.status.state not in TERMINAL_STATES:
             session.set_state(SessionState.CANCELLED, detail=reason)
         return session.status.model_copy(deep=True)
+
+    async def shutdown(self, *, timeout_per_session: float = 5.0) -> None:
+        """Best-effort teardown of active ephemeral sessions (voice/browser) on SIGTERM.
+
+        Persisted async channels (`email` and `sms`) are left intact so threads resume cleanly
+        after restart.
+        """
+        ephemeral = [
+            s
+            for s in list(self._sessions.values())
+            if s.status.state not in TERMINAL_STATES
+            and s.brief.channel not in (ChannelType.EMAIL, ChannelType.SMS)
+        ]
+        for sess in ephemeral:
+            try:
+                await asyncio.wait_for(
+                    self.end_session(
+                        sess.status.session_id,
+                        reason="Server shutting down",
+                    ),
+                    timeout=timeout_per_session,
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"[SessionManager] Shutdown cleanup error for {sess.status.session_id}: {exc}"
+                )

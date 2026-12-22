@@ -97,12 +97,14 @@ async def test_full_mcp_and_voice_webhook_lifecycle() -> None:
     mcp_server = app.state.mcp_server
 
     with TestClient(app) as client:
+        from unhold import __version__
+
         # 1. Initial health check: zero active sessions
         health = client.get("/health")
         assert health.status_code == 200
         assert health.json() == {
             "status": "ok",
-            "version": "0.1.0",
+            "version": __version__,
             "active_sessions": 0,
             "sip_bridge_connected": False,
         }

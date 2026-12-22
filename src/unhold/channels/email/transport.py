@@ -501,21 +501,32 @@ class GmailSmtpImapTransport:
     def _archive_sync(self, uids: list[str], label: str) -> int:
         archived = 0
         safe_label = label.strip().replace('"', "")
+        fallback_label = safe_label.replace("/", "-") if "/" in safe_label else ""
+        active_label = safe_label
         with imaplib.IMAP4_SSL(self._imap_host, self._imap_port) as imap:
             imap.login(self._username, self._app_password)
-            if safe_label:
+            if active_label:
                 try:
-                    imap.create(f'"{safe_label}"')
+                    imap.create(f'"{active_label}"')
                 except Exception:
                     pass  # Label already exists
             imap.select("INBOX", readonly=False)
             for uid_str in uids:
                 try:
-                    if safe_label:
-                        c_status, _ = imap.uid("COPY", uid_str, f'"{safe_label}"')
+                    if active_label:
+                        c_status, _ = imap.uid("COPY", uid_str, f'"{active_label}"')
+                        if c_status != "OK" and fallback_label and active_label != fallback_label:
+                            # Non-Gmail servers with '.' hierarchy delimiters reject '/' in folder names
+                            try:
+                                imap.create(f'"{fallback_label}"')
+                            except Exception:
+                                pass
+                            c_status, _ = imap.uid("COPY", uid_str, f'"{fallback_label}"')
+                            if c_status == "OK":
+                                active_label = fallback_label
                         if c_status != "OK":
                             logger.warning(
-                                f"[Email] Failed to apply label {safe_label!r} to UID {uid_str}; skipping archive"
+                                f"[Email] Failed to apply label {active_label!r} to UID {uid_str}; skipping archive"
                             )
                             continue
                     imap.uid("STORE", uid_str, "+FLAGS", r"(\Seen \Deleted)")
@@ -524,5 +535,5 @@ class GmailSmtpImapTransport:
                     logger.warning(f"[Email] Failed archiving UID {uid_str}: {exc}")
             if archived > 0:
                 imap.expunge()
-        logger.info(f"[Email] Archived {archived}/{len(uids)} message(s) to label={safe_label!r}")
+        logger.info(f"[Email] Archived {archived}/{len(uids)} message(s) to label={active_label!r}")
         return archived

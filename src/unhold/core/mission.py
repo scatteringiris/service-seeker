@@ -420,6 +420,16 @@ class MissionRunner:
                 if t is not None and not t.done():
                     t.cancel()
 
+    async def stop(self) -> None:
+        """Cancel all pending mission escalation timers during daemon shutdown."""
+        tasks = list(self._escalation_tasks.values())
+        self._escalation_tasks.clear()
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _end_sibling_sessions(
         self, mission: Mission, *, exclude_session_id: str = ""
     ) -> None:
