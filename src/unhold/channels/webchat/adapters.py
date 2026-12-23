@@ -831,9 +831,9 @@ _OBSERVER_JS = r"""
     let container = deepQuerySelector(document, messagesSelector);
     if (!container) {
         container = document.body;
-    } else if (container.getBoundingClientRect) {
-        const rect = container.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) {
+    } else {
+        const cStyle = window.getComputedStyle ? window.getComputedStyle(container) : null;
+        if (cStyle && (cStyle.display === 'none' || cStyle.visibility === 'hidden')) {
             container = document.body;
         }
     }
@@ -959,12 +959,13 @@ _OBSERVER_JS = r"""
             .filter((t) => Boolean(t) && !CHROME_BUTTON_RE.test(t));
     };
 
+    const IGNORED_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META']);
     const collectCandidates = () => {
         if (remoteSelector) {
             const matched = deepQuerySelectorAll(container, remoteSelector);
             if (matched.length > 0) return matched;
         }
-        return Array.from(container.children);
+        return Array.from(container.children).filter((el) => !IGNORED_TAGS.has(el.tagName));
     };
 
     const initialMessages = [];
