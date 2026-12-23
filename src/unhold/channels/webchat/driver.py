@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -135,12 +136,24 @@ async def acquire_browser_profile(
     # Clean stale Chromium ProcessSingleton locks left behind by crashes or Docker container recreates
     prof_path = Path(profile_dir)
     if prof_path.is_dir():
-        for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-            lock_file = prof_path / lock_name
-            if lock_file.exists() or lock_file.is_symlink():
-                with contextlib.suppress(OSError):
-                    lock_file.unlink()
-                    logger.info(f"[BrowserQueue] Removed stale Chromium lock {lock_file}")
+        live_lock = False
+        singleton_lock = prof_path / "SingletonLock"
+        if singleton_lock.is_symlink():
+            try:
+                target = os.readlink(singleton_lock)
+                host_part, _, pid_part = target.rpartition("-")
+                if host_part == socket.gethostname() and pid_part.isdigit():
+                    os.kill(int(pid_part), 0)
+                    live_lock = True
+            except OSError:
+                live_lock = False
+        if not live_lock:
+            for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                lock_file = prof_path / lock_name
+                if lock_file.exists() or lock_file.is_symlink():
+                    with contextlib.suppress(OSError):
+                        lock_file.unlink()
+                        logger.info(f"[BrowserQueue] Removed stale Chromium lock {lock_file}")
     try:
         yield profile_dir
     finally:

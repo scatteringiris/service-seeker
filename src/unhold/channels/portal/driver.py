@@ -914,6 +914,7 @@ class _PortalRuntime:
     download_tasks: list[asyncio.Task[None]] = field(default_factory=list)
     downloads_dir: Path | None = None
     display: str = ""
+    local_headed: bool = False
     handoff_gateway: WebchatHandoffGateway | None = None
     waiting_for_otp: bool = False
 
@@ -1066,6 +1067,34 @@ class PortalChannelDriver(ChannelDriver):
         # or noVNC is needed as a fallback.
         if is_otp_challenge or not runtime.display or not self._settings.webchat_handoff_enabled:
             if not is_otp_challenge:
+                if (
+                    not runtime.display
+                    and runtime.local_headed
+                    and self._settings.webchat_handoff_enabled
+                ):
+                    prompt = (
+                        f"{reason}\n"
+                        "Complete verification in the open Unhold Chromium window, then reply 'done'."
+                    )
+                    session.status.pending_question = prompt
+                    session.set_state(SessionState.NEEDS_USER_INPUT, detail=reason)
+                    try:
+                        await asyncio.wait_for(runtime.instruction_queue.get(), timeout=timeout)
+                    except TimeoutError:
+                        session.status.pending_question = None
+                        session.record_action(
+                            "portal_handoff_timeout", f"Timed out after {timeout:.0f}s"
+                        )
+                        return False
+                    session.status.pending_question = None
+                    session.record_action(
+                        "portal_handoff_resumed", "User resumed portal automation (local desktop)"
+                    )
+                    session.set_state(
+                        SessionState.IN_CONVERSATION,
+                        detail="Resumed portal automation after local desktop handoff",
+                    )
+                    return True
                 session.status.pending_question = reason
                 session.set_state(SessionState.NEEDS_USER_INPUT, detail=reason)
                 return False
@@ -1437,6 +1466,7 @@ class PortalChannelDriver(ChannelDriver):
                 )
 
             launch_env: dict[str, str] | None = None
+            runtime.local_headed = not use_headless
             if not use_headless:
                 existing_disp = os.environ.get("DISPLAY", "").strip()
                 if existing_disp:

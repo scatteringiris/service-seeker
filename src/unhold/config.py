@@ -126,10 +126,29 @@ class Settings(BaseSettings):
 
         if not (self.gcal_timezone or "").strip():
             resolved_tz = ""
-            # 1. Check host /etc/timezone or TZ env var
-            env_tz = (os.environ.get("TZ") or "").strip()
-            if env_tz and "/" in env_tz:
-                resolved_tz = env_tz
+            # 1. Check profile.yaml identity.timezone (especially helpful inside UTC Docker containers)
+            if (self.profile_path or "").strip():
+                try:
+                    from pathlib import Path
+
+                    import yaml
+
+                    p = Path(self.profile_path).expanduser()
+                    if p.is_file():
+                        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+                        if isinstance(data, dict):
+                            ident = data.get("identity") or {}
+                            if isinstance(ident, dict):
+                                ptz = str(ident.get("timezone") or "").strip()
+                                if ptz and "/" in ptz:
+                                    resolved_tz = ptz
+                except Exception:
+                    pass
+            # 2. Check TZ env var or host /etc/timezone / /etc/localtime
+            if not resolved_tz:
+                env_tz = (os.environ.get("TZ") or "").strip()
+                if env_tz and "/" in env_tz:
+                    resolved_tz = env_tz
             if not resolved_tz:
                 try:
                     with open("/etc/timezone", encoding="utf-8") as fh:

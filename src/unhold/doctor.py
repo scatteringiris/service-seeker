@@ -11,6 +11,7 @@ import os
 import shutil
 import socket
 import stat
+import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -177,12 +178,14 @@ def _check_binaries(settings: Settings) -> list[DoctorCheck]:
         from playwright.sync_api import sync_playwright
 
         # Check cached Playwright browser directories without launching Chromium
-        pw_browsers_dir = Path(
-            os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or (Path.home() / ".cache" / "ms-playwright")
-        )
-        has_chromium = pw_browsers_dir.is_dir() and any(pw_browsers_dir.glob("chromium-*"))
-        if not has_chromium and Path("/ms-playwright").is_dir():
-            has_chromium = any(Path("/ms-playwright").glob("chromium-*"))
+        pw_candidates = [
+            Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
+            if os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+            else Path.home() / ".cache" / "ms-playwright",
+            Path.home() / "Library" / "Caches" / "ms-playwright",
+            Path("/ms-playwright"),
+        ]
+        has_chromium = any(d.is_dir() and any(d.glob("chromium-*")) for d in pw_candidates)
         _ = sync_playwright
         if has_chromium:
             checks.append(
@@ -220,20 +223,29 @@ def _check_binaries(settings: Settings) -> list[DoctorCheck]:
         )
 
     if settings.webchat_handoff_enabled:
-        missing = [b for b in ("Xvfb", "x11vnc", "websockify") if not shutil.which(b)]
-        if missing:
+        if sys.platform == "darwin":
             checks.append(
                 DoctorCheck(
                     "noVNC handoff binaries",
-                    "WARN",
-                    f"Missing: {', '.join(missing)}",
-                    "Install xvfb x11vnc novnc websockify (or set WEBCHAT_HANDOFF_ENABLED=false).",
+                    "PASS",
+                    "macOS native desktop window handoff (Xvfb/noVNC not required)",
                 )
             )
         else:
-            checks.append(
-                DoctorCheck("noVNC handoff binaries", "PASS", "Xvfb, x11vnc, websockify found")
-            )
+            missing = [b for b in ("Xvfb", "x11vnc", "websockify") if not shutil.which(b)]
+            if missing:
+                checks.append(
+                    DoctorCheck(
+                        "noVNC handoff binaries",
+                        "WARN",
+                        f"Missing: {', '.join(missing)}",
+                        "Install xvfb x11vnc novnc websockify (or set WEBCHAT_HANDOFF_ENABLED=false).",
+                    )
+                )
+            else:
+                checks.append(
+                    DoctorCheck("noVNC handoff binaries", "PASS", "Xvfb, x11vnc, websockify found")
+                )
     return checks
 
 
