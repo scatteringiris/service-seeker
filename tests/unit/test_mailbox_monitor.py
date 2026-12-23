@@ -1370,10 +1370,18 @@ async def test_owner_cc_outbound_email_logs_as_outbound_owner_note_not_provider_
     updated = case_store.get_case(ins_case.case_id)
     assert any(
         ev.event_type == "owner_note"
-        and ev.direction == "outbound"
+        and ev.direction == "internal"
         and ev.metadata.get("owner_cc_outbound") is True
         for ev in updated.timeline
     )
+    # Must NOT trick first-time assistant emails/SMS into skipping introduction
+    assert (
+        case_store.build_case_context_facts(ins_case.case_id).get("has_prior_outbound_contact")
+        is None
+    )
+    # Confirmation receipt must NOT thread into the live vendor email chain
+    assert transport.sent[-1]["subject"].startswith("[Unhold] Logged to case")
+    assert transport.sent[-1]["in_reply_to"] is None
 
     scheduler = SessionScheduler(session_manager=sm, settings=settings)
     try:
@@ -1391,3 +1399,68 @@ async def test_owner_cc_outbound_email_logs_as_outbound_owner_note_not_provider_
         assert await scheduler._check_case_skip_reason(job) is None
     finally:
         await scheduler.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("to_addr", "cc_addr", "subject", "body"),
+    [
+        # Both provider and assistant in To:
+        ("claims@acme.example, assistant@example.com", "", "Re: CLM-1", "Copying my PA here."),
+        # Assistant Bcc'd (only provider in To:)
+        ("claims@acme.example", "", "Re: CLM-1", "Hi team, my PA will call."),
+        # Owner forwards quote TO provider with assistant CC'd
+        ("claims@acme.example", "assistant@example.com", "Fwd: Repair quote", "Attached quote."),
+        # Plain direct status note from owner to assistant (no Fwd, no forward delimiter)
+        ("assistant@example.com", "", "CLM-1 update", "FYI I dropped the car off today."),
+    ],
+)
+async def test_owner_email_variants_log_as_internal_owner_note(
+    tmp_path: Path, to_addr: str, cc_addr: str, subject: str, body: str
+) -> None:
+    from unhold.core.case_store import CaseStore
+
+    settings = _make_settings(tmp_path)
+    case_store = CaseStore(tmp_path / "cases.json")
+    c = case_store.create_case(
+        company_name="Acme Insurance",
+        title="Claim follow-up",
+        overall_goal="Get ETA",
+        references={"claim_number": "CLM-1"},
+    )
+    transport = _FakeTransport(
+        inbox=[
+            InboundEmail(
+                uid="101",
+                message_id="<owner-var@example.com>",
+                in_reply_to="",
+                references=[],
+                from_addr="owner@example.com",
+                to_addr=to_addr,
+                cc_addr=cc_addr,
+                subject=subject,
+                body_text=body,
+                auth_results=_VALID_OWNER_AUTH,
+            )
+        ]
+    )
+    llm = _FakeLLM([{"intent": "log_to_case", "case_id": c.case_id, "case_summary": body}])
+    notifier = UserNotifier(settings, email_transport=transport)
+    sm = SessionManager(settings=settings, notifier=notifier, case_store=case_store)
+    email_driver = EmailChannelDriver(
+        settings=settings, transport=transport, enable_background_polling=False
+    )
+    monitor = MailboxMonitor(
+        session_manager=sm,
+        email_driver=email_driver,
+        notifier=notifier,
+        settings=settings,
+        transport=transport,
+        llm_client=llm,
+    )
+    await monitor.run_sweep(archive_noise=True, notify_digest=True)
+    updated = case_store.get_case(c.case_id)
+    assert any(
+        ev.event_type == "owner_note" and ev.direction == "internal" for ev in updated.timeline
+    )
+    assert not any(ev.event_type == "inbound_email" for ev in updated.timeline)

@@ -655,6 +655,29 @@ class MailboxMonitor:
                                 # CC'd assistant, or sent a bare/FYI forward -> log only so assistant
                                 # never double-emails or acts on unfenced forwarded content.
                                 self._email_driver.record_owner_cc_reply(matched_session, msg)
+                                if (
+                                    matched_session.brief.case_id
+                                    and self._session_manager.case_store is not None
+                                ):
+                                    from unhold.core.case_store import CaseEvent
+
+                                    with contextlib.suppress(Exception):
+                                        self._session_manager.case_store.record_event(
+                                            matched_session.brief.case_id,
+                                            CaseEvent(
+                                                event_type="owner_note",
+                                                channel="email",
+                                                direction="internal",
+                                                summary=(
+                                                    f"Owner emailed thread directly: "
+                                                    f"{(msg.body_text or msg.subject or '')[:240]}"
+                                                ),
+                                                metadata={
+                                                    "owner_cc_outbound": True,
+                                                    "subject": (msg.subject or "")[:160],
+                                                },
+                                            ),
+                                        )
                                 summary["owner_cc_logged"] += 1
                                 self._mark_processed(msg.message_id)
                                 self._save_state()
@@ -1025,21 +1048,28 @@ class MailboxMonitor:
         )
         saved_paths = [item["path"] for item in saved_attachments]
 
-        # Distinguish an owner-CC'd outbound email to an external provider (e.g. To: claims@vero.com.au,
-        # Cc: assistant@...) from an owner-forwarded provider reply (To: assistant@... or Fwd:).
-        # CC'd outbound owner emails must be logged as outbound owner_notes so they never trick
-        # `only_if_no_reply_since` scheduled follow-ups into thinking the provider replied!
+        # Three-way classification so only genuine owner-forwarded provider replies count as
+        # `inbound_email` (which suppresses conditional `only_if_no_reply_since` follow-ups):
+        # 1. Any external recipient in To:/Cc: -> owner emailing provider (To+Cc, both in To, Bcc,
+        #    or Fwd to provider) -> `owner_note` (`direction="internal"`, `owner_cc_outbound=True`).
+        # 2. Sent solely to assistant AND explicit Fwd:/forward delimiter -> forwarded provider reply
+        #    -> `inbound_email` (`direction="inbound"`).
+        # 3. Direct status note from owner to assistant (no external recipient, no forward) ->
+        #    `owner_note` (`direction="internal"`).
         assistant_addr = (self._settings.email_username or "").strip().lower()
-        to_lower = (msg.to_addr or "").lower()
-        cc_lower = (msg.cc_addr or "").lower()
+        owner_lower = (
+            (self._settings.email_cc_address or self._settings.notify_email or msg.from_addr or "")
+            .strip()
+            .lower()
+        )
+        from_addrs = _extract_recipient_emails(msg.from_addr)
+        all_recips = _extract_recipient_emails(msg.to_addr) | _extract_recipient_emails(msg.cc_addr)
+        ext_recips = all_recips - ({assistant_addr, owner_lower} | from_addrs)
         subj_l = (msg.subject or "").lstrip().lower()
         is_explicit_forward = subj_l.startswith(("fwd:", "fw:"))
-        is_owner_cc_outbound = bool(
-            assistant_addr
-            and not is_explicit_forward
-            and assistant_addr in cc_lower
-            and assistant_addr not in to_lower
-            and to_lower.strip()
+        is_owner_cc_outbound = bool(ext_recips)
+        is_forwarded_provider_reply = (not is_owner_cc_outbound) and bool(
+            is_explicit_forward or fwd_match is not None
         )
 
         event_meta: dict[str, Any] = {
@@ -1059,9 +1089,9 @@ class MailboxMonitor:
         case_store.record_event(
             matched.case_id,
             CaseEvent(
-                event_type="owner_note" if is_owner_cc_outbound else "inbound_email",
+                event_type="inbound_email" if is_forwarded_provider_reply else "owner_note",
                 channel="email",
-                direction="outbound" if is_owner_cc_outbound else "inbound",
+                direction="inbound" if is_forwarded_provider_reply else "internal",
                 summary=case_summary[:500],
                 metadata=event_meta,
             ),
@@ -1093,9 +1123,19 @@ class MailboxMonitor:
             f"(attachments={len(saved_paths)})"
         )
 
-        reply_subject = (
-            msg.subject if msg.subject.lower().startswith("re:") else f"Re: {msg.subject}"
-        )
+        if is_owner_cc_outbound:
+            # Do not thread internal PA confirmation receipts into a live external vendor chain
+            reply_subject = (
+                f"[Unhold] Logged to case {updated_case.case_id}: {clean_subj or msg.subject}"
+            )
+            reply_in_reply_to = None
+            reply_references = None
+        else:
+            reply_subject = (
+                msg.subject if msg.subject.lower().startswith("re:") else f"Re: {msg.subject}"
+            )
+            reply_in_reply_to = msg.message_id
+            reply_references = [*msg.references, msg.message_id]
         asst = self._assistant_first_name()
         header = (
             f"Saved to new case {updated_case.case_id} ({updated_case.company_name} — {updated_case.title}):"
@@ -1133,8 +1173,8 @@ class MailboxMonitor:
                 to_addr=msg.from_addr,
                 subject=reply_subject,
                 body="\n".join(lines),
-                in_reply_to=msg.message_id,
-                references=[*msg.references, msg.message_id],
+                in_reply_to=reply_in_reply_to,
+                references=reply_references,
             )
         with contextlib.suppress(Exception):
             await transport.archive_messages([msg.uid], label="Unhold/Handled")
