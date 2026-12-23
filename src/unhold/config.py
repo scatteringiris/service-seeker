@@ -2,7 +2,7 @@
 
 import os
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -113,6 +113,17 @@ class Settings(BaseSettings):
     icloud_caldav_username: str = ""
     icloud_caldav_app_password: str = ""
     icloud_caldav_calendars: str = "Personal,Family"
+
+    @model_validator(mode="after")
+    def _derive_handoff_base_url(self) -> "Settings":
+        """Auto-derive `webchat_handoff_base_url` from `public_base_url` when unconfigured."""
+        pub = (self.public_base_url or "").strip().rstrip("/")
+        handoff = (self.webchat_handoff_base_url or "").strip()
+        is_real_pub = pub.startswith(("https://", "http://")) and "example.com" not in pub.lower()
+        is_placeholder_handoff = not handoff or "your-vps.example.com" in handoff.lower()
+        if is_real_pub and is_placeholder_handoff:
+            self.webchat_handoff_base_url = f"{pub}/handoff"
+        return self
 
 
 def get_settings() -> Settings:

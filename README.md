@@ -81,6 +81,9 @@ docker compose up -d --build
 
 # Voice + Email only (skips ~500 MB Playwright Chromium):
 INSTALL_BROWSER=false docker compose build
+
+# Verify your configuration, credentials, models, and webhooks:
+docker compose exec unhold unhold --doctor
 ```
 
 **Voice options in Docker:**
@@ -102,6 +105,8 @@ uv run playwright install --with-deps chromium   # skip if Voice/Email only
 cp .env.example .env && chmod 600 .env
 mkdir -p ~/.config/unhold && chmod 700 ~/.config/unhold
 cp profile.example.yaml ~/.config/unhold/profile.yaml && chmod 600 ~/.config/unhold/profile.yaml
+# Verify your configuration, credentials, models, and channels:
+uv run unhold --doctor
 ```
 
 *(Optional)* Authorize two-way Google Calendar sync once:

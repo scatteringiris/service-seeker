@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1331,6 +1332,10 @@ class PortalChannelDriver(ChannelDriver):
         context = None
         profile_stack = contextlib.AsyncExitStack()
         use_headless = bool(self._settings.webchat_headless)
+        if use_headless and self._settings.webchat_handoff_enabled and shutil.which("Xvfb"):
+            # Run headed inside Xvfb whenever live noVNC handoff is enabled so login/payment
+            # handoffs work out of the box and sites don't trigger headless-only WAF blocks.
+            use_headless = False
         if (self._settings.case_attachments_dir or "").strip():
             safe_sub = (
                 "".join(

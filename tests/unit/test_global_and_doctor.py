@@ -345,6 +345,28 @@ def test_owner_email_authserv_anchoring_and_cctld_hardening() -> None:
 
 
 def test_handoff_app_supports_root_and_subpath_and_direct_vps_url(tmp_path: Path) -> None:
+    # Auto-derive webchat_handoff_base_url from public_base_url when unset/placeholder
+    derived_root = Settings(
+        _env_file=None,
+        public_base_url="https://assistant.mydomain.test",
+        webchat_handoff_base_url="",
+    )
+    assert derived_root.webchat_handoff_base_url == "https://assistant.mydomain.test/handoff"
+
+    derived_subpath = Settings(
+        _env_file=None,
+        public_base_url="https://portal.mydomain.test/unhold/",
+        webchat_handoff_base_url="https://your-vps.example.com/unhold/handoff",
+    )
+    assert derived_subpath.webchat_handoff_base_url == "https://portal.mydomain.test/unhold/handoff"
+
+    explicit = Settings(
+        _env_file=None,
+        public_base_url="https://assistant.mydomain.test",
+        webchat_handoff_base_url="https://vnc.mydomain.test/handoff",
+    )
+    assert explicit.webchat_handoff_base_url == "https://vnc.mydomain.test/handoff"
+
     import asyncio
 
     from unhold.channels.voice.caller_verify import extract_au_phone_numbers
