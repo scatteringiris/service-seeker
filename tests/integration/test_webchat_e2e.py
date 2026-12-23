@@ -146,6 +146,7 @@ async def test_webchat_e2e_full_contact_centre_flow(webchat_sim_base_url: str) -
     """Verify real Chromium iframe discovery, quick replies, $0 queue filtering, keepalive, and resolution."""
     settings = Settings(
         webchat_headless=True,
+        webchat_handoff_enabled=False,
         webchat_allow_local_http=True,
     )
     scripted_llm = _ScriptedWebchatLLM()
@@ -208,6 +209,7 @@ async def test_webchat_e2e_captcha_gate_pauses_without_bypass(
     """Verify CAPTCHA/Turnstile pages immediately transition to NEEDS_USER_INPUT and never bypass."""
     settings = Settings(
         webchat_headless=True,
+        webchat_handoff_enabled=False,
         webchat_allow_local_http=True,
     )
     scripted_llm = _ScriptedWebchatLLM()
@@ -327,6 +329,7 @@ async def test_webchat_e2e_waf_access_denied_fails_fast(webchat_sim_base_url: st
     """Verify Akamai/WAF Access Denied pages fail fast (<5s) and recommend voice."""
     settings = Settings(
         webchat_headless=True,
+        webchat_handoff_enabled=False,
         webchat_allow_local_http=True,
         profile_path="",
     )

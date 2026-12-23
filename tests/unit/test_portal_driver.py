@@ -322,3 +322,35 @@ def test_adopt_active_page_switches_to_newest_non_blank_tab() -> None:
     # If original tab was closed -> adopts remaining open tab
     p1_closed = _FakePage("https://example.com/login", closed=True)
     assert adopt_active_page(_FakeContext([p1_closed, p2]), p1_closed) is p2
+
+
+async def test_portal_snapshot_prioritizes_main_and_pierces_shadow_dom() -> None:
+    from playwright.async_api import async_playwright
+
+    from unhold.channels.portal.driver import _SNAPSHOT_JS
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            nav_links = "".join(f'<a href="/nav-{i}">Nav Item {i}</a>' for i in range(110))
+            await page.set_content(
+                f"""
+                <header><nav>{nav_links}</nav></header>
+                <main>
+                  <button id="dl-bill">Download Tax Invoice (PDF)</button>
+                  <div id="lwc-host"></div>
+                </main>
+                <script>
+                  const r = document.getElementById('lwc-host').attachShadow({{ mode: 'open' }});
+                  r.innerHTML = '<button>View Shadow Statement</button><p>Account Balance: $0.00</p>';
+                </script>
+                """
+            )
+            snap = await page.evaluate(_SNAPSHOT_JS)
+            labels = [c["label"] for c in snap["controls"]]
+            assert "Download Tax Invoice (PDF)" in labels[:5]
+            assert "View Shadow Statement" in labels[:5]
+            assert "Account Balance: $0.00" in snap["text"]
+        finally:
+            await browser.close()

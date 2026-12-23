@@ -133,6 +133,8 @@ uv run python scripts/setup_gcal_oauth.py --client-secret-file /path/to/client_s
 
 **Remote HTTP / OAuth 2.1:** Run `python -m unhold.app --transport http` behind HTTPS and point your MCP client at `https://<your-domain>/mcp`.
 
+**Agent Skill (Recommended for Claude / Cursor / Antigravity):** Copy [skills/unhold/SKILL.md](skills/unhold/SKILL.md) into your AI client's skills directory so your outer assistant knows how to pick channels, long-poll sessions, and relay OTP/noVNC handoffs cleanly.
+
 ### Run the Test Suite
 
 ```bash

@@ -22,6 +22,7 @@ services:
         INSTALL_BROWSER: ${INSTALL_BROWSER:-true}
     image: unhold:latest
     container_name: unhold
+    hostname: unhold
     restart: unless-stopped
     env_file:
       - .env

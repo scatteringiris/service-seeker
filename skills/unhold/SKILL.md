@@ -1,0 +1,40 @@
+---
+name: unhold
+description: >-
+  Use this skill whenever the user asks to contact, call, chat with, or email a company,
+  provider, utility, council, insurer, telco, or business to resolve a customer service
+  issue, check a portal/bill, book or reschedule an appointment, or follow up on an
+  existing support case via the Unhold MCP server.
+---
+
+# Unhold Orchestration Guide
+
+Use the `unhold` MCP tools to handle customer service interactions autonomously across
+**Portal**, **Webchat**, **Webform**, **SMS**, **Email**, and **Voice**.
+
+## 1. Channel Priority
+
+1. **Always honour the user's explicit channel choice** (*"call..."* → `voice`, *"email..."* → `email`, *"chat with..."* → `webchat`, *"check my portal..."* → `portal`).
+2. **Otherwise prefer faster, lower-cost self-service channels first:**
+   - `portal` → self-service lookups, account balances, tracking, and PDF bill/statement downloads.
+   - `webchat` / `webform` / `sms` → interactive enquiries, quote requests, and bookings.
+   - `email` → formal disputes, attachments, or written paper trails.
+   - `voice` → fallback when digital channels are unavailable or phone-only handling is required.
+3. **Single provider vs. multi-provider:**
+   - Use `start_service_session` for a single provider on a chosen channel (passing `case_id` to carry context across follow-ups; pass `one_shot=True` for trivial stateless lookups).
+   - Use `start_mission` when contacting multiple providers or when you want hands-off cross-channel fallback with an explicit owner `GO` gate before any binding commitment.
+
+## 2. Monitoring Sessions Without Stalling
+
+- Right after `start_service_session`, call `get_session_status(session_id=..., since_version=..., wait_for_change_secs=15)` once or twice to catch immediate `needs_user_input` prompts (2FA/OTP, login handoff, CAPTCHA) or fast resolutions.
+- **When `state == "needs_user_input"`:**
+  - Relay `pending_question` to the user immediately.
+  - For **2FA / OTP** pauses, simply ask the user for the code and pass it via `send_session_instruction(session_id=..., instruction=code)` — Unhold types it directly without exposing it to the LLM.
+  - For **live browser handoffs** (unsaved login, CAPTCHA, or PCI payment screen), share the `Live browser handoff:` URL (or tell a desktop user to use the open local Chromium window) and wait for them to click **Done — Resume Agent**.
+- **Long holds / multi-day email threads:** Let the user know the session is running in the background; avoid tight spin-polling with `wait_for_change_secs=0`.
+
+## 3. Safety & Privacy Defaults
+
+- Never ask the user to paste passwords or payment card numbers into chat — rely on Unhold's zero-LLM 2FA, noVNC handoff, and private payment conference (`private_payment=True`).
+- Strongly advise against signing into internet banking or brokerage portals inside Unhold.
+- Confirm clear decision boundaries (`allowed_decisions` vs. `must_ask_user_for`) before starting any session that could spend money, change a plan, or cancel a service.

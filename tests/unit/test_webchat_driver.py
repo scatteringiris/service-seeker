@@ -467,3 +467,84 @@ async def test_shadow_dom_observer_launcher_dismiss_guard_and_survey_filter() ->
             assert "Track parcel" in qrs
         finally:
             await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_nested_lwc_shadow_dom_post_mount_streaming_echo_and_cookie_dismiss() -> None:
+    """Nested custom-element shadow roots mounted AFTER t=0 emit text, suppress short echoes, and dismiss cookie banners."""
+    import asyncio
+
+    from playwright.async_api import async_playwright
+
+    from unhold.channels.webchat.adapters import (
+        ChatSurface,
+        _record_sent_text_in_surface,
+        attach_mutation_observer,
+        dismiss_cookie_banner,
+    )
+
+    events: list[dict[str, object]] = []
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.expose_function(
+                "__serviceSeekerOnEvent",
+                lambda payload: events.append(payload),
+            )
+            await page.set_content(
+                """
+                <div id="onetrust-consent-sdk" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.5)">
+                  <button id="onetrust-accept-btn-handler" onclick="document.getElementById('onetrust-consent-sdk').remove()">Accept</button>
+                </div>
+                <div id="chat-log" role="log"></div>
+                <script>
+                  class LwcMsg extends HTMLElement {
+                    constructor() {
+                      super();
+                      this.attachShadow({ mode: 'open' });
+                    }
+                  }
+                  customElements.define('embeddedmessaging-chat-message', LwcMsg);
+                </script>
+                """
+            )
+            assert await dismiss_cookie_banner(page) is True
+            assert await page.locator("#onetrust-consent-sdk").count() == 0
+
+            surface = ChatSurface(
+                adapter_name="salesforce",
+                frame=page.main_frame,
+                messages_selector="[role='log']",
+                remote_message_selector="embeddedmessaging-chat-message",
+                input_selector=None,
+                send_button_selector=None,
+                quick_reply_selector=".quickReplyButton",
+            )
+            await attach_mutation_observer(surface)
+
+            # Record a short 10-char sent quick reply so its immediate echo is suppressed
+            await _record_sent_text_in_surface(surface, "Track item")
+
+            # Mount a visitor echo + a bot custom element AFTER t=0 and populate bot shadowRoot async
+            await page.evaluate(
+                """() => {
+                  const log = document.getElementById('chat-log');
+                  const echo = document.createElement('embeddedmessaging-chat-message');
+                  echo.shadowRoot.innerHTML = '<div>Track item</div>';
+                  log.appendChild(echo);
+
+                  const bot = document.createElement('embeddedmessaging-chat-message');
+                  log.appendChild(bot);
+                  setTimeout(() => {
+                    bot.shadowRoot.innerHTML = '<span>Hours are Mon-Fri 8am-6pm.</span>';
+                  }, 80);
+                }"""
+            )
+            await asyncio.sleep(0.45)
+            texts = [e.get("text", "") for e in events if e.get("type") == "message"]
+            assert any("Hours are Mon-Fri 8am-6pm." in t for t in texts)
+            assert not any(t.strip() == "Track item" for t in texts)
+        finally:
+            await browser.close()

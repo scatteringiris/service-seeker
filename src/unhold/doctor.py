@@ -7,6 +7,7 @@ and (unless `--offline`) live API/channel readiness without contacting real busi
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import socket
 import stat
@@ -170,6 +171,42 @@ def _check_security_flags(settings: Settings) -> list[DoctorCheck]:
 
 def _check_binaries(settings: Settings) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
+    # Verify Playwright Chromium binary is installed (skip cleanly if playwright not installed)
+    try:
+        from playwright._impl._driver import compute_driver_executable  # noqa: F401
+        from playwright.sync_api import sync_playwright
+
+        # Check cached Playwright browser directories without launching Chromium
+        pw_browsers_dir = Path(
+            os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or (Path.home() / ".cache" / "ms-playwright")
+        )
+        has_chromium = pw_browsers_dir.is_dir() and any(pw_browsers_dir.glob("chromium-*"))
+        if not has_chromium and Path("/ms-playwright").is_dir():
+            has_chromium = any(Path("/ms-playwright").glob("chromium-*"))
+        _ = sync_playwright
+        if has_chromium:
+            checks.append(
+                DoctorCheck("Playwright Chromium", "PASS", "Chromium browser binary installed")
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    "Playwright Chromium",
+                    "WARN",
+                    "Playwright Chromium browser binary not found",
+                    "Run `uv run playwright install chromium` (skip if using Voice/Email only).",
+                )
+            )
+    except Exception:
+        checks.append(
+            DoctorCheck(
+                "Playwright Chromium",
+                "WARN",
+                "Playwright package not available",
+                "Install Playwright + Chromium for portal/webchat/webform channels.",
+            )
+        )
+
     if shutil.which("pdftotext"):
         checks.append(DoctorCheck("PDF text extraction", "PASS", "pdftotext available"))
     else:
