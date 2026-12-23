@@ -319,10 +319,13 @@ def create_mcp_server(
         except SafetyError as exc:
             raise ToolError(str(exc)) from exc
 
+        ambiguous_open_cases: list[dict[str, str]] = []
+
         def _resolve_or_create_case_id(
             raw_case_id: str,
             *,
             validate_brief: CaseBrief | None = None,
+            allow_create: bool = True,
         ) -> str:
             explicit = raw_case_id.strip()
             if explicit or one_shot or session_manager.case_store is None:
@@ -350,6 +353,13 @@ def create_mcp_server(
             ]
             if len(matches) == 1:
                 return matches[0].case_id
+            if len(matches) > 1:
+                ambiguous_open_cases.extend(
+                    {"case_id": c.case_id, "title": c.title} for c in matches[:5]
+                )
+                return ""
+            if not allow_create:
+                return ""
             title_src = (resolution_goal or "").strip()
             case_title = title_src[:120] if title_src else f"{company_name} ({channel_enum.value})"
             created = session_manager.case_store.create_case(
@@ -361,11 +371,6 @@ def create_mcp_server(
             return created.case_id
 
         if scheduled_for.strip():
-            if only_if_no_case_reply and not case_id.strip():
-                raise ToolError(
-                    "only_if_no_case_reply=True requires a non-empty case_id so the scheduler "
-                    "knows which case timeline to check before firing."
-                )
             try:
                 run_at = parse_scheduled_time(scheduled_for)
             except ValueError as exc:
@@ -388,7 +393,16 @@ def create_mcp_server(
                 notify_mode=notify_mode,
             )
             try:
-                resolved_cid = _resolve_or_create_case_id(case_id, validate_brief=probe_brief)
+                resolved_cid = _resolve_or_create_case_id(
+                    case_id,
+                    validate_brief=probe_brief,
+                    allow_create=not only_if_no_case_reply,
+                )
+                if only_if_no_case_reply and not resolved_cid:
+                    raise ToolError(
+                        "only_if_no_case_reply=True requires an explicit case_id or a single "
+                        "matching open case so the scheduler knows which timeline to check."
+                    )
                 brief = (
                     probe_brief.model_copy(update={"case_id": resolved_cid})
                     if resolved_cid != probe_brief.case_id
@@ -405,7 +419,7 @@ def create_mcp_server(
                 )
             except (SafetyError, ValueError) as exc:
                 raise ToolError(str(exc)) from exc
-            return {
+            sched_res: dict[str, Any] = {
                 "job_id": job.job_id,
                 "case_id": job.brief.case_id,
                 "status": "scheduled",
@@ -416,6 +430,9 @@ def create_mcp_server(
                 "channel": job.brief.channel.value,
                 "notify_mode": job.brief.notify_mode,
             }
+            if ambiguous_open_cases:
+                sched_res["ambiguous_open_cases"] = ambiguous_open_cases
+            return sched_res
 
         if resolved_forwarder is not None and channel_enum == ChannelType.VOICE:
             try:
@@ -447,6 +464,9 @@ def create_mcp_server(
                     "disclose_ai": disclose_ai,
                     "max_hold_minutes": resolved_max_hold,
                     "carrier": carrier,
+                    "case_id": case_id,
+                    "one_shot": one_shot,
+                    "notify_mode": notify_mode,
                 }
                 remote_res = await resolved_forwarder.call_tool(
                     "start_service_session", forward_args
@@ -496,7 +516,13 @@ def create_mcp_server(
             "carrier": session.driver_context.get("carrier", carrier),
             "notify_mode": session.brief.notify_mode,
             "version": session.version,
+            "next_action_hint": (
+                f"Call get_session_status(session_id={session.status.session_id!r}, "
+                f"since_version={session.version}, wait_for_change_secs=15) to monitor progress."
+            ),
         }
+        if ambiguous_open_cases:
+            result["ambiguous_open_cases"] = ambiguous_open_cases
         if session.driver_context.get("voice_queued"):
             result["queued"] = True
             result["queue_position"] = session.driver_context.get("voice_queue_position")
@@ -594,11 +620,23 @@ def create_mcp_server(
         else:
             status_snapshot = session.status.model_copy(deep=True)
 
-        return _status_to_dict(
+        status_dict = _status_to_dict(
             status_snapshot,
             version=session.version,
             last_n_transcript_turns=last_n_transcript_turns,
         )
+        if status_snapshot.state.value == "needs_user_input":
+            status_dict["next_action_hint"] = (
+                "Relay pending_question to the user and pass their reply (e.g. 6-digit OTP or "
+                "approval) via send_session_instruction(session_id=..., instruction=...)."
+            )
+        elif status_snapshot.state not in TERMINAL_STATES:
+            status_dict["next_action_hint"] = (
+                f"Still active ({status_snapshot.state.value}). Call get_session_status("
+                f"session_id={session_id!r}, since_version={session.version}, "
+                "wait_for_change_secs=15) to wait for the next update."
+            )
+        return status_dict
 
     @mcp.tool(
         name="send_session_instruction",

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,8 @@ from unhold.channels.portal.prompts import (
 from unhold.channels.webchat.adapters import (
     detect_captcha_or_bot_gate,
     detect_waf_block,
+    dismiss_cookie_banner,
+    install_context_ssrf_guard,
 )
 from unhold.channels.webchat.handoff import (
     _HANDOFF_LOCK,
@@ -148,10 +151,53 @@ def is_allowed_login_host(current_url: str, expected_target_url: str) -> bool:
 
 _SNAPSHOT_JS = r"""
 () => {
-    // Clear previous refs
-    document.querySelectorAll('[data-ss-portal-ref]').forEach(el => {
+    const deepQueryAll = (root, selector) => {
+        const out = [];
+        const walk = (node) => {
+            if (!node || !node.querySelectorAll) return;
+            try {
+                for (const hit of node.querySelectorAll(selector)) out.push(hit);
+                for (const el of node.querySelectorAll('*')) {
+                    if (el.shadowRoot) walk(el.shadowRoot);
+                }
+            } catch (_e) {}
+        };
+        walk(root);
+        return out;
+    };
+
+    const IGNORED_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META']);
+    const deepText = (node) => {
+        if (!node) return '';
+        if (node.nodeType === 3) return node.nodeValue || '';
+        if (node.nodeType !== 1 && node.nodeType !== 11) return '';
+        if (node.nodeType === 1) {
+            if (IGNORED_TAGS.has(node.tagName)) return '';
+            try {
+                const st = window.getComputedStyle(node);
+                if (st && (st.display === 'none' || st.visibility === 'hidden')) return '';
+            } catch (_e) {}
+        }
+        const parts = [];
+        if (node.shadowRoot) {
+            const t = deepText(node.shadowRoot);
+            if (t) parts.push(t);
+        }
+        if (node.childNodes && node.childNodes.length > 0) {
+            for (const c of node.childNodes) {
+                const t = deepText(c);
+                if (t) parts.push(t);
+            }
+        } else if (node.innerText) {
+            parts.push(node.innerText);
+        }
+        return parts.join('\n');
+    };
+
+    // Clear previous refs across light and shadow DOM
+    for (const el of deepQueryAll(document, '[data-ss-portal-ref]')) {
         el.removeAttribute('data-ss-portal-ref');
-    });
+    }
 
     const isVisible = (el) => {
         const style = window.getComputedStyle(el);
@@ -162,12 +208,35 @@ _SNAPSHOT_JS = r"""
         return rect.width > 0 && rect.height > 0;
     };
 
+    const isInChrome = (el) => {
+        let cur = el;
+        while (cur) {
+            if (cur.matches && cur.matches('header, nav, footer, [role="banner"], [role="navigation"], [role="contentinfo"]')) {
+                return true;
+            }
+            if (cur.matches && cur.matches('main, [role="main"], form, [role="dialog"]')) {
+                return false;
+            }
+            cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+        }
+        return false;
+    };
+
     const selectors = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="tab"]';
-    const rawEls = Array.from(document.querySelectorAll(selectors));
+    const rawEls = deepQueryAll(document, selectors);
+    // Prioritize <main>/<form>/content controls ahead of <header>/<nav>/<footer> mega-menus
+    const primaryEls = [];
+    const chromeEls = [];
+    for (const el of rawEls) {
+        if (isInChrome(el)) chromeEls.push(el);
+        else primaryEls.push(el);
+    }
+    const orderedEls = [...primaryEls, ...chromeEls];
+
     const controls = [];
     let ref = 1;
-    for (const el of rawEls) {
-        if (controls.length >= 80) break;
+    for (const el of orderedEls) {
+        if (controls.length >= 120) break;
         if (!isVisible(el)) continue;
         if (el.disabled) continue;
         const tag = el.tagName.toLowerCase();
@@ -176,7 +245,7 @@ _SNAPSHOT_JS = r"""
         const label = (
             el.getAttribute('aria-label')
             || el.innerText
-            || el.textContent
+            || deepText(el)
             || el.getAttribute('placeholder')
             || el.getAttribute('title')
             || el.getAttribute('name')
@@ -195,7 +264,7 @@ _SNAPSHOT_JS = r"""
         ref += 1;
     }
 
-    const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
+    const rawText = (document.body && (deepText(document.body) || document.body.innerText)) || '';
     const lines = rawText.split('\n').map(l => l.trim()).filter(Boolean);
     const compactText = lines.join('\n').slice(0, 6000);
 
@@ -1332,10 +1401,10 @@ class PortalChannelDriver(ChannelDriver):
         context = None
         profile_stack = contextlib.AsyncExitStack()
         use_headless = bool(self._settings.webchat_headless)
-        if use_headless and self._settings.webchat_handoff_enabled and shutil.which("Xvfb"):
-            # Run headed inside Xvfb whenever live noVNC handoff is enabled so login/payment
-            # handoffs work out of the box and sites don't trigger headless-only WAF blocks.
-            use_headless = False
+        if use_headless and self._settings.webchat_handoff_enabled:
+            if sys.platform == "darwin" or os.environ.get("DISPLAY") or shutil.which("Xvfb"):
+                # Run headed inside Xvfb (or local desktop on macOS/X11) whenever handoff is enabled
+                use_headless = False
         if (self._settings.case_attachments_dir or "").strip():
             safe_sub = (
                 "".join(
@@ -1369,10 +1438,14 @@ class PortalChannelDriver(ChannelDriver):
 
             launch_env: dict[str, str] | None = None
             if not use_headless:
-                xvfb = XvfbDisplay(width=1280, height=800)
-                disp = await xvfb.start()
-                runtime.display = disp
-                launch_env = resolve_display_env(disp)
+                existing_disp = os.environ.get("DISPLAY", "").strip()
+                if existing_disp:
+                    runtime.display = existing_disp
+                elif sys.platform != "darwin" and shutil.which("Xvfb"):
+                    xvfb = XvfbDisplay(width=1280, height=800)
+                    disp = await xvfb.start()
+                    runtime.display = disp
+                    launch_env = resolve_display_env(disp)
 
             async with async_playwright() as pw:
                 launch_args = [
@@ -1403,6 +1476,12 @@ class PortalChannelDriver(ChannelDriver):
                         viewport={"width": 1280, "height": 800},
                     )
                     page = await context.new_page()
+
+                await install_context_ssrf_guard(
+                    context,
+                    allow_local_http=self._settings.webchat_allow_local_http,
+                    log_prefix="Portal",
+                )
 
                 def _on_download(download: Any) -> None:
                     async def _save() -> None:
@@ -1453,6 +1532,7 @@ class PortalChannelDriver(ChannelDriver):
                 )
                 await page.goto(safe_initial_url, wait_until="domcontentloaded", timeout=35000)
                 await page.wait_for_timeout(3000)
+                await dismiss_cookie_banner(page)
                 session.set_state(
                     SessionState.IN_CONVERSATION,
                     detail=f"Loaded {page.url}",
@@ -1653,6 +1733,12 @@ class PortalChannelDriver(ChannelDriver):
                         timeout=15.0,
                     )
             if context is not None:
+                with contextlib.suppress(Exception):
+                    # Close extra tabs so persistent profiles don't reopen stale popups next session
+                    for extra_page in list(getattr(context, "pages", []) or [])[1:]:
+                        with contextlib.suppress(Exception):
+                            if not extra_page.is_closed():
+                                await extra_page.close()
                 with contextlib.suppress(Exception):
                     await context.close()
             if browser is not None:

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import re
+import socket
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from loguru import logger
+
+from unhold.core.safety import SafetyError, is_disallowed_ip, validate_https_url
 
 
 class CaptchaDetectedError(RuntimeError):
@@ -861,6 +866,10 @@ _OBSERVER_JS = r"""
     const SELF_CLASSES = [
         'user',
         'outgoing',
+        'outbound',
+        'chasitor',
+        'enduser',
+        'end-user',
         'customer',
         'visitor',
         'self',
@@ -868,8 +877,43 @@ _OBSERVER_JS = r"""
         'lp_visitor',
         'lpc_message_visitor',
     ];
+    const IGNORED_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META']);
     const CHROME_BUTTON_RE = /^(?:show more|show less|close|close chat|go back|more actions|minimize|minimise|minimize chat pane|minimise chat pane|open the chat menu|minimize the chat window|send|attach|emoji|sound|print|like|dislike|end chat|end conversation)$/i;
     const STATUS_LINE_RE = /^(?:delivered|read|sent|sending|just now|show more|show less|\d{1,2}:\d{2}\s*(?:am|pm)?)$/i;
+
+    const deepInnerText = (node) => {
+        if (!node) return '';
+        if (node.nodeType === 3) return node.nodeValue || '';
+        if (node.nodeType !== 1 && node.nodeType !== 11) return '';
+        if (node.nodeType === 1) {
+            if (IGNORED_TAGS.has(node.tagName)) return '';
+            try {
+                const st = window.getComputedStyle(node);
+                if (st && (st.display === 'none' || st.visibility === 'hidden')) return '';
+            } catch (_e) {}
+        }
+        const parts = [];
+        if (node.shadowRoot) {
+            const srText = deepInnerText(node.shadowRoot);
+            if (srText) parts.push(srText);
+        }
+        if (node.nodeType === 1 && node.tagName === 'SLOT' && typeof node.assignedNodes === 'function') {
+            for (const assigned of node.assignedNodes({ flatten: true })) {
+                const t = deepInnerText(assigned);
+                if (t) parts.push(t);
+            }
+            return parts.join('\n');
+        }
+        if (node.childNodes && node.childNodes.length > 0) {
+            for (const child of node.childNodes) {
+                const t = deepInnerText(child);
+                if (t) parts.push(t);
+            }
+        } else if (node.innerText) {
+            parts.push(node.innerText);
+        }
+        return parts.join('\n');
+    };
 
     const isSelfElement = (el) => {
         let cur = el;
@@ -893,8 +937,10 @@ _OBSERVER_JS = r"""
 
     const normLine = (line) => line.replace(/\s+/g, ' ').trim();
 
-    const getSentSet = () => {
+    const getSentInfo = () => {
         const set = new Set();
+        const recent = new Set();
+        const now = Date.now();
         const perm = window.__serviceSeekerSentSet;
         if (Array.isArray(perm)) {
             for (const s of perm) {
@@ -910,18 +956,22 @@ _OBSERVER_JS = r"""
         if (Array.isArray(arr)) {
             for (const item of arr) {
                 if (item && typeof item.text === 'string' && item.text.trim()) {
+                    const isRecent = typeof item.at === 'number' && (now - item.at) <= 4500;
                     for (const part of item.text.split('\n')) {
                         const n = normLine(part);
-                        if (n) set.add(n);
+                        if (n) {
+                            set.add(n);
+                            if (isRecent) recent.add(n);
+                        }
                     }
                 }
             }
         }
-        return set;
+        return { set, recent };
     };
 
     const extractRemoteText = (el, rawText) => {
-        const sentSet = getSentSet();
+        const { set: sentSet, recent: recentSentSet } = getSentInfo();
         const prevLines = emittedLineSets.get(el) || new Set();
         const rawLines = rawText.split('\n').map(normLine).filter(Boolean);
         const hasStatusMarker = rawLines.some((l) => STATUS_LINE_RE.test(l));
@@ -930,8 +980,9 @@ _OBSERVER_JS = r"""
             if (STATUS_LINE_RE.test(line)) continue;
             if (isTypingPlaceholder(line)) continue;
             if (prevLines.has(line)) continue;
-            // Suppress exact echoes of our own sent messages; allow short generic rep replies
-            // ("Yes", "Thanks") unless the row carries a delivery/read receipt marker.
+            // Suppress exact echoes of our own sent messages; short replies (<= 12 chars)
+            // are suppressed when sent within the last 4.5s or when accompanied by a receipt marker.
+            if (recentSentSet.has(line)) continue;
             if (sentSet.has(line) && (hasStatusMarker || line.length > 12)) continue;
             kept.push(line);
         }
@@ -953,7 +1004,7 @@ _OBSERVER_JS = r"""
 
     const extractInitialMessage = (el) => {
         if (!el || isSelfElement(el)) return null;
-        const raw = (el.innerText || '').trim();
+        const raw = (deepInnerText(el) || el.innerText || '').trim();
         if (!raw || isTypingPlaceholder(raw)) return null;
         const clean = extractRemoteText(el, raw);
         emittedText.set(el, raw);
@@ -974,7 +1025,6 @@ _OBSERVER_JS = r"""
             .filter((t) => Boolean(t) && !CHROME_BUTTON_RE.test(t));
     };
 
-    const IGNORED_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META']);
     const collectCandidates = () => {
         if (remoteSelector) {
             const matched = deepQuerySelectorAll(container, remoteSelector);
@@ -1005,7 +1055,7 @@ _OBSERVER_JS = r"""
 
     const scheduleNodeCheck = (node) => {
         if (!node || isSelfElement(node)) return;
-        const text = (node.innerText || '').trim();
+        const text = (deepInnerText(node) || node.innerText || '').trim();
         if (!text || isTypingPlaceholder(text)) return;
         if (emittedText.get(node) === text) return;
         const prevTimer = pendingTimers.get(node);
@@ -1015,7 +1065,7 @@ _OBSERVER_JS = r"""
             setTimeout(() => {
                 pendingTimers.delete(node);
                 if (!node.isConnected || isSelfElement(node)) return;
-                const settled = (node.innerText || '').trim();
+                const settled = (deepInnerText(node) || node.innerText || '').trim();
                 if (!settled || isTypingPlaceholder(settled)) return;
                 if (emittedText.get(node) === settled) return;
                 emittedText.set(node, settled);
@@ -1029,15 +1079,20 @@ _OBSERVER_JS = r"""
 
     const observedRoots = new WeakSet();
     const attachShadowObservers = (root) => {
-        if (!root || observedRoots.has(root)) return;
-        observedRoots.add(root);
-        try {
-            observer.observe(root, {
-                childList: true,
-                subtree: true,
-                characterData: true,
-            });
-        } catch (_e) {}
+        if (!root || (root.nodeType !== 1 && root.nodeType !== 11 && root.nodeType !== 9)) return;
+        if (root.shadowRoot) {
+            attachShadowObservers(root.shadowRoot);
+        }
+        if ((root === document.body || root.nodeType === 11) && !observedRoots.has(root)) {
+            observedRoots.add(root);
+            try {
+                observer.observe(root, {
+                    childList: true,
+                    subtree: true,
+                    characterData: true,
+                });
+            } catch (_e) {}
+        }
         try {
             if (root.querySelectorAll) {
                 for (const el of root.querySelectorAll('*')) {
@@ -1048,8 +1103,12 @@ _OBSERVER_JS = r"""
     };
 
     let qrTimer = null;
-    const observer = new MutationObserver(() => {
-        attachShadowObservers(document.body);
+    const observer = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+            for (const added of m.addedNodes || []) {
+                attachShadowObservers(added);
+            }
+        }
         for (const node of collectCandidates()) {
             scheduleNodeCheck(node);
         }
@@ -1199,3 +1258,79 @@ async def click_quick_reply_in_surface(surface: ChatSurface, label: str) -> str:
         return best_text
 
     raise ValueError(f"Quick-reply button matching {label!r} not found.")
+
+
+_COOKIE_DISMISS_SELECTORS: tuple[str, ...] = (
+    "#onetrust-accept-btn-handler",
+    "#onetrust-reject-all-handler",
+    "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll",
+    "#CybotCookiebotDialogBodyButtonDecline",
+    "#didomi-notice-agree-button",
+    "button[data-testid='cookie-accept']",
+    "button[aria-label*='accept cookies' i]",
+    "button[aria-label*='reject cookies' i]",
+)
+
+
+async def dismiss_cookie_banner(page: Any) -> bool:
+    """Conservatively dismiss common GDPR/cookie overlays that block chat/portal clicks."""
+    for sel in _COOKIE_DISMISS_SELECTORS:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0 and await loc.is_visible():
+                await loc.click(timeout=2000)
+                await page.wait_for_timeout(300)
+                logger.info(f"[Browser] Dismissed cookie overlay via {sel!r}")
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def install_context_ssrf_guard(
+    context: Any,
+    *,
+    allow_local_http: bool = False,
+    log_prefix: str = "Browser",
+) -> None:
+    """Attach a navigation-request SSRF / DNS-rebinding route guard at the BrowserContext level."""
+
+    async def _ssrf_route_guard(route: Any) -> None:
+        request = route.request
+        if not request.is_navigation_request():
+            await route.continue_()
+            return
+        req_url = str(request.url or "")
+        if req_url.startswith(("about:blank", "about:srcdoc")):
+            await route.continue_()
+            return
+        try:
+            validate_https_url(req_url, allow_local_http=allow_local_http)
+        except SafetyError as exc:
+            logger.warning(f"[{log_prefix}] Blocked unsafe navigation to {req_url!r}: {exc}")
+            await route.abort("blockedbyclient")
+            return
+
+        parsed_req = urlparse(req_url)
+        hostname = (parsed_req.hostname or "").lower().rstrip(".")
+        if not (allow_local_http and hostname in {"127.0.0.1", "localhost", "::1"}):
+            try:
+                addr_infos = await asyncio.to_thread(socket.getaddrinfo, hostname, None)
+            except OSError:
+                addr_infos = []
+            for info in addr_infos:
+                resolved_ip = str(info[4][0]).split("%", 1)[0]
+                try:
+                    if is_disallowed_ip(resolved_ip):
+                        logger.warning(
+                            f"[{log_prefix}] Blocked SSRF redirect to private/internal IP "
+                            f"{resolved_ip} ({req_url!r})"
+                        )
+                        await route.abort("blockedbyclient")
+                        return
+                except ValueError:
+                    continue
+
+        await route.continue_()
+
+    await context.route("**/*", _ssrf_route_guard)

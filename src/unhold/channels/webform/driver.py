@@ -20,6 +20,8 @@ from unhold.channels.payment_guard import detect_payment_screen
 from unhold.channels.webchat.adapters import (
     detect_captcha_or_bot_gate,
     detect_waf_block,
+    dismiss_cookie_banner,
+    install_context_ssrf_guard,
 )
 from unhold.channels.webchat.handoff import (
     WebchatHandoffGateway,
@@ -269,6 +271,11 @@ class WebformChannelDriver(ChannelDriver):
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=launch_headless, env=launch_env)
                 context = await browser.new_context(viewport={"width": 1280, "height": 900})
+                await install_context_ssrf_guard(
+                    context,
+                    allow_local_http=self._settings.webchat_allow_local_http,
+                    log_prefix="Webform",
+                )
                 page = await context.new_page()
 
                 resp = await page.goto(
@@ -278,6 +285,7 @@ class WebformChannelDriver(ChannelDriver):
                 )
                 with contextlib.suppress(Exception):
                     await page.wait_for_load_state("networkidle", timeout=5_000)
+                await dismiss_cookie_banner(page)
 
                 if resp is not None and resp.status >= 400:
                     msg = f"Webform URL returned HTTP {resp.status}."

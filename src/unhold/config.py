@@ -108,21 +108,45 @@ class Settings(BaseSettings):
     gcal_token_file: str = "~/.config/unhold/gcal_token.json"
     gcal_calendar_id: str = "primary"
     gcal_freebusy_calendar_ids: list[str] = Field(default_factory=list)
-    gcal_timezone: str = "Australia/Sydney"
+    gcal_timezone: str = ""
 
     icloud_caldav_username: str = ""
     icloud_caldav_app_password: str = ""
     icloud_caldav_calendars: str = "Personal,Family"
 
     @model_validator(mode="after")
-    def _derive_handoff_base_url(self) -> "Settings":
-        """Auto-derive `webchat_handoff_base_url` from `public_base_url` when unconfigured."""
+    def _derive_defaults(self) -> "Settings":
+        """Auto-derive `webchat_handoff_base_url` and `gcal_timezone` when unconfigured."""
         pub = (self.public_base_url or "").strip().rstrip("/")
         handoff = (self.webchat_handoff_base_url or "").strip()
         is_real_pub = pub.startswith(("https://", "http://")) and "example.com" not in pub.lower()
         is_placeholder_handoff = not handoff or "your-vps.example.com" in handoff.lower()
         if is_real_pub and is_placeholder_handoff:
             self.webchat_handoff_base_url = f"{pub}/handoff"
+
+        if not (self.gcal_timezone or "").strip():
+            resolved_tz = ""
+            # 1. Check host /etc/timezone or TZ env var
+            env_tz = (os.environ.get("TZ") or "").strip()
+            if env_tz and "/" in env_tz:
+                resolved_tz = env_tz
+            if not resolved_tz:
+                try:
+                    with open("/etc/timezone", encoding="utf-8") as fh:
+                        cand = fh.read().strip()
+                        if cand and "/" in cand:
+                            resolved_tz = cand
+                except OSError:
+                    pass
+            if not resolved_tz:
+                try:
+                    localtime_target = os.path.realpath("/etc/localtime")
+                    marker = "/zoneinfo/"
+                    if marker in localtime_target:
+                        resolved_tz = localtime_target.split(marker, 1)[1].strip()
+                except OSError:
+                    pass
+            self.gcal_timezone = resolved_tz or "UTC"
         return self
 
 

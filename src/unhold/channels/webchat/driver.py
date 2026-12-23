@@ -7,12 +7,12 @@ import contextlib
 import json
 import os
 import re
-import socket
+import shutil
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
 from loguru import logger
 from openai import AsyncOpenAI
@@ -28,6 +28,8 @@ from unhold.channels.webchat.adapters import (
     detect_captcha_or_bot_gate,
     detect_waf_block,
     discover_chat_surface,
+    dismiss_cookie_banner,
+    install_context_ssrf_guard,
     send_message_in_surface,
 )
 from unhold.channels.webchat.handoff import (
@@ -51,10 +53,8 @@ from unhold.core.profile import enrich_brief_from_profile
 from unhold.core.safety import (
     DEFAULT_MAX_WEBCHAT_ATTACHMENT_BYTES,
     SafetyError,
-    is_disallowed_ip,
     resolve_allowed_attachments,
     validate_attachment_paths,
-    validate_https_url,
 )
 from unhold.core.text_style import sanitize_written_text
 
@@ -132,6 +132,15 @@ async def acquire_browser_profile(
     _BROWSER_PROFILE_HOLDERS[profile_dir] = (
         f"{session.brief.company_name} ({session.status.session_id})"
     )
+    # Clean stale Chromium ProcessSingleton locks left behind by crashes or Docker container recreates
+    prof_path = Path(profile_dir)
+    if prof_path.is_dir():
+        for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            lock_file = prof_path / lock_name
+            if lock_file.exists() or lock_file.is_symlink():
+                with contextlib.suppress(OSError):
+                    lock_file.unlink()
+                    logger.info(f"[BrowserQueue] Removed stale Chromium lock {lock_file}")
     try:
         yield profile_dir
     finally:
@@ -363,12 +372,17 @@ class WebchatChannelDriver(ChannelDriver):
             # Start deadline AFTER acquiring the browser profile lock so queue wait doesn't eat session time
             session_deadline = loop.time() + max_hold_secs
 
-            launch_kwargs: dict[str, Any] = {"headless": self._settings.webchat_headless}
-            if not self._settings.webchat_headless:
+            use_headless = bool(self._settings.webchat_headless)
+            if use_headless and self._settings.webchat_handoff_enabled:
+                if sys.platform == "darwin" or os.environ.get("DISPLAY") or shutil.which("Xvfb"):
+                    use_headless = False
+
+            launch_kwargs: dict[str, Any] = {"headless": use_headless}
+            if not use_headless:
                 existing_disp = os.environ.get("DISPLAY", "").strip()
                 if existing_disp:
                     runtime.display = existing_disp
-                else:
+                elif sys.platform != "darwin" and shutil.which("Xvfb"):
                     xvfb = XvfbDisplay()
                     runtime.display = await xvfb.start()
                     launch_kwargs["env"] = resolve_display_env(runtime.display)
@@ -389,51 +403,11 @@ class WebchatChannelDriver(ChannelDriver):
                 if isinstance(payload, dict) and not runtime.stop_event.is_set():
                     await runtime.event_queue.put(payload)
 
-            async def _ssrf_route_guard(route: Any) -> None:
-                request = route.request
-                if not request.is_navigation_request():
-                    await route.continue_()
-                    return
-                req_url = str(request.url or "")
-                if req_url.startswith(("about:blank", "about:srcdoc")):
-                    await route.continue_()
-                    return
-                try:
-                    validate_https_url(
-                        req_url,
-                        allow_local_http=self._settings.webchat_allow_local_http,
-                    )
-                except SafetyError as exc:
-                    logger.warning(f"[Webchat] Blocked unsafe navigation to {req_url!r}: {exc}")
-                    await route.abort("blockedbyclient")
-                    return
-
-                parsed_req = urlparse(req_url)
-                hostname = (parsed_req.hostname or "").lower().rstrip(".")
-                if not (
-                    self._settings.webchat_allow_local_http
-                    and hostname in {"127.0.0.1", "localhost", "::1"}
-                ):
-                    try:
-                        addr_infos = await asyncio.to_thread(socket.getaddrinfo, hostname, None)
-                    except OSError:
-                        addr_infos = []
-                    for info in addr_infos:
-                        resolved_ip = str(info[4][0]).split("%", 1)[0]
-                        try:
-                            if is_disallowed_ip(resolved_ip):
-                                logger.warning(
-                                    f"[Webchat] Blocked SSRF redirect to private/internal IP "
-                                    f"{resolved_ip} ({req_url!r})"
-                                )
-                                await route.abort("blockedbyclient")
-                                return
-                        except ValueError:
-                            continue
-
-                await route.continue_()
-
-            await page.route("**/*", _ssrf_route_guard)
+            await install_context_ssrf_guard(
+                context,
+                allow_local_http=self._settings.webchat_allow_local_http,
+                log_prefix="Webchat",
+            )
             await page.expose_function("__serviceSeekerOnEvent", _on_dom_event)
             try:
                 await page.goto(session.brief.target, wait_until="domcontentloaded", timeout=30000)
@@ -450,6 +424,8 @@ class WebchatChannelDriver(ChannelDriver):
                     session.set_state(SessionState.FAILED, detail=msg)
                     return
                 raise
+
+            await dismiss_cookie_banner(page)
 
             waf_reason = await detect_waf_block(page)
             if waf_reason:
