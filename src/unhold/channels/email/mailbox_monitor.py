@@ -1025,11 +1025,30 @@ class MailboxMonitor:
         )
         saved_paths = [item["path"] for item in saved_attachments]
 
+        # Distinguish an owner-CC'd outbound email to an external provider (e.g. To: claims@vero.com.au,
+        # Cc: assistant@...) from an owner-forwarded provider reply (To: assistant@... or Fwd:).
+        # CC'd outbound owner emails must be logged as outbound owner_notes so they never trick
+        # `only_if_no_reply_since` scheduled follow-ups into thinking the provider replied!
+        assistant_addr = (self._settings.email_username or "").strip().lower()
+        to_lower = (msg.to_addr or "").lower()
+        cc_lower = (msg.cc_addr or "").lower()
+        subj_l = (msg.subject or "").lstrip().lower()
+        is_explicit_forward = subj_l.startswith(("fwd:", "fw:"))
+        is_owner_cc_outbound = bool(
+            assistant_addr
+            and not is_explicit_forward
+            and assistant_addr in cc_lower
+            and assistant_addr not in to_lower
+            and to_lower.strip()
+        )
+
         event_meta: dict[str, Any] = {
             "forwarded_by_owner": True,
             "subject": (msg.subject or "")[:160],
             "raw_email_body": raw_text[:_RAW_EMAIL_BODY_MAX_CHARS],
         }
+        if is_owner_cc_outbound:
+            event_meta["owner_cc_outbound"] = True
         if owner_top_note:
             event_meta["owner_note"] = owner_top_note[:2000]
         if saved_attachments:
@@ -1040,9 +1059,9 @@ class MailboxMonitor:
         case_store.record_event(
             matched.case_id,
             CaseEvent(
-                event_type="inbound_email",
+                event_type="owner_note" if is_owner_cc_outbound else "inbound_email",
                 channel="email",
-                direction="inbound",
+                direction="outbound" if is_owner_cc_outbound else "inbound",
                 summary=case_summary[:500],
                 metadata=event_meta,
             ),

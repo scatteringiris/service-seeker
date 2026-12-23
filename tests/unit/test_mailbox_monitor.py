@@ -1289,3 +1289,105 @@ def test_email_prompt_skips_reintroduction_on_prior_contact(tmp_path: Path) -> N
     p2 = build_email_system_instructions(brief_followup, sender_name="Alex")
     assert "ALREADY been in touch with Pest Co" in p2
     assert "skip the formal introduction" in p2
+
+
+@pytest.mark.asyncio
+async def test_owner_cc_outbound_email_logs_as_outbound_owner_note_not_provider_reply(
+    tmp_path: Path,
+) -> None:
+    """An owner email sent To: provider with Cc: assistant logs as outbound owner_note so conditional follow-ups still fire."""
+    from datetime import timedelta
+
+    from unhold.core.case_store import CaseStore
+    from unhold.core.models import utc_now
+    from unhold.core.scheduler import SessionScheduler
+
+    settings = _make_settings(tmp_path)
+    case_store = CaseStore(tmp_path / "cases.json")
+    ins_case = case_store.create_case(
+        company_name="Acme Insurance",
+        title="Claim follow-up",
+        overall_goal="Get assessor ETA",
+        references={"claim_number": "CLM-999111"},
+    )
+    since = utc_now() - timedelta(hours=1)
+
+    transport = _FakeTransport(
+        inbox=[
+            InboundEmail(
+                uid="99",
+                message_id="<owner-cc-auth@example.com>",
+                in_reply_to="",
+                references=[],
+                from_addr="owner@example.com",
+                to_addr="claims@acme-ins.example.com",
+                cc_addr="assistant@example.com",
+                subject="Re: CLM-999111",
+                body_text="Just letting you know my PA will call tomorrow at 10am.",
+                auth_results=_VALID_OWNER_AUTH,
+            )
+        ]
+    )
+    llm = _FakeLLM(
+        [
+            {
+                "intent": "log_to_case",
+                "case_id": ins_case.case_id,
+                "case_summary": "Owner emailed Acme Insurance authorising PA call tomorrow.",
+                "case_next_action": "Call tomorrow at 10am.",
+                "case_status": "",
+                "company_name": "Acme Insurance",
+                "channel": "email",
+                "target": "",
+                "routing_goal": "",
+                "resolution_goal": "",
+                "context_facts": {},
+                "allowed_decisions": [],
+                "must_ask_user_for": [],
+                "scheduled_for": "",
+                "risk_level": "low",
+                "proposed_plan": "",
+                "clarifying_questions": [],
+            }
+        ]
+    )
+    notifier = UserNotifier(settings, email_transport=transport)
+    sm = SessionManager(settings=settings, notifier=notifier, case_store=case_store)
+    email_driver = EmailChannelDriver(
+        settings=settings, transport=transport, enable_background_polling=False
+    )
+    monitor = MailboxMonitor(
+        session_manager=sm,
+        email_driver=email_driver,
+        notifier=notifier,
+        settings=settings,
+        transport=transport,
+        llm_client=llm,
+    )
+    res = await monitor.run_sweep(archive_noise=True, notify_digest=True)
+    assert len(res["owner_forwards_logged"]) == 1
+
+    updated = case_store.get_case(ins_case.case_id)
+    assert any(
+        ev.event_type == "owner_note"
+        and ev.direction == "outbound"
+        and ev.metadata.get("owner_cc_outbound") is True
+        for ev in updated.timeline
+    )
+
+    scheduler = SessionScheduler(session_manager=sm, settings=settings)
+    try:
+        job = scheduler.schedule(
+            brief=CaseBrief(
+                case_id=ins_case.case_id,
+                target="+61280001234",
+                company_name="Acme Insurance",
+                routing_goal="Claims",
+                resolution_goal="Get assessor ETA",
+            ),
+            scheduled_for=utc_now() + timedelta(hours=2),
+            only_if_no_reply_since=since,
+        )
+        assert await scheduler._check_case_skip_reason(job) is None
+    finally:
+        await scheduler.stop()
