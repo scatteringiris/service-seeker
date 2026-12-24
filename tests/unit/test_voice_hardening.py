@@ -1183,3 +1183,84 @@ def test_keypad_ivr_prompt_includes_context_facts_and_omits_noisy_internal_keys(
     assert "/tmp/fake.wav" not in prompt
     assert "novated lease through a leasing company, please press 3." in prompt
     assert "nine-digit policy number" in prompt
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "Please enter your nine-digit policy number, followed by the hash key.",
+        "Please key in your account number followed by pound.",
+        "Enter your 4-digit postcode using your keypad.",
+        "Press or say 1 for claims.",
+        "Dial 2 for billing.",
+        "Please select 3 to speak with a specialist.",
+    ],
+)
+def test_ivr_menu_patterns_match_numeric_entry_and_hybrid_prompts(utterance: str):
+    """Numeric-entry and press-or-say keypad prompts must trigger is_keypad=True."""
+    from unhold.core.loop_detector import IVR_MENU_PATTERNS
+
+    assert any(p.search(utterance) for p in IVR_MENU_PATTERNS), f"Did not match: {utterance!r}"
+
+
+def test_menu_epoch_dtmf_dedupe_allows_consecutive_same_digit_across_submenus():
+    """Consecutive identical digits (e.g. 3 -> 3) must be allowed once new submenu lines arrive."""
+    from unhold.channels.voice.pipeline import _should_skip_duplicate_fallback_dtmf
+    from unhold.core.models import CaseBrief, ChannelType
+    from unhold.core.session_manager import ManagedSession
+
+    session = ManagedSession(
+        brief=CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+611300555019",
+            company_name="Acme Insurance",
+            routing_goal="Reach leasing claims",
+            resolution_goal="Check claim status",
+        )
+    )
+    session.add_transcript("remote_automation", "For all other callers, please press 3.")
+    session.record_dtmf("3")
+    session.driver_context["last_fallback_dtmf"] = "3"
+    session.driver_context["last_fallback_dtmf_at"] = 100.0
+    session.driver_context["last_fallback_dtmf_transcript_idx"] = len(session.status.transcript)
+
+    # Physical bounce (<1.5s) is always blocked
+    assert _should_skip_duplicate_fallback_dtmf(session, "3", 101.0) is True
+    # Same menu (<10s, no new remote_automation lines) is blocked
+    assert _should_skip_duplicate_fallback_dtmf(session, "3", 105.0) is True
+
+    # New submenu arrives 5s later -> second '3' MUST be allowed immediately
+    session.add_transcript(
+        "remote_automation",
+        "If your vehicle is a novated lease through a leasing company, please press 3.",
+    )
+    assert _should_skip_duplicate_fallback_dtmf(session, "3", 105.0) is False
+
+
+def test_ivr_invalid_entry_rolls_back_menu_boundary():
+    """Invalid-entry retry restores previous menu options so the resolver still sees them."""
+    from unhold.channels.voice.pipeline import _collect_current_ivr_menu_lines
+    from unhold.core.models import CaseBrief, ChannelType
+    from unhold.core.session_manager import ManagedSession
+
+    session = ManagedSession(
+        brief=CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+611300555019",
+            company_name="Acme Insurance",
+            routing_goal="Reach leasing claims",
+            resolution_goal="Check claim status",
+        )
+    )
+    session.add_transcript("remote_automation", "For motor claims press 1.")
+    session.add_transcript("remote_automation", "For home claims press 2.")
+    session.driver_context["prev_ivr_menu_transcript_start_idx"] = 0
+    session.record_dtmf("9")
+    session.driver_context["ivr_menu_transcript_start_idx"] = len(session.status.transcript)
+
+    retry_text = "Sorry, that was not a valid entry. Please try again."
+    session.add_transcript("remote_automation", retry_text)
+    lines = _collect_current_ivr_menu_lines(session, retry_text)
+    assert "For motor claims press 1." in lines
+    assert "For home claims press 2." in lines
+    assert retry_text in lines

@@ -1058,6 +1058,14 @@ _IVR_OMITTED_CONTEXT_KEYS = frozenset(
 )
 
 
+_IVR_INVALID_ENTRY_RE = re.compile(
+    r"\b(?:invalid\s+(?:entry|selection|option|choice|number|input)|"
+    r"not\s+a\s+valid\s+(?:entry|selection|option)|"
+    r"didn't\s+(?:catch|get|recogni[sz]e)\s+that|please\s+try\s+again)\b",
+    re.IGNORECASE,
+)
+
+
 def _collect_current_ivr_menu_lines(
     session: ManagedSession,
     latest_text: str,
@@ -1067,6 +1075,11 @@ def _collect_current_ivr_menu_lines(
     """Return non-filtered ``remote_automation`` lines heard since the last DTMF press."""
     transcript = session.status.transcript
     raw_start = session.driver_context.get("ivr_menu_transcript_start_idx", 0)
+    if _IVR_INVALID_ENTRY_RE.search(latest_text or ""):
+        prev_start = session.driver_context.get("prev_ivr_menu_transcript_start_idx")
+        if prev_start is not None:
+            raw_start = prev_start
+            session.driver_context["ivr_menu_transcript_start_idx"] = prev_start
     try:
         start_idx = max(0, min(int(raw_start), len(transcript)))
     except (TypeError, ValueError):
@@ -1082,6 +1095,28 @@ def _collect_current_ivr_menu_lines(
     if latest and (not lines or lines[-1] != latest):
         lines.append(latest)
     return lines
+
+
+def _should_skip_duplicate_fallback_dtmf(
+    session: ManagedSession,
+    digits: str,
+    now_dtmf: float,
+) -> bool:
+    """Block physical bounce (<1.5s) and same-menu duplicates (<10s) while allowing new-menu repeats."""
+    last_d = session.driver_context.get("last_fallback_dtmf")
+    if digits != last_d:
+        return False
+    elapsed = now_dtmf - float(session.driver_context.get("last_fallback_dtmf_at", 0.0))
+    if elapsed < 1.5:
+        return True
+    if elapsed >= 10.0:
+        return False
+    last_epoch_idx = int(session.driver_context.get("last_fallback_dtmf_transcript_idx", 0))
+    has_new_menu_lines = any(
+        t.speaker == "remote_automation" and t.text.strip() and not t.metadata.get("filtered")
+        for t in session.status.transcript[last_epoch_idx:]
+    )
+    return not has_new_menu_lines
 
 
 def _build_keypad_ivr_dtmf_prompt(session: ManagedSession, latest_text: str) -> str:
@@ -1123,7 +1158,9 @@ def _build_keypad_ivr_dtmf_prompt(session: ManagedSession, latest_text: str) -> 
         "to pick the right branch or enter requested numeric IDs.\n"
         "- If the menu asks for an N-digit numeric ID followed by '#' (e.g. a 9-digit policy number) and Context Facts has an "
         "alphanumeric value whose trailing/numeric digits match (e.g. 'POL987654321' -> '987654321#'), enter those digits plus '#'.\n"
-        "- If no spoken option matches yet, return an empty string for digits and wait for more options.\n"
+        "- If an option is a clear, specific match for the Routing Goal or Context Facts (or matches the next step in `ivr_path`), "
+        "return its digits immediately so we can barge in without waiting for irrelevant options.\n"
+        "- If only a broad or generic option has been read and a more specific option may follow, return an empty string for digits and wait.\n"
         "- Do NOT press '0' (return to previous menu) unless all options in this menu have been read and none match.\n"
         'Return STRICT JSON: {"digits": "<0-9*# or empty string if no keypad option matches yet or already pressed>", '
         '"speak_phrase": "<concise 2-4 word phrase ONLY if this is a hybrid keypad+voice menu asking you to speak when no keypad option fits, else empty string>", '
@@ -1838,7 +1875,11 @@ async def run_voice_pipeline(
     ) -> tuple[str, Callable[[], Awaitable[None]] | None]:
         """Record and send DTMF digits via the active transport (SIP RFC2833, Twilio TwiML, or frame)."""
         session.record_dtmf(cleaned)
+        session.driver_context["prev_ivr_menu_transcript_start_idx"] = session.driver_context.get(
+            "ivr_menu_transcript_start_idx", 0
+        )
         session.driver_context["ivr_menu_transcript_start_idx"] = len(session.status.transcript)
+        session.driver_context["last_dtmf_sent_at"] = time.monotonic()
         if reason:
             session.record_action("dtmf_reason", f"{cleaned}: {reason}")
 
@@ -2577,14 +2618,15 @@ async def run_voice_pipeline(
                     reason = str(parsed.get("reason") or "IVR menu selection").strip()
                     if digits:
                         now_dtmf = time.monotonic()
-                        last_d = session.driver_context.get("last_fallback_dtmf")
-                        last_t = session.driver_context.get("last_fallback_dtmf_at", 0.0)
-                        if digits == last_d and (now_dtmf - float(last_t)) < 10.0:
+                        if _should_skip_duplicate_fallback_dtmf(session, digits, now_dtmf):
                             return
                         session.driver_context["last_fallback_dtmf"] = digits
                         session.driver_context["last_fallback_dtmf_at"] = now_dtmf
                         transport_name, deferred_task = await _dispatch_dtmf(
                             digits, reason, push_frame_fn=llm_switcher.push_frame
+                        )
+                        session.driver_context["last_fallback_dtmf_transcript_idx"] = len(
+                            session.status.transcript
                         )
                         if deferred_task is not None:
                             _spawn_background_task(deferred_task())
@@ -2605,6 +2647,18 @@ async def run_voice_pipeline(
                         f"[Voice] Hybrid keypad+voice IVR falling through to spoken reply "
                         f"({reason})"
                     )
+                    cue = (
+                        f"[AUTOMATED HYBRID IVR PROMPT]: {fenced_text}\n"
+                        f"{untrusted_note}\n"
+                        f"You are in Phase A (NAVIGATING_AUTOMATION). Respond out loud with ONLY "
+                        f"the concise requested phrase (e.g. {speak_phrase!r}) toward your "
+                        f"Routing Goal ({session.brief.routing_goal}), then stop immediately."
+                    )
+                    try:
+                        await inject_realtime_prompt(llm_switcher.active_llm, cue, speak=True)
+                    except Exception as exc:
+                        logger.warning(f"[Voice] Phase A hybrid IVR cue injection failed: {exc}")
+                    return
                 except Exception as exc:
                     logger.warning(f"[Voice] Direct keypad DTMF resolver failed: {exc}")
                     return
@@ -2709,23 +2763,48 @@ async def run_voice_pipeline(
         session.driver_context["hold_queue_entered_at"] = None
         session.driver_context["hold_switch_eligible"] = False
 
-    async def _on_live_keypad_ivr_fallback(text: str, is_keypad: bool) -> None:
-        """Fallback keypad DTMF resolver if ears-open gpt-live doesn't press within 1.8s."""
-        if not is_keypad or not llm_switcher.is_live:
+    keypad_fallback_task_ref: list[asyncio.Task[None] | None] = [None]
+
+    def _cancel_keypad_fallback() -> None:
+        existing = keypad_fallback_task_ref[0]
+        if existing is not None and not existing.done():
+            existing.cancel()
+        keypad_fallback_task_ref[0] = None
+
+    async def _on_keypad_ivr_debounced(text: str, is_keypad: bool) -> None:
+        """Coalesced keypad DTMF resolver for both gpt-live and gpt-realtime modes.
+
+        Cancels any earlier pending timer on every new menu chunk so long menus never
+        stampede parallel LLM calls, waits briefly for in-flight STT (not the whole
+        30s menu, preserving fast barge-in on clear matches), and handles spoken IVRs
+        in gpt-realtime mode.
+        """
+        _cancel_keypad_fallback()
+        if not is_keypad:
+            if not llm_switcher.is_live:
+                await _on_ivr_prompt(text, False)
             return
+
         dtmf_before = len(session.status.dtmf_history)
+        debounce_secs = 1.8 if llm_switcher.is_live else 0.6
 
         async def _delayed_check() -> None:
-            await asyncio.sleep(1.8)
-            if (
-                not llm_switcher.is_live
-                or session.status.state != SessionState.NAVIGATING_AUTOMATION
-                or len(session.status.dtmf_history) != dtmf_before
-            ):
+            try:
+                await asyncio.sleep(debounce_secs)
+                waited = 0.0
+                while hold_strategy._awaiting_stt_for_stopped_turn and waited < 1.5:
+                    await asyncio.sleep(0.15)
+                    waited += 0.15
+                if (
+                    session.status.state != SessionState.NAVIGATING_AUTOMATION
+                    or len(session.status.dtmf_history) != dtmf_before
+                ):
+                    return
+                await _on_ivr_prompt(text, True)
+            except asyncio.CancelledError:
                 return
-            await _on_ivr_prompt(text, True)
 
-        _spawn_background_task(_delayed_check())
+        keypad_fallback_task_ref[0] = _spawn_background_task(_delayed_check())
 
     hold_strategy = HoldAndIVRTurnStopStrategy(
         session=session,
@@ -2735,7 +2814,7 @@ async def run_voice_pipeline(
         on_human_pickup_callback=_on_human_pickup_live_cleanup
         if is_live_mode
         else _on_human_pickup,
-        on_ivr_prompt_callback=_on_live_keypad_ivr_fallback if is_live_mode else None,
+        on_ivr_prompt_callback=_on_keypad_ivr_debounced,
         on_remote_human_turn_callback=_on_remote_human_turn,
         on_enter_hold_callback=_on_enter_hold_from_gate,
     )
@@ -2757,7 +2836,7 @@ async def run_voice_pipeline(
                 hold_strategy,
             ],
         ),
-        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.5)),
+        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.8)),
     )
     context_aggregator = LLMContextAggregatorPair(context, user_params=user_params)
     live_input_gate: _LiveInputAudioGateProcessor | None = (
@@ -3009,7 +3088,7 @@ async def run_voice_pipeline(
                 if live_input_gate is not None:
                     live_input_gate.set_passthrough(True)
                 hold_strategy._on_human_pickup_callback = _on_human_pickup
-                hold_strategy._on_ivr_prompt_callback = None
+                hold_strategy._on_ivr_prompt_callback = _on_keypad_ivr_debounced
                 session.driver_context["realtime_llm"] = llm_switcher.active_llm
                 session.record_action(
                     "voice_engine_switched",

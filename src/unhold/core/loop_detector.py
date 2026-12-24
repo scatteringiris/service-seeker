@@ -86,15 +86,23 @@ HUMAN_PICKUP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     )
 )
 
+_KEYPAD_VERB = r"(?:press|dial|select|choose|hit)(?:\s+or\s+say)?"
 _KEYPAD_TOKEN = r"(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|star|pound|hash)"
 
 IVR_MENU_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(rf"\b(?:please\s+)?press {_KEYPAD_TOKEN} (?:for|to)\b", re.IGNORECASE),
+    re.compile(rf"\b(?:please\s+)?{_KEYPAD_VERB}\s+{_KEYPAD_TOKEN}\s+(?:for|to)\b", re.IGNORECASE),
     re.compile(
-        rf"\b(?:for|to|if you) [^.,;]{{1,70}},?\s*(?:please\s+)?press {_KEYPAD_TOKEN}\b",
+        rf"\b(?:for|to|if you) [^.,;]{{1,70}},?\s*(?:please\s+)?{_KEYPAD_VERB}\s+{_KEYPAD_TOKEN}\b",
         re.IGNORECASE,
     ),
-    re.compile(rf"\b(?:please\s+)?press\s+{_KEYPAD_TOKEN}\b", re.IGNORECASE),
+    re.compile(rf"\b(?:please\s+)?{_KEYPAD_VERB}\s+{_KEYPAD_TOKEN}\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:enter|key\s+in|type|input|punch\s+in)\s+(?:your\s+)?(?:[a-z0-9-]+\s+){0,5}?"
+        r"(?:number|digits?|pin|postcode|zip|date\s+of\s+birth|dob|code|id|extension)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bfollowed\s+by\s+(?:the\s+)?(?:hash|pound|star|[#*])\b", re.IGNORECASE),
+    re.compile(r"\busing\s+(?:your\s+)?(?:telephone\s+)?keypad\b", re.IGNORECASE),
 )
 
 MID_CALL_HOLD_REQUEST_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
