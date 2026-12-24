@@ -647,3 +647,36 @@ async def test_inbound_tier2_queries_matched_alias_first_and_calendar_helper_str
     assert seen_topics == ["Capital SMART repair"]
     assert "Mon 12 Jan 8:00 AM–5:00 PM" in cal["open_personal_windows"]
     assert "Secret Dentist" not in json.dumps(cal)
+
+
+@pytest.mark.asyncio
+async def test_inbound_pipeline_failure_alert_sends_sms_and_rate_limits() -> None:
+    """Inbound pipeline errors trigger an urgent SMS+email alert with cooldown deduplication."""
+    from unhold.channels.voice.inbound import (
+        _inbound_failure_alert_last_mono,
+        _notify_inbound_pipeline_failure,
+    )
+
+    _inbound_failure_alert_last_mono.clear()
+    notifier = AsyncMock()
+    sent1 = await _notify_inbound_pipeline_failure(
+        notifier,
+        caller="+61290001111",
+        reason="OpenAI Realtime 401 unauthorized",
+        cooldown_secs=300.0,
+    )
+    assert sent1 is True
+    notifier.send_sms.assert_awaited_once()
+    assert "Inbound voice call from +61290001111 failed" in notifier.send_sms.call_args[0][0]
+    notifier.send_email.assert_awaited_once()
+
+    # Immediate second error within cooldown window is suppressed
+    sent2 = await _notify_inbound_pipeline_failure(
+        notifier,
+        caller="+61290002222",
+        reason="OpenAI Realtime 401 unauthorized",
+        cooldown_secs=300.0,
+    )
+    assert sent2 is False
+    assert notifier.send_sms.await_count == 1
+    _inbound_failure_alert_last_mono.clear()

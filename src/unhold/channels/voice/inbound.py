@@ -492,6 +492,54 @@ def _validate_inbound_twilio_signature(
     return any(validator.validate(url, form_params, signature) for url in candidate_urls)
 
 
+_INBOUND_FAILURE_ALERT_COOLDOWN_SECS = 300.0
+_inbound_failure_alert_last_mono: list[float] = []
+
+
+async def _notify_inbound_pipeline_failure(
+    notifier: UserNotifier | None,
+    *,
+    caller: str,
+    reason: str,
+    cooldown_secs: float = _INBOUND_FAILURE_ALERT_COOLDOWN_SECS,
+) -> bool:
+    """Send a rate-limited urgent SMS + email alert when an inbound voice call fails."""
+    if notifier is None:
+        return False
+    now_mono = time.monotonic()
+    if (
+        _inbound_failure_alert_last_mono
+        and (now_mono - _inbound_failure_alert_last_mono[-1]) < cooldown_secs
+    ):
+        return False
+    _inbound_failure_alert_last_mono.append(now_mono)
+    if len(_inbound_failure_alert_last_mono) > 10:
+        del _inbound_failure_alert_last_mono[:-10]
+
+    clean_caller = sanitize_untrusted_text(caller or "Unknown", max_len=60)
+    clean_reason = sanitize_untrusted_text(reason or "Inbound voice pipeline error", max_len=180)
+    sms_text = (
+        f"[Unhold ALERT] Inbound voice call from {clean_caller} failed: {clean_reason}. "
+        f"Check unhold.service logs."
+    )
+    sent = False
+    with contextlib.suppress(Exception):
+        await notifier.send_sms(sms_text)
+        sent = True
+    with contextlib.suppress(Exception):
+        await notifier.send_email(
+            subject=f"[Unhold ALERT] Inbound Voice Failure ({clean_caller})",
+            body=(
+                f"An inbound voice call encountered a pipeline error.\n\n"
+                f"Caller: {clean_caller}\n"
+                f"Error: {clean_reason}\n\n"
+                f"Check `journalctl --user -u unhold.service -n 100` for details."
+            ),
+        )
+        sent = True
+    return sent
+
+
 async def fetch_safe_inbound_calendar_availability(
     *,
     settings: Settings,
@@ -916,6 +964,9 @@ async def run_inbound_voice_pipeline(
     session.driver_context["realtime_llm"] = realtime_llm
     session.set_state(SessionState.IN_CONVERSATION, detail="Inbound receptionist call answered")
 
+    greeting_error = [""]
+    pipeline_error = [""]
+
     async def _inbound_watchdog() -> None:
         started = time.monotonic()
         # Trigger assistant's immediate greeting once StartFrame & Live/Realtime WS are ready
@@ -932,6 +983,7 @@ async def run_inbound_voice_pipeline(
                     f"[InboundVoice] Triggered opening greeting for session {session.status.session_id}"
                 )
         except Exception as exc:
+            greeting_error[0] = f"Opening greeting failed: {exc}"
             logger.warning(f"[InboundVoice] Failed to trigger opening greeting: {exc}")
         while session.status.state not in TERMINAL_STATES:
             await asyncio.sleep(1.0)
@@ -953,6 +1005,12 @@ async def run_inbound_voice_pipeline(
     runner = PipelineRunner(handle_sigint=False)
     try:
         await runner.run(task)
+    except Exception as exc:
+        pipeline_error[0] = f"{type(exc).__name__}: {exc}"
+        logger.error(
+            f"[InboundVoice] Unhandled pipeline error for session {session.status.session_id}: {exc}"
+        )
+        raise
     finally:
         if not watchdog_task.done():
             watchdog_task.cancel()
@@ -967,6 +1025,17 @@ async def run_inbound_voice_pipeline(
         prewarm_unanswered = (
             isinstance(websocket, _PrewarmedTwilioWebSocket) and not websocket.is_attached
         )
+        if pipeline_error[0] or (
+            not prewarm_unanswered
+            and greeting_error[0]
+            and not any(t.speaker == "agent" for t in session.status.transcript)
+        ):
+            alert_reason = pipeline_error[0] or greeting_error[0]
+            await _notify_inbound_pipeline_failure(
+                notifier,
+                caller=session.brief.target,
+                reason=alert_reason,
+            )
         if prewarm_unanswered:
             # Only update session state if a fallback live pipeline hasn't already taken over
             if session.driver_context.get("pipeline_task") is task:
@@ -1331,6 +1400,11 @@ def create_inbound_voice_router(
                     )
                 except Exception as exc:
                     logger.warning(f"[InboundVoice] Pre-warmed pipeline error for {sid}: {exc}")
+                    await _notify_inbound_pipeline_failure(
+                        notifier,
+                        caller=caller,
+                        reason=f"Pre-warm pipeline error: {exc}",
+                    )
                 finally:
                     prewarmed_calls.pop(sid, None)
 
