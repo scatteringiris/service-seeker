@@ -1,6 +1,6 @@
 [project]
 name = "unhold"
-version = "1.0.0"
+version = "1.1.0"
 description = "Unhold: multi-channel autonomous customer service MCP agent (Voice IVR/Hold/S2S, Portals, Webchat, Webforms, Email & SMS)"
 readme = "README.md"
 license = { file = "LICENSE" }
