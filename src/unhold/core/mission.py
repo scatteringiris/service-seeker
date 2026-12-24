@@ -1221,6 +1221,7 @@ class MissionRunner:
             '1. {"action": "schedule_contact", "channel": "voice"|"email"|"sms"|"webchat"|"webform"|"portal", '
             '"company_name": "<counterparty>", "target": "<phone/email/url>", '
             '"run_at_iso": "<ISO-8601 timestamp with timezone, or empty string for immediate>", '
+            '"within_published_hours": false, '
             '"routing_goal": "<short IVR/routing goal>", "resolution_goal": "<specific goal for this contact>", '
             '"reason": "<1-sentence rationale>"}\n'
             '2. {"action": "ask_owner", "question": "<clear concise question for the owner>", '
@@ -1233,6 +1234,9 @@ class MissionRunner:
             "- Prefer email/SMS for written trails or document sharing; prefer voice for urgent chasing or when email went unanswered.\n"
             "- If a provider gave a concrete ETA or callback window (e.g. 'repairer will contact you in January'), "
             "schedule a conditional follow-up right after that window rather than calling again immediately.\n"
+            "- Default voice calls to Mon-Fri 08:30-17:00 local time. Only set `within_published_hours: true` "
+            "if the organisation's published contact hours (e.g. extended evening/weekend or 24/7 support lines) "
+            "explicitly cover `run_at_iso`.\n"
             "- Never agree to unauthorized charges, compromises, or escalations outside allowed_decisions — use ask_owner instead.\n"
             "- Only use complete when the Mission Goal is genuinely achieved."
         )
@@ -1474,8 +1478,10 @@ class MissionRunner:
                 except ValueError:
                     run_at = None
 
-            # Enforce business hours for voice calls (both scheduled and immediate)
-            if channel == ChannelType.VOICE:
+            # Enforce default Mon-Fri 08:30-17:00 business hours for voice calls unless
+            # the planner confirmed the target's published contact hours cover this time.
+            within_published_hours = bool(plan.get("within_published_hours", False))
+            if channel == ChannelType.VOICE and not within_published_hours:
                 candidate_dt = run_at if run_at is not None else now_utc
                 clamped = _clamp_to_business_hours(candidate_dt, self._settings.gcal_timezone)
                 if clamped > now_utc + timedelta(minutes=1):

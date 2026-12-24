@@ -407,3 +407,66 @@ async def test_case_followup_respects_max_attempts_budget_e2e(tmp_path: Path) ->
         await asyncio.sleep(0.02)
     assert runner.store.get_mission(m.mission_id).status == MissionStatus.EXHAUSTED
     assert len(email_driver.started_sessions) == 1
+
+
+@pytest.mark.asyncio
+async def test_case_followup_honours_extended_published_contact_hours_for_voice_e2e(
+    tmp_path: Path,
+) -> None:
+    """When within_published_hours=True, evening/weekend voice calls are not clamped to Mon 09:30."""
+    settings = make_e2e_settings(tmp_path, gcal_timezone="Australia/Sydney")
+    case_store = CaseStore(settings.cases_state_file)
+    sm = SessionManager(settings=settings, case_store=case_store)
+    scheduler = SessionScheduler(session_manager=sm, settings=settings)
+
+    case = case_store.create_case(
+        company_name="Acme Broadband",
+        title="NBN Dropout",
+        overall_goal="Log NBN dropout fault",
+        references={
+            "support_phone": "1300 880 905",
+            "published_hours": "7 days 8:00 AM - midnight AEDT",
+        },
+    )
+
+    tz = ZoneInfo("Australia/Sydney")
+    # Pick the next Saturday 20:00 AEDT
+    now_local = datetime.now(tz)
+    days_to_sat = (5 - now_local.weekday()) % 7 or 7
+    sat_evening = (now_local + timedelta(days=days_to_sat)).replace(
+        hour=20, minute=0, second=0, microsecond=0
+    )
+
+    async def _schedule_extended(_m: Mission, _c: Any, _t: str) -> dict[str, Any]:
+        return {
+            "action": "schedule_contact",
+            "channel": "voice",
+            "company_name": "Acme Broadband",
+            "target": "+611300880905",
+            "run_at_iso": sat_evening.isoformat(),
+            "within_published_hours": True,
+            "routing_goal": "Technical support",
+            "resolution_goal": "Log NBN dropout fault",
+            "reason": "Published support hours are 8am-midnight 7 days.",
+        }
+
+    runner = MissionRunner(
+        mission_store=MissionStore(settings.missions_state_file),
+        session_manager=sm,
+        case_store=case_store,
+        scheduler=scheduler,
+        settings=settings,
+        planner_override=_schedule_extended,
+    )
+    m = await runner.start_mission(
+        Mission(
+            title="NBN Fault Autopilot",
+            goal="Log NBN dropout fault",
+            mode="case_followup",
+            case_id=case.case_id,
+        )
+    )
+    job = scheduler._jobs[m.active_scheduled_job_id]
+    scheduled_local = job.scheduled_for.astimezone(tz)
+    assert scheduled_local.weekday() == 5  # Saturday preserved!
+    assert (scheduled_local.hour, scheduled_local.minute) == (20, 0)
