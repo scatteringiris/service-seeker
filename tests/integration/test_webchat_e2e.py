@@ -252,6 +252,7 @@ async def test_webchat_e2e_prechat_form_missing_fields_and_autofill(
     """Verify pre-chat verification form pauses when fields are missing, and submits when present."""
     settings = Settings(
         webchat_headless=True,
+        webchat_handoff_enabled=False,
         webchat_allow_local_http=True,
         profile_path="",
     )
@@ -373,6 +374,7 @@ async def test_webchat_e2e_resumable_prechat_missing_fields(webchat_sim_base_url
     """Verify NEEDS_USER_INPUT on pre-chat form keeps Chromium alive and resumes via send_instruction."""
     settings = Settings(
         webchat_headless=True,
+        webchat_handoff_enabled=False,
         webchat_allow_local_http=True,
         profile_path="",
     )
@@ -430,6 +432,7 @@ async def test_webchat_e2e_tricky_prechat_selectors_select_and_optional(
     """Verify React-style ':r0:' IDs, <select> inputs, optional fields, and apostrophe submit buttons."""
     settings = Settings(
         webchat_headless=True,
+        webchat_handoff_enabled=False,
         webchat_allow_local_http=True,
         profile_path="",
     )
@@ -495,6 +498,7 @@ async def test_webchat_e2e_streaming_repeated_messages_and_echo_suppression(
 
     settings = Settings(
         webchat_headless=True,
+        webchat_handoff_enabled=False,
         webchat_allow_local_http=True,
         profile_path="",
     )
