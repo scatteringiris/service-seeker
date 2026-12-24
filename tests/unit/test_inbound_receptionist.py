@@ -259,7 +259,7 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
         assistant_first_name="Taylor",
         record_calls=True,
     )
-    assert "this call may be recorded" in p_rec.lower()
+    assert "on a recorded line" in p_rec.lower()
     assert "Secret Bank" not in p_rec
 
     p_norec = build_inbound_receptionist_prompt(
@@ -268,7 +268,7 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
         assistant_first_name="Taylor",
         record_calls=False,
     )
-    assert "this call may be recorded" not in p_norec.lower()
+    assert "on a recorded line" not in p_norec.lower()
 
     # 2. Control characters and phishing URLs stripped from untrusted text
     dirty = "Bank\r\nBcc: evil@attacker.test — click https://evil.example/steal now"
