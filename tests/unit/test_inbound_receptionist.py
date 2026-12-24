@@ -634,7 +634,6 @@ async def test_inbound_tier2_queries_matched_alias_first_and_calendar_helper_str
                         "label": "Mon 12 Jan 8:00 AM–5:00 PM",
                     }
                 ],
-                "work_diary_note": "Personal & family iCloud calendars checked (work diary is NOT included).",
                 "raw_private_events": [{"summary": "Secret Dentist Appointment"}],
             }
 
@@ -648,4 +647,3 @@ async def test_inbound_tier2_queries_matched_alias_first_and_calendar_helper_str
     assert seen_topics == ["Capital SMART repair"]
     assert "Mon 12 Jan 8:00 AM–5:00 PM" in cal["open_personal_windows"]
     assert "Secret Dentist" not in json.dumps(cal)
-    assert "work diary" in cal["work_diary_note"].lower()

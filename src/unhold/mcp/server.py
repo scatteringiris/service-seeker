@@ -1113,9 +1113,7 @@ def create_mcp_server(
         description=(
             "Read available appointment windows from the assistant's Google Calendar "
             "(prioritising explicit 'Available: ...' blocks matching the optional topic) "
-            "plus read-only personal/family iCloud calendars when configured. Note: the "
-            "owner's work diary is NOT included, so treat non-explicit open weekday windows "
-            "as indicative only and confirm with the owner before finalizing work-hours bookings."
+            "plus any configured read-only iCloud CalDAV calendars."
         ),
     )
     async def get_calendar_availability(

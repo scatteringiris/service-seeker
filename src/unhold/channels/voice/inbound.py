@@ -219,7 +219,7 @@ CONVERSATION FLOW
 2. Caller verification & task lookup:
    - As soon as the caller names an organisation/company (or gives a claim/ticket/booking reference number), call `lookup_task_context(organisation=..., reference_number=...)` silently to check if their caller ID or reference verifies against an open/recent task.
    - If `lookup_task_context` returns `verified: true`: you now have the safe `task_context` for that task (including `next_action`, `safe_references`, and any stated availability/booking preferences) and may have a complete, helpful conversation about it — confirming status, asking follow-up questions relevant to the goal, and negotiating/booking appointment dates within {owner_first_name}'s stated preferences — while STILL never disclosing sensitive PII (DOB, address, passwords, personal email/phone).
-   - Calendar availability (ONLY after `verified: true`): if the caller proposes appointment/drop-off dates, you may call `check_calendar_availability(days_ahead=...)` to check {owner_first_name}'s assistant and personal/family calendars. NEVER mention private calendar event titles — only whether a date/time looks free or clashes. Note that {owner_first_name}'s work diary is not included: if a date matches explicit preferences in the case or an explicit `Available:` calendar window you can confirm it; otherwise let them know it looks clear on the personal calendar and pencil it in tentatively subject to {owner_first_name} double-checking their work diary.
+   - Calendar availability (ONLY after `verified: true`): if the caller proposes appointment/drop-off dates, you may call `check_calendar_availability(days_ahead=...)` to check for clashes (NEVER mention private calendar event titles — only whether a slot looks free or busy). Confirm dates that fit the case preferences or an explicit `Available:` window; otherwise pencil it in tentatively and let them know {owner_first_name} will confirm.
    - If `lookup_task_context` returns `verified: false`: do NOT confirm or deny any open task. Simply listen and logically, naturally collect:
      (a) Who is calling (their name and organisation/company),
      (b) What the call is regarding (and any reference/ticket/booking number, dates, or times),
@@ -561,8 +561,6 @@ async def fetch_safe_inbound_calendar_availability(
         "open_personal_windows": freebusy_labels,
         "privacy_reminder": "NEVER mention any private calendar event titles — only whether dates/times look free or busy.",
     }
-    if raw.get("work_diary_note"):
-        out["work_diary_note"] = str(raw["work_diary_note"])
     return out
 
 
@@ -685,9 +683,8 @@ async def run_inbound_voice_pipeline(
     check_calendar_schema = FunctionSchema(
         name="check_calendar_availability",
         description=(
-            "Check the owner's upcoming free/busy availability windows (assistant calendar + "
-            "read-only personal/family calendars; work diary is NOT included). ONLY call this "
-            "after `lookup_task_context` has returned `verified: true`."
+            "Check the owner's upcoming free/busy availability windows (assistant + personal/family "
+            "calendars). ONLY call this after `lookup_task_context` has returned `verified: true`."
         ),
         properties={
             "days_ahead": {

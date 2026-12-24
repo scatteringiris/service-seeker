@@ -36,12 +36,6 @@ GOOGLE_CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
 GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.readonly"
 ICLOUD_CALDAV_BASE = "https://caldav.icloud.com/"
 
-_WORK_DIARY_CAVEAT = (
-    "Personal & family iCloud calendars checked (work diary is NOT included — "
-    "confirm work availability before finalizing appointments unless an explicit "
-    "'Available:' window is marked on the assistant calendar)."
-)
-
 _AVAIL_PREFIX_RE = re.compile(r"^(?:available|free)(?:\s*[:\-–]\s*(.*))?$", re.IGNORECASE)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -844,8 +838,6 @@ class GoogleCalendarClient:
             summary = "Open weekday business-hours windows: " + "; ".join(
                 s["label"] for s in freebusy_slots[:6]
             )
-            if icloud_calendars:
-                summary += " (personal/family calendars checked; work diary not included)"
             source = "freebusy"
         else:
             summary = "No open availability windows found."
@@ -870,7 +862,6 @@ class GoogleCalendarClient:
                 }
                 for ev in icloud_events[:25]
             ]
-            result["availability_caveat"] = _WORK_DIARY_CAVEAT
         return result
 
     async def create_event(

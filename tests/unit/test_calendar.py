@@ -333,8 +333,6 @@ async def test_icloud_caldav_read_only_merges_busy_blocks_and_caveat(tmp_path: P
 
         avail = await gcal.get_availability(days_ahead=7)
         assert avail["personal_calendars_checked"] == ["Personal"]
-        assert "work diary is NOT included" in avail["availability_caveat"]
-        assert "work diary not included" in avail["availability_summary"]
         # Busy 10:00-12:00 must split that weekday into 8:00-10:00 and 12:00-17:00
         day_slots = [
             w for w in avail["freebusy_windows"] if w["start"].startswith(day.strftime("%Y-%m-%d"))
