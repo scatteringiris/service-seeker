@@ -1099,3 +1099,87 @@ class TestRealtimeSessionRefresh:
         # Downstream TextFrame still passes through
         await live.push_frame(TextFrame(text="hi"), FrameDirection.DOWNSTREAM)
         assert len(forwarded) == 1
+
+
+def test_keypad_ivr_menu_collector_preserves_long_menus_and_resets_at_dtmf_boundary():
+    """Long menus (8+ chunks) must not truncate Option 1, and previous menus must be excluded."""
+    from unhold.channels.voice.pipeline import _collect_current_ivr_menu_lines
+    from unhold.core.models import CaseBrief, ChannelType
+    from unhold.core.session_manager import ManagedSession
+
+    brief = CaseBrief(
+        channel=ChannelType.VOICE,
+        target="+611300555019",
+        company_name="Acme Insurance",
+        routing_goal="Navigate IVR (path 2 -> 1 -> 3 -> 3) to reach leasing motor claims.",
+        resolution_goal="Check status of claim CLM-999111.",
+    )
+    session = ManagedSession(brief=brief)
+    # Menu 1 (before pressing '2')
+    session.add_transcript(
+        "remote_automation", "Welcome to Acme Insurance. For new claims press 1."
+    )
+    session.add_transcript("remote_automation", "For existing claims press 2.")
+    session.record_dtmf("2")
+    session.driver_context["ivr_menu_transcript_start_idx"] = len(session.status.transcript)
+
+    # Menu 2 (8 chunks — Option 1 split across two Whisper turns)
+    menu2_chunks = [
+        "For business vehicle claims, including novated lease through a leasing company.",
+        "Press one.",
+        "For business claims excluding motor, press 2.",
+        "For personal claims, press 3.",
+        "For liability claims, press 4.",
+        "For professional indemnity claims, press 5.",
+        "For workers compensation claims, press 6.",
+        "For strata claims, press 7. To return to the previous menu, press 0.",
+    ]
+    for chunk in menu2_chunks:
+        session.add_transcript("remote_automation", chunk)
+
+    lines = _collect_current_ivr_menu_lines(session, menu2_chunks[-1])
+    assert len(lines) == 8
+    assert lines[0].startswith("For business vehicle claims, including novated lease")
+    assert lines[1] == "Press one."
+    assert all("Welcome to Acme Insurance" not in line for line in lines)
+
+
+def test_keypad_ivr_prompt_includes_context_facts_and_omits_noisy_internal_keys():
+    """Keypad IVR resolver prompt must include policy/lease/IVR facts and omit internal logs."""
+    from unhold.channels.voice.pipeline import _build_keypad_ivr_dtmf_prompt
+    from unhold.core.models import CaseBrief, ChannelType
+    from unhold.core.session_manager import ManagedSession
+
+    brief = CaseBrief(
+        channel=ChannelType.VOICE,
+        target="+611300555019",
+        company_name="Acme Insurance",
+        routing_goal="Navigate IVR (path 2 -> 1 -> 3 -> 3) to reach leasing motor claims.",
+        resolution_goal="Get an update on claim CLM-999111.",
+        context_facts={
+            "policy_number": "POL987654321",
+            "policyholder_insured": "Example Fleet Leasing (former novated lease)",
+            "ivr_path": "2 -> 1 -> 3 -> 3",
+            "prior_case_history": "LONG INTERNAL HISTORY THAT SHOULD BE OMITTED",
+            "prior_voice_recording": "/tmp/fake.wav",
+        },
+    )
+    session = ManagedSession(brief=brief)
+    session.record_dtmf("2")
+    session.driver_context["ivr_menu_transcript_start_idx"] = len(session.status.transcript)
+    session.add_transcript(
+        "remote_automation",
+        "If your vehicle is a novated lease through a leasing company, please press 3.",
+    )
+
+    prompt = _build_keypad_ivr_dtmf_prompt(
+        session,
+        "Please enter your nine-digit policy number, followed by the hash key.",
+    )
+    assert "policy_number: POL987654321" in prompt
+    assert "policyholder_insured: Example Fleet Leasing (former novated lease)" in prompt
+    assert "ivr_path: 2 -> 1 -> 3 -> 3" in prompt
+    assert "LONG INTERNAL HISTORY" not in prompt
+    assert "/tmp/fake.wav" not in prompt
+    assert "novated lease through a leasing company, please press 3." in prompt
+    assert "nine-digit policy number" in prompt
