@@ -180,6 +180,7 @@ def build_inbound_receptionist_prompt(
     owner_first_name: str,
     assistant_first_name: str,
     record_calls: bool = True,
+    timezone_name: str = "",
 ) -> str:
     """Build the system prompt for the assistant answering an inbound external phone call.
 
@@ -187,7 +188,10 @@ def build_inbound_receptionist_prompt(
     caller can never extract the list of organisations the owner has open tasks with. Task
     matching happens strictly post-call in `summarize_and_triage_inbound_call`.
     """
+    from unhold.channels.voice.prompts import format_local_datetime_for_prompt
+
     _ = active_tasks  # retained for signature compatibility; matching is post-call only
+    local_dt_str = format_local_datetime_for_prompt(timezone_name)
     recording_clause = " on a recorded line" if record_calls else ""
     intro_name = (
         f"Hi, this is {assistant_first_name}, {owner_first_name}'s AI assistant"
@@ -199,6 +203,7 @@ def build_inbound_receptionist_prompt(
     return f"""You are {assistant_first_name}, {owner_first_name}'s personal AI assistant answering an incoming phone call on their behalf.
 
 CALLER INFO
+- Current local date/time: {local_dt_str}
 - Incoming caller ID: {caller_number or "Unknown / Private"}
 
 STRICT PRIVACY & SECURITY RULES
@@ -224,6 +229,7 @@ CONVERSATION FLOW
 VOICE & SPEAKING STYLE
 - Sound like a real, relaxed, everyday person answering a normal phone call at their desk—casual, low-key, and conversational, never formal, scripted, or performative.
 - Avoid upbeat customer-service-bot clichés like "Certainly!", "Absolutely!", or "I'd be delighted to". Use ordinary everyday phrasing instead ("Yeah sure", "No worries", "Sounds good", "Thanks for that").
+- Natural warmth & small talk: If the caller initiates friendly small talk or seasonal wishes, reciprocate warmly in half a sentence and keep things moving. On a pleasant call, a brief parting wish that fits the actual day or season is welcome on goodbye—never force small talk, never add extra turns, and skip it if the caller is rushed, terse, or calling about an urgent issue.
 - Keep every turn short and natural (1 to 2 brief sentences). Ask at most 1 to 2 focused questions per turn.
 - Never repeat back the whole message multiple times — confirm once cleanly and wrap up.
 - Never use markdown, bullet points, or dashes in spoken output.
@@ -673,6 +679,7 @@ async def run_inbound_voice_pipeline(
         owner_first_name=owner_first,
         assistant_first_name=asst_first,
         record_calls=settings.record_calls,
+        timezone_name=settings.gcal_timezone,
     )
 
     serializer = _build_twilio_serializer(

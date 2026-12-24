@@ -258,8 +258,11 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
         owner_first_name="Alex",
         assistant_first_name="Taylor",
         record_calls=True,
+        timezone_name="Australia/Sydney",
     )
     assert "on a recorded line" in p_rec.lower()
+    assert "Current local date/time:" in p_rec
+    assert "(Australia/Sydney)" in p_rec
     assert "Secret Bank" not in p_rec
 
     p_norec = build_inbound_receptionist_prompt(

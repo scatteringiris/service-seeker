@@ -2451,6 +2451,7 @@ async def run_voice_pipeline(
         assistant_name=resolved_assistant_name,
         assistant_phone=settings.twilio_phone_number.strip(),
         assistant_email=settings.email_username.strip(),
+        timezone_name=settings.gcal_timezone,
     )
     if session.status.dtmf_history:
         system_instruction += (

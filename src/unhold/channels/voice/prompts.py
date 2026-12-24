@@ -1,8 +1,23 @@
 """Voice channel system instructions and spoken-digit formatters."""
 
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from unhold.core.models import CaseBrief
+
+
+def format_local_datetime_for_prompt(timezone_name: str = "") -> str:
+    """Return a concise human-readable local date/time string for voice prompts."""
+    tz_label = (timezone_name or "").strip()
+    try:
+        now = datetime.now(ZoneInfo(tz_label)) if tz_label else datetime.now().astimezone()
+        tz_out = tz_label or (now.tzname() or "local")
+    except Exception:
+        now = datetime.now().astimezone()
+        tz_out = now.tzname() or "local"
+    return f"{now.strftime('%A, %-d %B %Y, %-I:%M %p')} ({tz_out})"
+
 
 _DIGIT_WORDS: dict[str, str] = {
     "0": "zero",
@@ -106,6 +121,7 @@ def build_voice_system_instructions(
     assistant_name: str = "",
     assistant_phone: str = "",
     assistant_email: str = "",
+    timezone_name: str = "",
 ) -> str:
     """Build battle-tested voice system instructions for OpenAIRealtimeLLMService."""
     caller_label = brief.caller_name.strip() or "the customer"
@@ -189,6 +205,7 @@ def build_voice_system_instructions(
             "Authorized Context Facts (which are for account verification only)."
         )
 
+    local_dt_str = format_local_datetime_for_prompt(timezone_name)
     return f"""{role_intro}
 
 CRITICAL ROLE BOUNDARY
@@ -200,6 +217,7 @@ IDENTITY & DISCLOSURE
 {disclosure_rule}
 
 CALL OBJECTIVES
+- Current local date/time: {local_dt_str}
 - Routing Goal (Phase A - Automated IVR / Queue): {brief.routing_goal}
 - Resolution Goal (Phase B - Live Human Representative): {brief.resolution_goal}
 
@@ -243,6 +261,7 @@ VOICE & SPEAKING STYLE
 - Sound like a real, relaxed, everyday person making a normal phone call from their desk—casual, low-key, and conversational, never formal, scripted, or performative.
 - Pacing: Speak at a natural, unhurried conversational pace (only slowing down slightly for grouped account/phone numbers).
 - Avoid upbeat customer-service-bot clichés like "Certainly!", "Absolutely!", "I'd be delighted to", "Thank you so much for your assistance today!", or "I appreciate your help." Use ordinary everyday phrasing instead ("Yeah sure", "No worries", "Sounds good", "Cool, thanks", "Cheers").
+- Natural warmth & small talk: If the representative initiates friendly small talk or seasonal wishes, reciprocate warmly in half a sentence and keep things moving. On a pleasant call, a brief parting wish that fits the actual day or season is welcome on goodbye—never force small talk, never stall the opening, and skip it if the call is rushed, tense, or urgent.
 - Keep every turn short and natural (1 to 2 brief sentences) with everyday contractions ("I'm", "he's", "doesn't", "that's"). Ask at most 1 to 2 focused questions per turn rather than bundling a checklist into one breath.
 - Avoid repeating yourself: answer only what was just asked (don't tack the whole issue summary onto routine verification replies like a name or rego), and once an action or next step is agreed, never re-recap it on subsequent turns — just acknowledge briefly ("Sounds good", "Yep, will do", "Cheers, bye").
 - Speak directly to the representative—never narrate your own thinking, reasoning, or process out loud.
