@@ -53,6 +53,12 @@ _CONTACT_HOURS_OPEN_RE = re.compile(
 )
 
 
+def company_hours_ref_key(company_name: str) -> str:
+    """Return a normalized CaseStore reference key for a counterparty's published contact hours."""
+    slug = re.sub(r"[^a-z0-9]+", "_", (company_name or "").strip().lower()).strip("_")
+    return f"contact_hours:{slug}" if slug else "contact_hours"
+
+
 def extract_contact_hours_from_text(text: str) -> str:
     """Extract a concise published contact/opening hours string from IVR/summary text, if present."""
     cleaned = " ".join((text or "").split())
@@ -249,10 +255,11 @@ class SessionManager:
                             if extracted_hours:
                                 break
                 if downloaded or extracted_hours:
+                    hours_key = company_hours_ref_key(session.brief.company_name)
                     self._case_store.update_case(
                         session.brief.case_id,
                         attachments=downloaded if downloaded else None,
-                        references={"contact_hours": extracted_hours} if extracted_hours else None,
+                        references={hours_key: extracted_hours} if extracted_hours else None,
                     )
                 self._case_store.record_event(
                     session.brief.case_id,

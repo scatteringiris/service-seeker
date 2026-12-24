@@ -2457,7 +2457,9 @@ async def run_voice_pipeline(
             f"{session.status.dtmf_history} on the IVR menu."
         )
     if any(t.speaker == "remote_human" for t in session.status.transcript):
-        system_instruction += f"\n\n{build_realtime_rehydration_context(session)}"
+        rehydrated = await build_realtime_rehydration_context(session)
+        if rehydrated:
+            system_instruction += f"\n\n{rehydrated}"
 
     resolved_voice_model = settings.openai_realtime_model
     is_live_mode = resolved_voice_model.strip().lower().startswith("gpt-live")

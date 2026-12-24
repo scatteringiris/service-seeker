@@ -36,6 +36,7 @@ from unhold.core.models import (
     SessionState,
     utc_now,
 )
+from unhold.core.session_manager import company_hours_ref_key
 
 if TYPE_CHECKING:
     from unhold.core.case_store import CaseEvent, CaseStore, ServiceCase
@@ -125,8 +126,138 @@ def _extract_known_targets(mission: Mission, case: ServiceCase | None) -> tuple[
         for val in (case.references or {}).values():
             _ingest_text(str(val))
         for ev in case.timeline:
-            _ingest_text(ev.summary)
+            # Never scrape untrusted inbound/unverified summaries into the known-target allowlist!
+            if ev.direction == "inbound" or ev.metadata.get("unverified"):
+                continue
+            if ev.metadata.get("target"):
+                _ingest_text(str(ev.metadata["target"]))
+            elif ev.direction == "outbound":
+                _ingest_text(ev.summary)
     return exact, phone_tails
+
+
+_DAY_NAME_TO_IDX: dict[str, int] = {
+    "mon": 0,
+    "monday": 0,
+    "tue": 1,
+    "tues": 1,
+    "tuesday": 1,
+    "wed": 2,
+    "wednesday": 2,
+    "thu": 3,
+    "thur": 3,
+    "thurs": 3,
+    "thursday": 3,
+    "fri": 4,
+    "friday": 4,
+    "sat": 5,
+    "saturday": 5,
+    "sun": 6,
+    "sunday": 6,
+}
+_DAY_TOKEN_PATTERN = r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?"
+_DAY_RANGE_RE = re.compile(
+    rf"\b({_DAY_TOKEN_PATTERN})\s*(?:to|-|–)\s*({_DAY_TOKEN_PATTERN})\b",
+    re.IGNORECASE,
+)
+_SINGLE_DAY_RE = re.compile(rf"\b({_DAY_TOKEN_PATTERN})\b", re.IGNORECASE)
+_TIME_TOKEN_PATTERN = r"(?:midnight|noon|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})"
+_TIME_RANGE_RE = re.compile(
+    rf"\b({_TIME_TOKEN_PATTERN})\s*(?:to|-|–)\s*({_TIME_TOKEN_PATTERN})\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_time_minutes(token: str, *, is_end: bool = False) -> int | None:
+    t = re.sub(r"\s+", "", (token or "").strip().lower())
+    if not t:
+        return None
+    if t == "midnight":
+        return 24 * 60 if is_end else 0
+    if t == "noon":
+        return 12 * 60
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?(am|pm)?", t)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2) or "0")
+    ampm = m.group(3)
+    if minute > 59:
+        return None
+    if ampm:
+        if hour < 1 or hour > 12:
+            return None
+        if ampm == "am":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+        mins = hour * 60 + minute
+        if is_end and mins == 0:
+            return 24 * 60
+        return mins
+    if hour > 24 or (hour == 24 and minute > 0):
+        return None
+    return hour * 60 + minute
+
+
+def _parse_days_in_segment(seg: str) -> set[int]:
+    low = seg.lower()
+    if re.search(r"\b(?:7\s*days|every\s*day|daily|24\s*/\s*7)\b", low):
+        return {0, 1, 2, 3, 4, 5, 6}
+    days: set[int] = set()
+    if re.search(r"\bweekdays?\b", low):
+        days.update({0, 1, 2, 3, 4})
+    if re.search(r"\bweekends?\b", low):
+        days.update({5, 6})
+    for m in _DAY_RANGE_RE.finditer(low):
+        start_d = _DAY_NAME_TO_IDX.get(m.group(1).lower())
+        end_d = _DAY_NAME_TO_IDX.get(m.group(2).lower())
+        if start_d is not None and end_d is not None:
+            d = start_d
+            for _ in range(7):
+                days.add(d)
+                if d == end_d:
+                    break
+                d = (d + 1) % 7
+    for m in _SINGLE_DAY_RE.finditer(low):
+        idx = _DAY_NAME_TO_IDX.get(m.group(1).lower())
+        if idx is not None:
+            days.add(idx)
+    return days
+
+
+def _hours_cover_local_dt(hours_text: str, local_dt: datetime) -> bool:
+    """Return True only if `hours_text` explicitly covers `local_dt`'s day and time."""
+    text = " ".join((hours_text or "").split())
+    if not text:
+        return False
+    low = text.lower()
+    if re.search(r"\b24\s*/\s*7\b|\b24\s*hours?\s*(?:a\s*day\s*,?\s*)?7\s*days\b", low):
+        return True
+    if re.search(r"\b24\s*hours?\b", low):
+        explicit_days = _parse_days_in_segment(low)
+        return (local_dt.weekday() in explicit_days) if explicit_days else True
+
+    current_min = local_dt.hour * 60 + local_dt.minute
+    inherited_days: set[int] | None = None
+    for seg in re.split(r"[,;]", text):
+        seg = seg.strip()
+        if not seg:
+            continue
+        seg_days = _parse_days_in_segment(seg)
+        if seg_days:
+            inherited_days = seg_days
+        effective_days = seg_days or inherited_days or {0, 1, 2, 3, 4}
+        if local_dt.weekday() not in effective_days:
+            continue
+        for tm in _TIME_RANGE_RE.finditer(seg):
+            start_min = _parse_time_minutes(tm.group(1), is_end=False)
+            end_min = _parse_time_minutes(tm.group(2), is_end=True)
+            if start_min is None or end_min is None:
+                continue
+            if start_min <= current_min < end_min:
+                return True
+    return False
 
 
 def _is_target_known(
@@ -242,6 +373,8 @@ class Mission(BaseModel):
     attempts_made: int = 0
     min_followup_gap_hours: float = 24.0
     active_scheduled_job_id: str = ""
+    active_session_id: str = ""
+    next_check_at: str = ""
     pending_proposed_action: dict[str, Any] = Field(default_factory=dict)
     dry_run: bool = False
     notify_mode: Literal["auto", "email", "sms", "both", "none"] = "auto"
@@ -449,13 +582,15 @@ class MissionRunner:
         self._advance_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._escalation_tasks: dict[str, asyncio.Task[None]] = {}
+        self._wait_tasks: dict[str, asyncio.Task[None]] = {}
+        self._owner_cancelled_session_ids: set[str] = set()
         self._session_manager.add_state_observer(self._on_session_state_change)
         if self._case_store is not None:
             self._case_store.add_event_observer(self._on_case_event)
         self._recover_stale_missions_on_init()
 
     def ensure_started(self) -> None:
-        """Re-arm escalation timers for awaiting-reply candidates once an event loop is live."""
+        """Re-arm escalation/wait timers and recover stalled case_followup missions on startup."""
         for mission in self._store.list_missions(active_only=True):
             for cand in mission.candidates:
                 if cand.status == CandidateStatus.AWAITING_REPLY:
@@ -464,6 +599,37 @@ class MissionRunner:
                         cand.candidate_id,
                         mission.wait_before_escalate_hours,
                     )
+            if mission.mode == "case_followup" and mission.status == MissionStatus.ACTIVE:
+                if mission.next_check_at:
+                    try:
+                        wake_at = datetime.fromisoformat(
+                            mission.next_check_at.replace("Z", "+00:00")
+                        )
+                        if wake_at.tzinfo is None:
+                            wake_at = wake_at.replace(tzinfo=UTC)
+                        self._schedule_case_followup_wait_timer(mission.mission_id, wake_at)
+                    except ValueError:
+                        pass
+                if mission.active_scheduled_job_id and self._scheduler is not None:
+                    job = self._scheduler._jobs.get(mission.active_scheduled_job_id)
+                    if job is None or job.status in ("missed", "cancelled", "skipped", "failed"):
+                        st = job.status if job is not None else "missing"
+                        self._spawn(
+                            self._handle_case_followup_trigger(
+                                mission.mission_id,
+                                trigger=f"Scheduled follow-up job {mission.active_scheduled_job_id} is {st} after restart; re-evaluating.",
+                            )
+                        )
+                elif mission.active_session_id:
+                    try:
+                        self._session_manager.get_session(mission.active_session_id)
+                    except Exception:
+                        self._spawn(
+                            self._handle_case_followup_trigger(
+                                mission.mission_id,
+                                trigger=f"Previous session {mission.active_session_id} ended during service restart; re-evaluating.",
+                            )
+                        )
 
     def _recover_stale_missions_on_init(self) -> None:
         """Mark dead in-memory session pointers cleanly after a service restart."""
@@ -481,6 +647,15 @@ class MissionRunner:
                         if cand.status == CandidateStatus.IN_PROGRESS:
                             cand.status = CandidateStatus.UNRESPONSIVE
                         changed = True
+            if m.mode == "case_followup" and m.active_session_id:
+                try:
+                    self._session_manager.get_session(m.active_session_id)
+                except Exception:
+                    m.active_session_id = ""
+                    if m.status == MissionStatus.AWAITING_OWNER and not m.pending_proposed_action:
+                        m.status = MissionStatus.ACTIVE
+                        m.pending_owner_prompt = ""
+                    changed = True
             if changed:
                 m.timeline.append(
                     MissionEvent(
@@ -541,10 +716,43 @@ class MissionRunner:
                 if t is not None and not t.done():
                     t.cancel()
 
+    def _schedule_case_followup_wait_timer(self, mission_id: str, wake_at: datetime) -> None:
+        """Arm a wake timer for `case_followup` missions in `wait` state."""
+        old = self._wait_tasks.pop(mission_id, None)
+        if old is not None and not old.done():
+            old.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = max(0.05, (wake_at.astimezone(UTC) - utc_now()).total_seconds())
+
+        async def _wait_and_wake() -> None:
+            try:
+                await asyncio.sleep(delay)
+                await self._handle_case_followup_trigger(
+                    mission_id,
+                    trigger="Wait timer elapsed with no provider reply; re-evaluating next step.",
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning(f"[Mission {mission_id}] Case wait timer error: {exc}")
+
+        task = loop.create_task(_wait_and_wake())
+        self._wait_tasks[mission_id] = task
+        task.add_done_callback(lambda _t, mid=mission_id: self._wait_tasks.pop(mid, None))
+
+    def _cancel_wait_timer(self, mission_id: str) -> None:
+        t = self._wait_tasks.pop(mission_id, None)
+        if t is not None and not t.done():
+            t.cancel()
+
     async def stop(self) -> None:
-        """Cancel all pending mission escalation timers during daemon shutdown."""
-        tasks = list(self._escalation_tasks.values())
+        """Cancel all pending mission escalation and wait timers during daemon shutdown."""
+        tasks = list(self._escalation_tasks.values()) + list(self._wait_tasks.values())
         self._escalation_tasks.clear()
+        self._wait_tasks.clear()
         for t in tasks:
             if not t.done():
                 t.cancel()
@@ -563,6 +771,26 @@ class MissionRunner:
                     )
                 if c.status in (CandidateStatus.IN_PROGRESS, CandidateStatus.AWAITING_REPLY):
                     c.status = CandidateStatus.SKIPPED
+
+    async def _end_case_followup_active_sessions(
+        self, mission: Mission, *, reason: str = ""
+    ) -> None:
+        """End any active non-terminal session bound to this `case_followup` mission."""
+        target_ids: set[str] = set()
+        if mission.active_session_id:
+            target_ids.add(mission.active_session_id)
+        for st in self._session_manager.list_sessions():
+            if st.state not in TERMINAL_STATES:
+                with contextlib.suppress(Exception):
+                    sess = self._session_manager.get_session(st.session_id)
+                    if sess.brief.case_id == mission.case_id:
+                        target_ids.add(st.session_id)
+        for sid in target_ids:
+            with contextlib.suppress(Exception):
+                sess = self._session_manager.get_session(sid)
+                if sess.status.state not in TERMINAL_STATES:
+                    self._owner_cancelled_session_ids.add(sid)
+                    await self._session_manager.end_session(sid, reason=reason)
 
     async def _classify_resolved_outcome(
         self, mission: Mission, cand: MissionCandidate, summary: str
@@ -625,6 +853,8 @@ class MissionRunner:
 
     def _on_case_event(self, case: ServiceCase, event: CaseEvent) -> None:
         """Wake up any active `case_followup` mission when an inbound provider reply lands."""
+        if event.metadata.get("unverified"):
+            return
         if event.direction != "inbound" or event.event_type not in (
             "inbound_email",
             "inbound_call",
@@ -651,6 +881,8 @@ class MissionRunner:
             SessionState.CANCELLED,
             SessionState.NEEDS_USER_INPUT,
             SessionState.WAITING_IN_QUEUE,
+            SessionState.IN_CONVERSATION,
+            SessionState.NAVIGATING_AUTOMATION,
         ):
             self._spawn(self._handle_session_event(session.status.session_id, new_state))
 
@@ -929,12 +1161,30 @@ class MissionRunner:
                     MissionStatus.CANCELLED,
                 ):
                     return
-                if new_state == SessionState.WAITING_IN_QUEUE:
+                if new_state in (
+                    SessionState.IN_CONVERSATION,
+                    SessionState.NAVIGATING_AUTOMATION,
+                    SessionState.WAITING_IN_QUEUE,
+                ):
+                    changed = False
+                    if cf_mission.active_session_id != session_id:
+                        cf_mission.active_session_id = session_id
+                        changed = True
+                    if (
+                        cf_mission.status == MissionStatus.AWAITING_OWNER
+                        and not cf_mission.pending_proposed_action
+                    ):
+                        cf_mission.status = MissionStatus.ACTIVE
+                        cf_mission.pending_owner_prompt = ""
+                        changed = True
+                    if changed:
+                        self._store.save_mission(cf_mission)
                     return
                 if new_state == SessionState.NEEDS_USER_INPUT:
                     q = _clean_notify_text(
                         sess_lookup.status.pending_question or "Owner input needed.", max_len=360
                     )
+                    cf_mission.active_session_id = session_id
                     cf_mission.status = MissionStatus.AWAITING_OWNER
                     cf_mission.pending_owner_prompt = q
                     cf_mission.timeline.append(
@@ -965,6 +1215,14 @@ class MissionRunner:
                     SessionState.FAILED,
                     SessionState.CANCELLED,
                 ):
+                    if (
+                        new_state == SessionState.CANCELLED
+                        and session_id in self._owner_cancelled_session_ids
+                    ):
+                        self._owner_cancelled_session_ids.discard(session_id)
+                        return
+                    if cf_mission.active_session_id == session_id:
+                        cf_mission.active_session_id = ""
                     outcome = (
                         sess_lookup.status.outcome_summary
                         or sess_lookup.status.error_message
@@ -1285,10 +1543,21 @@ class MissionRunner:
         case: ServiceCase,
         company_name: str,
     ) -> str:
-        """Return cached published contact hours from CaseStore, or verify once via web search."""
-        for key, val in (case.references or {}).items():
-            if "hours" in str(key).lower() and str(val).strip():
-                return str(val).strip()
+        """Return cached published contact hours scoped to `company_name`, or verify once via web search."""
+        refs = case.references or {}
+        scoped_key = company_hours_ref_key(company_name)
+        if str(refs.get(scoped_key) or "").strip():
+            return str(refs[scoped_key]).strip()
+
+        # Only fall back to generic unscoped `*hours*` keys when targeting the Case's primary company
+        is_primary_company = company_hours_ref_key(company_name) == company_hours_ref_key(
+            case.company_name
+        )
+        if is_primary_company:
+            for key, val in refs.items():
+                ks = str(key).lower()
+                if "hours" in ks and ":" not in ks and str(val).strip():
+                    return str(val).strip()
 
         tz_name = self._settings.gcal_timezone or "UTC"
         raw = ""
@@ -1332,12 +1601,12 @@ class MissionRunner:
         ):
             return ""
 
-        case.references["contact_hours"] = cleaned
+        case.references[scoped_key] = cleaned
         if self._case_store is not None:
             with contextlib.suppress(Exception):
                 self._case_store.update_case(
                     case.case_id,
-                    references={"contact_hours": cleaned},
+                    references={scoped_key: cleaned},
                 )
         mission.timeline.append(
             MissionEvent(
@@ -1381,6 +1650,9 @@ class MissionRunner:
                 str(plan.get("summary") or reason or "Case goal achieved."), max_len=400
             )
             self._cancel_active_scheduled_job(mission)
+            self._cancel_wait_timer(mission.mission_id)
+            mission.next_check_at = ""
+            mission.active_session_id = ""
             mission.status = MissionStatus.COMPLETED
             mission.pending_owner_prompt = ""
             mission.pending_proposed_action = {}
@@ -1424,13 +1696,33 @@ class MissionRunner:
             return
 
         if action == "wait":
+            now_utc = utc_now()
+            wake_at: datetime | None = None
+            raw_check = str(plan.get("check_again_at_iso") or "").strip()
+            if raw_check:
+                try:
+                    parsed_dt = datetime.fromisoformat(raw_check.replace("Z", "+00:00"))
+                    wake_at = (
+                        parsed_dt.astimezone(UTC)
+                        if parsed_dt.tzinfo
+                        else parsed_dt.replace(tzinfo=UTC)
+                    )
+                except ValueError:
+                    wake_at = None
+            if wake_at is None or wake_at <= now_utc:
+                wake_at = now_utc + timedelta(hours=max(1.0, mission.min_followup_gap_hours))
             mission.status = MissionStatus.ACTIVE
             mission.pending_owner_prompt = ""
             mission.pending_proposed_action = {}
+            mission.next_check_at = wake_at.isoformat()
+            self._schedule_case_followup_wait_timer(mission.mission_id, wake_at)
             mission.timeline.append(
                 MissionEvent(
                     event_type="followup_waiting",
-                    detail=reason or "Waiting for provider response before next chase.",
+                    detail=(
+                        f"{reason or 'Waiting for provider response before next chase.'} "
+                        f"(re-check at {mission.next_check_at})"
+                    )[:300],
                 )
             )
             return
@@ -1549,21 +1841,31 @@ class MissionRunner:
                     run_at = None
 
             # Enforce default Mon-Fri 08:30-17:00 business hours for voice calls unless
-            # published contact hours are cached on the Case or verified via web lookup.
+            # published contact hours are cached/verified AND explicitly cover candidate_dt.
             within_published_hours = bool(plan.get("within_published_hours", False))
             if channel == ChannelType.VOICE:
                 candidate_dt = run_at if run_at is not None else now_utc
                 clamped = _clamp_to_business_hours(candidate_dt, self._settings.gcal_timezone)
                 if clamped > candidate_dt + timedelta(minutes=1):
-                    verified_hours = ""
+                    covers_slot = False
                     if within_published_hours:
                         verified_hours = await self._lookup_and_cache_published_hours(
                             mission, case, company
                         )
-                    if not verified_hours and clamped > now_utc + timedelta(minutes=1):
+                        if verified_hours:
+                            try:
+                                local_candidate = candidate_dt.astimezone(
+                                    ZoneInfo(self._settings.gcal_timezone or "UTC")
+                                )
+                            except Exception:
+                                local_candidate = candidate_dt
+                            covers_slot = _hours_cover_local_dt(verified_hours, local_candidate)
+                    if not covers_slot and clamped > now_utc + timedelta(minutes=1):
                         run_at = clamped
 
             self._cancel_active_scheduled_job(mission)
+            self._cancel_wait_timer(mission.mission_id)
+            mission.next_check_at = ""
 
             if run_at is not None and run_at > now_utc + timedelta(seconds=30):
                 if self._scheduler is None:
@@ -1599,6 +1901,7 @@ class MissionRunner:
 
             # Immediate launch
             sess = await self._session_manager.create_and_start_session(brief)
+            mission.active_session_id = sess.status.session_id
             mission.attempts_made += 1
             mission.status = MissionStatus.ACTIVE
             mission.pending_owner_prompt = ""
@@ -1625,7 +1928,13 @@ class MissionRunner:
             if mission.mode == "case_followup":
                 if decision == "cancel":
                     self._cancel_escalation_timers(mission_id)
+                    self._cancel_wait_timer(mission_id)
                     self._cancel_active_scheduled_job(mission)
+                    await self._end_case_followup_active_sessions(
+                        mission, reason=note or "Case autopilot cancelled by owner"
+                    )
+                    mission.active_session_id = ""
+                    mission.next_check_at = ""
                     mission.status = MissionStatus.CANCELLED
                     mission.pending_owner_prompt = ""
                     mission.pending_proposed_action = {}
@@ -1676,13 +1985,38 @@ class MissionRunner:
                             mission, case, proposed, bypass_target_gate=True
                         )
                     else:
-                        await self._advance_case_followup(
-                            mission, trigger=f"Owner approved/instructed: {note or 'GO'}"
-                        )
+                        # If a live session is paused in NEEDS_USER_INPUT, resume it instead of spawning a duplicate!
+                        paused_sid = (mission.active_session_id or "").strip()
+                        resumed_live = False
+                        if paused_sid:
+                            try:
+                                active_sess = self._session_manager.get_session(paused_sid)
+                            except Exception:
+                                active_sess = None
+                            if (
+                                active_sess is not None
+                                and active_sess.status.state == SessionState.NEEDS_USER_INPUT
+                            ):
+                                await self._session_manager.send_instruction(
+                                    paused_sid,
+                                    note or "GO — Owner approved proceeding.",
+                                    action_payload={"approve_binding": True},
+                                )
+                                resumed_live = True
+                        if not resumed_live:
+                            await self._advance_case_followup(
+                                mission, trigger=f"Owner approved/instructed: {note or 'GO'}"
+                            )
                     return self._store.save_mission(mission)
 
                 if decision == "next":
                     self._cancel_active_scheduled_job(mission)
+                    self._cancel_wait_timer(mission_id)
+                    await self._end_case_followup_active_sessions(
+                        mission, reason=note or "Owner requested alternative next step"
+                    )
+                    mission.active_session_id = ""
+                    mission.next_check_at = ""
                     mission.pending_owner_prompt = ""
                     mission.pending_proposed_action = {}
                     mission.status = MissionStatus.ACTIVE

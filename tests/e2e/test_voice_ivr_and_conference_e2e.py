@@ -340,6 +340,11 @@ async def test_twilio_play_digits_ws_disconnect_reconnect_preserves_call_and_rec
         )
         # Feed remote audio into WS #1 so _StereoCallRecorder records pre-DTMF audio
         await ws1.client.send(_make_media_frame("MZ_TWILIO_1"))
+        # Simulate a prior human rep turn so WS #2 exercises `await build_realtime_rehydration_context(session)`
+        session.add_transcript(
+            "remote_human",
+            "Hi, I am transferring you to the automated keypad to confirm your policy number.",
+        )
         await asyncio.sleep(0.12)
 
         # Trigger keypad DTMF '2' -> fires Twilio REST calls(call_sid).update(twiml='<Play digits="2"/>...')
