@@ -531,8 +531,20 @@ def test_global_portability_sip_cctld_pii_dmarc_and_nanp() -> None:
         == "0280001234"
     )
 
+    assert (
+        format_sip_dial_string(
+            "+61280001234",
+            dial_format="auto",
+            sip_registrar="203.0.113.10",
+            sip_caller_id="0242123456",
+            default_region="AU",
+        )
+        == "0280001234"
+    )
+
     # 2. International domestic normalization with default_region + NZ 111 emergency block
     assert normalize_e164("(415) 555-0199", default_region="US") == "+14155550199"
+    assert validate_voice_target("(415) 555-0199", default_region="US") == "+14155550199"
     assert normalize_e164("020 7946 0123", default_region="GB") == "+442079460123"
     with pytest.raises(SafetyError):
         validate_voice_target("111")

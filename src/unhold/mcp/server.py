@@ -339,6 +339,7 @@ def create_mcp_server(
                     allowed_numbers=resolved_settings.safe_mode_allowed_numbers,
                     allowed_emails=resolved_settings.safe_mode_allowed_emails,
                     allow_local_http=resolved_settings.webchat_allow_local_http,
+                    default_region=resolved_settings.default_region,
                 )
             from unhold.channels.voice.caller_verify import _org_match_score
 
@@ -440,6 +441,7 @@ def create_mcp_server(
                     target,
                     safe_mode=resolved_settings.safe_mode,
                     allowed_numbers=resolved_settings.safe_mode_allowed_numbers,
+                    default_region=resolved_settings.default_region,
                 )
             except SafetyError as exc:
                 raise ToolError(str(exc)) from exc

@@ -59,6 +59,7 @@ def compute_adaptive_poll_interval(
     last_activity_at: datetime,
     *,
     now: datetime | None = None,
+    timezone_name: str = "",
 ) -> float:
     """Return adaptive IMAP poll interval (seconds) based on session recency & business hours.
 
@@ -66,7 +67,17 @@ def compute_adaptive_poll_interval(
     - 2–24 hours during local business hours (08:00–18:00): 15 minutes (900s)
     - Overnight (18:00–08:00) or older than 24 hours: 60 minutes (3600s)
     """
-    current = now or datetime.now().astimezone()
+    if now is not None:
+        current = now
+    elif timezone_name:
+        from zoneinfo import ZoneInfo
+
+        try:
+            current = datetime.now(ZoneInfo(timezone_name))
+        except Exception:
+            current = datetime.now().astimezone()
+    else:
+        current = datetime.now().astimezone()
     ref = last_activity_at
     if ref.tzinfo is None and current.tzinfo is not None:
         ref = ref.replace(tzinfo=current.tzinfo)
@@ -252,8 +263,9 @@ class EmailChannelDriver(ChannelDriver):
                                 break
                             fresh_lines.append(line)
                         _, own_mobile = _load_profile_personal_contacts(self._settings.profile_path)
+                        region = self._settings.default_region
                         excluded = {
-                            normalize_au_phone(n)
+                            normalize_au_phone(n, default_region=region)
                             for n in (
                                 self._settings.twilio_phone_number,
                                 self._settings.notify_sms_to,
@@ -262,7 +274,10 @@ class EmailChannelDriver(ChannelDriver):
                             )
                             if n
                         }
-                        mined_nums = extract_au_phone_numbers("\n".join(fresh_lines)) - excluded
+                        mined_nums = (
+                            extract_au_phone_numbers("\n".join(fresh_lines), default_region=region)
+                            - excluded
+                        )
                         if mined_nums:
                             KnownCallersStore(self._settings.known_callers_file).record_numbers(
                                 session.brief.company_name, mined_nums
@@ -419,7 +434,10 @@ class EmailChannelDriver(ChannelDriver):
             interval = (
                 max(1.0, configured)
                 if configured < 60.0
-                else compute_adaptive_poll_interval(runtime.last_activity_at)
+                else compute_adaptive_poll_interval(
+                    runtime.last_activity_at,
+                    timezone_name=self._settings.gcal_timezone,
+                )
             )
             try:
                 await asyncio.wait_for(runtime.stop_event.wait(), timeout=interval)

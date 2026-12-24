@@ -276,6 +276,7 @@ class SessionScheduler:
                         brief.target,
                         safe_mode=self._settings.safe_mode,
                         allowed_numbers=self._settings.safe_mode_allowed_numbers,
+                        default_region=self._settings.default_region,
                     )
                 }
             )

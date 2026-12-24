@@ -122,6 +122,7 @@ class SmsChannelDriver(ChannelDriver):
             session.brief.target,
             safe_mode=self._settings.safe_mode,
             allowed_numbers=self._settings.safe_mode_allowed_numbers,
+            default_region=self._settings.default_region,
         )
         body = sanitize_written_text(
             session.brief.context_facts.get("initial_sms_body", "").strip()
@@ -156,6 +157,7 @@ class SmsChannelDriver(ChannelDriver):
             session.brief.target,
             safe_mode=self._settings.safe_mode,
             allowed_numbers=self._settings.safe_mode_allowed_numbers,
+            default_region=self._settings.default_region,
         )
         raw_instr = instruction.strip()
         if not raw_instr:

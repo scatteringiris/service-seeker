@@ -485,14 +485,19 @@ def create_sms_webhook_router(
 
     async def _handle_external_sms(raw_from: str, body: str) -> Response:
         """Triage an external SMS: wire replies to active SMS sessions, honour STOP, and notify owner."""
-        norm_from = normalize_phone_number(raw_from)
+        norm_from = normalize_phone_number(
+            raw_from, default_region=resolved_settings.default_region
+        )
         # Check if this sender matches an active outbound ChannelType.SMS session
         if norm_from:
             for sess in list(session_manager._sessions.values()):
                 if (
                     sess.brief.channel == ChannelType.SMS
                     and sess.status.state not in TERMINAL_STATES
-                    and normalize_phone_number(sess.brief.target) == norm_from
+                    and normalize_phone_number(
+                        sess.brief.target, default_region=resolved_settings.default_region
+                    )
+                    == norm_from
                 ):
                     if _STOP_OPTOUT_RE.match(body.strip()):
                         sms_drv = session_manager._drivers.get(ChannelType.SMS)
@@ -646,7 +651,10 @@ def create_sms_webhook_router(
                 except SessionNotFoundError:
                     matched_sid = ""
 
-        sender_key = normalize_phone_number(raw_from) or raw_from
+        sender_key = (
+            normalize_phone_number(raw_from, default_region=resolved_settings.default_region)
+            or raw_from
+        )
         # Always forward to owner so legitimate updates are never silently dropped:
         # urgent -> SMS (capped per sender/hr), non-urgent or capped -> Email.
         if notifier is not None:
@@ -889,9 +897,15 @@ def create_sms_webhook_router(
                     detail="Invalid Twilio account",
                 )
 
-        expected_to = normalize_phone_number(resolved_settings.twilio_phone_number)
+        expected_to = normalize_phone_number(
+            resolved_settings.twilio_phone_number,
+            default_region=resolved_settings.default_region,
+        )
         if expected_to:
-            actual_to = normalize_phone_number(form_params.get("To", ""))
+            actual_to = normalize_phone_number(
+                form_params.get("To", ""),
+                default_region=resolved_settings.default_region,
+            )
             if not actual_to or not secrets.compare_digest(actual_to, expected_to):
                 logger.warning("[InboundSMS] Rejected request with mismatched destination number")
                 raise HTTPException(
@@ -917,8 +931,12 @@ def create_sms_webhook_router(
         expected_raw = (resolved_settings.notify_sms_to or "").strip()
         if not expected_raw:
             _, expected_raw = _load_profile_personal_contacts(resolved_settings.profile_path)
-        expected_sender = normalize_phone_number(expected_raw)
-        actual_sender = normalize_phone_number(raw_from)
+        expected_sender = normalize_phone_number(
+            expected_raw, default_region=resolved_settings.default_region
+        )
+        actual_sender = normalize_phone_number(
+            raw_from, default_region=resolved_settings.default_region
+        )
         is_owner = bool(
             expected_sender
             and actual_sender

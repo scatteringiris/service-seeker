@@ -322,6 +322,7 @@ class SessionManager:
             allowed_numbers=self._settings.safe_mode_allowed_numbers,
             allowed_emails=self._settings.safe_mode_allowed_emails,
             allow_local_http=self._settings.webchat_allow_local_http,
+            default_region=self._settings.default_region,
         )
         driver = self._get_driver(brief.channel)
 

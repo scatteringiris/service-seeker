@@ -51,7 +51,8 @@ def normalize_e164(phone: str, *, default_region: str = "") -> str:
     if not isinstance(phone, str):
         raise SafetyError("Phone number must be a string.")
     cleaned = _strip_phone_formatting(phone)
-    if (
+    region = (default_region or "").strip().upper()
+    if (not region or region == "AU") and (
         _AU_DOMESTIC_13_RE.fullmatch(cleaned)
         or _AU_DOMESTIC_1300_RE.fullmatch(cleaned)
         or _AU_DOMESTIC_1800_RE.fullmatch(cleaned)
@@ -59,7 +60,6 @@ def normalize_e164(phone: str, *, default_region: str = "") -> str:
         return f"+61{cleaned}"
     if _E164_RE.fullmatch(cleaned):
         return cleaned
-    region = (default_region or "").strip().upper()
     if region and len(region) == 2:
         try:
             parsed = phonenumbers.parse(phone.strip(), region)
@@ -106,6 +106,7 @@ def format_sip_dial_string(
     dial_format: str = "auto",
     sip_registrar: str = "",
     sip_caller_id: str = "",
+    default_region: str = "",
 ) -> str:
     """Format a validated E.164 target for SIP INVITE according to `dial_format`.
 
@@ -116,13 +117,17 @@ def format_sip_dial_string(
     - ``auto``: selects ``au_domestic`` for ``.au`` / AussieBB registrars or AU caller IDs,
       otherwise ``e164``.
     """
-    normalized = validate_voice_target(e164)
+    normalized = validate_voice_target(e164, default_region=default_region)
     fmt = (dial_format or "auto").strip().lower()
     if fmt == "auto":
         reg_low = (sip_registrar or "").strip().lower()
         cid_clean = re.sub(r"[\s().-]+", "", (sip_caller_id or "").strip())
+        region = (default_region or "").strip().upper()
         is_au_trunk = (
-            reg_low.endswith(".au") or "aussiebb" in reg_low or cid_clean.startswith("+61")
+            reg_low.endswith(".au")
+            or "aussiebb" in reg_low
+            or cid_clean.startswith("+61")
+            or (region == "AU" and cid_clean.startswith(("02", "03", "04", "07", "08")))
         )
         fmt = "au_domestic" if is_au_trunk else "e164"
     if fmt == "au_domestic":
@@ -145,6 +150,7 @@ def validate_voice_target(
     *,
     safe_mode: bool = False,
     allowed_numbers: list[str] | None = None,
+    default_region: str = "",
 ) -> str:
     """Validate and normalize a voice target against emergency, premium, and safe-mode rules."""
     if not isinstance(phone, str) or not phone.strip():
@@ -153,7 +159,7 @@ def validate_voice_target(
     raw_cleaned = _strip_phone_formatting(phone)
     _check_not_emergency(raw_cleaned)
 
-    normalized = normalize_e164(raw_cleaned)
+    normalized = normalize_e164(phone.strip(), default_region=default_region)
     _check_not_emergency(normalized)
 
     if normalized.startswith(_PREMIUM_RATE_PREFIXES):
@@ -166,7 +172,9 @@ def validate_voice_target(
 
     if safe_mode:
         normalized_allowlist = {
-            normalize_e164(entry) for entry in (allowed_numbers or []) if entry.strip()
+            normalize_e164(entry, default_region=default_region)
+            for entry in (allowed_numbers or [])
+            if entry.strip()
         }
         if normalized not in normalized_allowlist:
             raise SafetyError(f"Target {normalized!r} is not in safe_mode_allowed_numbers.")
@@ -262,6 +270,7 @@ def validate_target(
     allowed_numbers: list[str] | None = None,
     allowed_emails: list[str] | None = None,
     allow_local_http: bool = False,
+    default_region: str = "",
 ) -> str:
     """Validate a CaseBrief target according to its channel type."""
     if brief.channel == ChannelType.VOICE:
@@ -269,6 +278,7 @@ def validate_target(
             brief.target,
             safe_mode=safe_mode,
             allowed_numbers=allowed_numbers,
+            default_region=default_region,
         )
     if brief.channel == ChannelType.EMAIL:
         return validate_email_target(
@@ -283,6 +293,7 @@ def validate_target(
             brief.target,
             safe_mode=safe_mode,
             allowed_numbers=allowed_numbers,
+            default_region=default_region,
         )
     if brief.channel == ChannelType.MESSAGING:
         if brief.target.strip().lower().startswith(("https://", "http://")):
@@ -291,6 +302,7 @@ def validate_target(
             brief.target,
             safe_mode=safe_mode,
             allowed_numbers=allowed_numbers,
+            default_region=default_region,
         )
     raise SafetyError(f"Unsupported channel type: {brief.channel!r}.")
 

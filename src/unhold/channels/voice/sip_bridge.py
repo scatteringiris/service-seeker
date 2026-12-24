@@ -730,6 +730,7 @@ class SipCallSession:
             dial_format=settings.sip_dial_format,
             sip_registrar=settings.sip_registrar,
             sip_caller_id=settings.sip_caller_id,
+            default_region=settings.default_region,
         )
         self._sip_call_id = f"{secrets.token_hex(12)}@unhold"
         self._from_tag = secrets.token_hex(6)

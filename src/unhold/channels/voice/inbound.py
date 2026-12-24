@@ -91,17 +91,10 @@ def sanitize_untrusted_text(
     return cleaned.strip()[:max_len]
 
 
-def _normalize_phone(number: str) -> str:
-    cleaned = re.sub(r"[\s().-]+", "", (number or "").strip())
-    if not cleaned:
-        return ""
-    if cleaned.startswith("00"):
-        cleaned = "+" + cleaned[2:]
-    elif cleaned.startswith("04") and len(cleaned) == 10 and cleaned.isdigit():
-        cleaned = "+61" + cleaned[1:]
-    elif cleaned.startswith("614") and len(cleaned) == 11 and cleaned.isdigit():
-        cleaned = "+" + cleaned
-    return cleaned
+def _normalize_phone(number: str, *, default_region: str = "") -> str:
+    from unhold.channels.sms_webhook import normalize_phone_number
+
+    return normalize_phone_number(number, default_region=default_region)
 
 
 def _resolve_owner_and_assistant_names(settings: Settings) -> tuple[str, str]:
@@ -1109,7 +1102,10 @@ async def run_inbound_voice_pipeline(
             send_as_sms = urgency == "urgent"
             if send_as_sms and urgent_sms_timestamps is not None:
                 now_mono = time.monotonic()
-                sender_key = _normalize_phone(session.brief.target) or "unknown"
+                sender_key = (
+                    _normalize_phone(session.brief.target, default_region=settings.default_region)
+                    or "unknown"
+                )
                 recent_urg = [
                     ts
                     for ts in urgent_sms_timestamps.get(sender_key, [])
@@ -1245,9 +1241,15 @@ def create_inbound_voice_router(
                     detail="Invalid Twilio account",
                 )
 
-        expected_to = _normalize_phone(resolved_settings.twilio_phone_number)
+        expected_to = _normalize_phone(
+            resolved_settings.twilio_phone_number,
+            default_region=resolved_settings.default_region,
+        )
         if expected_to:
-            actual_to = _normalize_phone(form_params.get("To", ""))
+            actual_to = _normalize_phone(
+                form_params.get("To", ""),
+                default_region=resolved_settings.default_region,
+            )
             if not actual_to or not secrets.compare_digest(actual_to, expected_to):
                 logger.warning("[InboundVoice] Rejected call with mismatched destination number")
                 raise HTTPException(
@@ -1257,7 +1259,7 @@ def create_inbound_voice_router(
 
         caller = str(form_params.get("From") or "Unknown").strip()
         call_sid = str(form_params.get("CallSid") or "").strip()
-        norm_caller = _normalize_phone(caller)
+        norm_caller = _normalize_phone(caller, default_region=resolved_settings.default_region)
 
         # Concurrency limit across live + pending inbound calls
         now_mono = time.monotonic()

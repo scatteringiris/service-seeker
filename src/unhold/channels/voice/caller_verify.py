@@ -304,6 +304,7 @@ def _collect_profile_numbers_for_org(settings: Settings, organisation: str) -> s
     accounts = profile.get("accounts") if isinstance(profile, dict) else None
     if not isinstance(accounts, dict):
         return set()
+    region = getattr(settings, "default_region", "") or ""
     nums: set[str] = set()
     for acct_key, acct_val in accounts.items():
         if not isinstance(acct_val, dict):
@@ -316,11 +317,11 @@ def _collect_profile_numbers_for_org(settings: Settings, organisation: str) -> s
                 if k == "aliases":
                     continue
                 if isinstance(v, str):
-                    nums.update(extract_au_phone_numbers(v))
+                    nums.update(extract_au_phone_numbers(v, default_region=region))
                 elif isinstance(v, list):
                     for item in v:
                         if isinstance(item, str):
-                            nums.update(extract_au_phone_numbers(item))
+                            nums.update(extract_au_phone_numbers(item, default_region=region))
     return nums
 
 
@@ -605,7 +606,8 @@ async def verify_caller_and_get_task_context(
     # Pick the BEST-matching organisation first, breaking ties by most recently updated
     scored_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     _, _, best_kind, best_obj, best_company, best_matched_name = scored_candidates[0]
-    norm_caller = normalize_au_phone(caller_number)
+    region = getattr(settings, "default_region", "") or ""
+    norm_caller = normalize_au_phone(caller_number, default_region=region)
     has_valid_cli = bool(
         norm_caller
         and (
@@ -634,9 +636,9 @@ async def verify_caller_and_get_task_context(
                 if not re.search(
                     r"(?:owner|customer|caller|personal|my_|home_|private)", k, re.IGNORECASE
                 ):
-                    known_nums |= extract_au_phone_numbers(str(v))
+                    known_nums |= extract_au_phone_numbers(str(v), default_region=region)
         elif best_kind == "session":
-            known_nums |= extract_au_phone_numbers(best_obj.brief.target)
+            known_nums |= extract_au_phone_numbers(best_obj.brief.target, default_region=region)
         # Never allow the owner's or assistant's own phone numbers to pass Tier-1 verification
         own_nums: set[str] = set()
         for raw_own in (
@@ -645,8 +647,8 @@ async def verify_caller_and_get_task_context(
             settings.sip_caller_id,
         ):
             if raw_own:
-                own_nums |= extract_au_phone_numbers(raw_own)
-                norm_own = normalize_au_phone(raw_own)
+                own_nums |= extract_au_phone_numbers(raw_own, default_region=region)
+                norm_own = normalize_au_phone(raw_own, default_region=region)
                 if norm_own:
                     own_nums.add(norm_own)
         prof = load_profile(settings.profile_path)
