@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email
 import imaplib
 import mimetypes
@@ -13,7 +14,7 @@ from email.header import decode_header
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid, parseaddr
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from loguru import logger
 
@@ -178,11 +179,25 @@ class GmailSmtpImapTransport:
         """Verify both SMTP and IMAP authentication succeed."""
         return await asyncio.to_thread(self._verify_sync)
 
+    @contextlib.contextmanager
+    def _open_smtp(self, *, timeout: float = 15) -> Any:
+        """Open an authenticated SMTP connection using SSL (port 465) or STARTTLS (port 587/other)."""
+        if int(self._smtp_port) == 465:
+            with smtplib.SMTP_SSL(self._smtp_host, self._smtp_port, timeout=timeout) as smtp:
+                smtp.login(self._username, self._app_password)
+                yield smtp
+        else:
+            with smtplib.SMTP(self._smtp_host, self._smtp_port, timeout=timeout) as smtp:
+                smtp.ehlo()
+                smtp.starttls()
+                smtp.ehlo()
+                smtp.login(self._username, self._app_password)
+                yield smtp
+
     def _verify_sync(self) -> dict[str, bool]:
         smtp_ok = False
         imap_ok = False
-        with smtplib.SMTP_SSL(self._smtp_host, self._smtp_port, timeout=15) as smtp:
-            smtp.login(self._username, self._app_password)
+        with self._open_smtp(timeout=15):
             smtp_ok = True
         with imaplib.IMAP4_SSL(self._imap_host, self._imap_port) as imap:
             imap.login(self._username, self._app_password)
@@ -276,8 +291,7 @@ class GmailSmtpImapTransport:
                 )
                 attached_names.append(file_path.name)
 
-        with smtplib.SMTP_SSL(self._smtp_host, self._smtp_port, timeout=20) as smtp:
-            smtp.login(self._username, self._app_password)
+        with self._open_smtp(timeout=20) as smtp:
             smtp.send_message(msg)
 
         logger.info(

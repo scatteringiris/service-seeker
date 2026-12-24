@@ -124,12 +124,22 @@ _KNOWN_SSO_DOMAINS: tuple[str, ...] = (
 
 
 def _registrable_domain(hostname: str) -> str:
-    """Return a conservative registrable domain (handles .com.au / .gov.au / .org.au / .co.uk)."""
+    """Return a conservative registrable domain (handles 2-level ccTLDs like .com.au / .co.uk / .co.jp)."""
     host = (hostname or "").strip().lower().rstrip(".")
     parts = [p for p in host.split(".") if p]
     if len(parts) <= 2:
         return host
-    if parts[-1] in ("au", "uk", "nz") and parts[-2] in ("com", "net", "org", "gov", "edu", "co"):
+    if len(parts[-1]) == 2 and parts[-2] in (
+        "com",
+        "net",
+        "org",
+        "gov",
+        "edu",
+        "co",
+        "ac",
+        "asn",
+        "id",
+    ):
         return ".".join(parts[-3:]) if len(parts) >= 3 else host
     return ".".join(parts[-2:])
 
@@ -1484,6 +1494,7 @@ class PortalChannelDriver(ChannelDriver):
                     "--window-size=1280,800",
                     "--window-position=0,0",
                 ]
+                browser_tz = self._settings.gcal_timezone or "UTC"
                 if resolved_profile_str:
                     Path(resolved_profile_str).mkdir(parents=True, exist_ok=True)
                     context = await pw.chromium.launch_persistent_context(
@@ -1492,6 +1503,7 @@ class PortalChannelDriver(ChannelDriver):
                         env=launch_env,
                         accept_downloads=True,
                         viewport={"width": 1280, "height": 800},
+                        timezone_id=browser_tz,
                         args=launch_args,
                     )
                     page = context.pages[0] if context.pages else await context.new_page()
@@ -1504,6 +1516,7 @@ class PortalChannelDriver(ChannelDriver):
                     context = await browser.new_context(
                         accept_downloads=True,
                         viewport={"width": 1280, "height": 800},
+                        timezone_id=browser_tz,
                     )
                     page = await context.new_page()
 

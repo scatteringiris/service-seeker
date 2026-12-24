@@ -219,13 +219,19 @@ async def test_voice_driver_routes_twilio_and_non_au_to_twilio() -> None:
         twilio_phone_number="+61280009999",
         unhold_remote_mcp_url="",
     )
+
+    async def _noop_pipeline(**_kwargs: Any) -> None:
+        return None
+
     driver = VoiceChannelDriver(
         settings=settings,
         twilio_client=twilio_mock,
+        sip_call_factory=_FakeLocalSipCall,
+        pipeline_runner=_noop_pipeline,
         voice_cooldown_secs=0.0,
     )
 
-    # 1. Non-AU number with carrier="auto" -> Twilio
+    # 1. Non-AU number with carrier="auto" -> uses configured local_sip globally!
     us_session = ManagedSession(
         CaseBrief(
             channel=ChannelType.VOICE,
@@ -237,10 +243,13 @@ async def test_voice_driver_routes_twilio_and_non_au_to_twilio() -> None:
         )
     )
     await driver.start_session(us_session)
-    assert us_session.driver_context["carrier"] == "twilio"
-    assert us_session.status.provider_sid == "CA_INTL_0001"
+    assert us_session.driver_context["carrier"] == "local_sip"
+    await driver.end_session(us_session, reason="Done")
     us_session.set_state(SessionState.RESOLVED, detail="Done")
-    await asyncio.sleep(0.02)
+    for _ in range(40):
+        if driver._active_outbound_session is None:
+            break
+        await asyncio.sleep(0.05)
 
     # 2. AU number with explicit carrier="twilio" -> Twilio
     au_twilio_session = ManagedSession(
@@ -255,7 +264,8 @@ async def test_voice_driver_routes_twilio_and_non_au_to_twilio() -> None:
     )
     await driver.start_session(au_twilio_session)
     assert au_twilio_session.driver_context["carrier"] == "twilio"
-    assert twilio_mock.calls.create.call_count == 2
+    assert au_twilio_session.status.provider_sid == "CA_INTL_0001"
+    assert twilio_mock.calls.create.call_count == 1
 
 
 @pytest.mark.asyncio

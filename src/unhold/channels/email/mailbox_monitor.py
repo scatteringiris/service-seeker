@@ -163,9 +163,8 @@ def is_verified_owner_email(
     if not authserv_ok:
         return (False, "missing_trusted_authserv")
     if not (
-        _SPF_PASS_RE.search(top_auth)
-        and _DKIM_PASS_RE.search(top_auth)
-        and _DMARC_PASS_RE.search(top_auth)
+        _DMARC_PASS_RE.search(top_auth)
+        and (_DKIM_PASS_RE.search(top_auth) or _SPF_PASS_RE.search(top_auth))
     ):
         return (False, "failed_spf_dkim_dmarc")
 
@@ -446,9 +445,17 @@ class MailboxMonitor:
                 await self._task
         self._task = None
 
+    def _local_now(self) -> datetime:
+        from zoneinfo import ZoneInfo
+
+        try:
+            return datetime.now(ZoneInfo(self._settings.gcal_timezone or "UTC"))
+        except Exception:
+            return datetime.now().astimezone()
+
     def compute_next_check_delay(self, *, now: datetime | None = None) -> float:
         """Compute seconds until next IMAP check (adaptive for active tasks, daily when idle)."""
-        current = now or datetime.now().astimezone()
+        current = now or self._local_now()
 
         # 1. Active email sessions get adaptive polling (5m / 15m / 60m)
         active_intervals: list[float] = []
@@ -772,7 +779,7 @@ class MailboxMonitor:
                 if uids_notified and digest_sent:
                     await transport.archive_messages(uids_notified, label="Unhold/Notified")
 
-            self._last_daily_sweep_date = datetime.now().astimezone().date().isoformat()
+            self._last_daily_sweep_date = self._local_now().date().isoformat()
             self._save_state()
             return summary
 

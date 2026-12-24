@@ -176,7 +176,7 @@ _SHORT_CLOSING_RE = re.compile(
 _CONTINUATION_GUARD_RE = re.compile(
     r"\b(?:need|confirm|check|verify|before you go|one more|also|actually|wait|"
     r"hold on|can i|could you|may i|would you|let me|date of birth|dob|"
-    r"address|email|number|account|reference|question|postcode)\b",
+    r"address|email|number|account|reference|question|postcode|zip(?:\s+code)?)\b",
     re.IGNORECASE,
 )
 
@@ -2298,6 +2298,7 @@ async def run_voice_pipeline(
                         try:
                             owner_text = await conference_bridge.transcribe_owner_audio(
                                 openai_client=oai_client,
+                                model=settings.openai_stt_model or "gpt-4o-mini-transcribe",
                             )
                         finally:
                             await oai_client.close()

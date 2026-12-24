@@ -65,9 +65,11 @@ def format_spoken_digits(text: str) -> str:
     if compact.startswith("+") and compact[1:].isdigit():
         digits = compact[1:]
         if len(digits) == 11 and digits.startswith("1"):
-            country = _DIGIT_WORDS[digits[0]]
-            rest = _group_digits_as_words(digits[1:], group_size=2)
-            return f"plus {country}, {rest}"
+            # Standard NANP 3-3-4 grouping (e.g. +14155550199 -> "four one five, five five five, zero one nine nine")
+            area = " ".join(_DIGIT_WORDS[d] for d in digits[1:4])
+            prefix = " ".join(_DIGIT_WORDS[d] for d in digits[4:7])
+            line = " ".join(_DIGIT_WORDS[d] for d in digits[7:11])
+            return f"{area}, {prefix}, {line}"
         grouped = _group_digits_as_words(digits, group_size=2)
         return f"plus {grouped}"
 

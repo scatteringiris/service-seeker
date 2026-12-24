@@ -64,7 +64,7 @@ _HTTPS_URL_RE = re.compile(r"https://[^\s<>\"'()\[\]{}]+", re.IGNORECASE)
 # Lightweight DOM metadata check — NEVER reads `.value` of any input!
 _DETECT_PAYMENT_INPUTS_JS = """() => {
   const ccAuto = new Set(['cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year']);
-  const ccAttrRe = /(?:card[-_\\s]?num|credit[-_\\s]?card|debit[-_\\s]?card|cvv|cvc|security[-_\\s]?code|card[-_\\s]?exp|expiry[-_\\s]?date|bsb)/i;
+  const ccAttrRe = /(?:card[-_\\s]?num|credit[-_\\s]?card|debit[-_\\s]?card|cvv|cvc|security[-_\\s]?code|card[-_\\s]?exp|expiry[-_\\s]?date|bsb|iban|sort[-_\\s]?code|routing[-_\\s]?num)/i;
   const inputs = document.querySelectorAll('input, select');
   for (const el of inputs) {
     const style = window.getComputedStyle(el);

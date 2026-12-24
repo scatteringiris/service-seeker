@@ -5,6 +5,8 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
+import phonenumbers
+
 from unhold.core.models import CaseBrief, ChannelType
 
 _E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
@@ -15,8 +17,8 @@ _AU_DOMESTIC_1800_RE = re.compile(r"^1800\d{6}$")
 _AU_E164_INN_RE = re.compile(r"^\+61(?:13(?!00)\d{4}|1300\d{6}|1800\d{6})$")
 _AU_E164_GEO_OR_MOBILE_RE = re.compile(r"^\+61[23478]\d{8}$")
 
-EMERGENCY_SHORTCODES: frozenset[str] = frozenset({"000", "911", "112", "999", "106"})
-_EMERGENCY_PREFIXED_RE = re.compile(r"^\+\d{1,3}(?:000|911|112|999|106)$")
+EMERGENCY_SHORTCODES: frozenset[str] = frozenset({"000", "911", "112", "999", "106", "111"})
+_EMERGENCY_PREFIXED_RE = re.compile(r"^\+\d{1,3}(?:000|911|112|999|106|111)$")
 _EMERGENCY_E164_PREFIXES: tuple[str, ...] = (
     "+1911",
     "+61000",
@@ -24,6 +26,7 @@ _EMERGENCY_E164_PREFIXES: tuple[str, ...] = (
     "+61112",
     "+44999",
     "+44112",
+    "+64111",
 )
 
 _PREMIUM_RATE_PREFIXES: tuple[str, ...] = (
@@ -43,8 +46,8 @@ def _strip_phone_formatting(phone: str) -> str:
     return _STRIP_PHONE_CHARS_RE.sub("", phone.strip())
 
 
-def normalize_e164(phone: str) -> str:
-    """Strip common formatting characters and validate E.164 (or domestic AU 13/1300/1800)."""
+def normalize_e164(phone: str, *, default_region: str = "") -> str:
+    """Strip common formatting characters and validate E.164 (or domestic numbers with default_region)."""
     if not isinstance(phone, str):
         raise SafetyError("Phone number must be a string.")
     cleaned = _strip_phone_formatting(phone)
@@ -54,11 +57,21 @@ def normalize_e164(phone: str) -> str:
         or _AU_DOMESTIC_1800_RE.fullmatch(cleaned)
     ):
         return f"+61{cleaned}"
-    if not _E164_RE.fullmatch(cleaned):
-        raise SafetyError(
-            f"Invalid E.164 phone number: {phone!r}. Expected format like '+61280001234' or '1300123456'."
-        )
-    return cleaned
+    if _E164_RE.fullmatch(cleaned):
+        return cleaned
+    region = (default_region or "").strip().upper()
+    if region and len(region) == 2:
+        try:
+            parsed = phonenumbers.parse(phone.strip(), region)
+            if phonenumbers.is_possible_number(parsed):
+                formatted = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+                if _E164_RE.fullmatch(formatted):
+                    return formatted
+        except phonenumbers.NumberParseException:
+            pass
+    raise SafetyError(
+        f"Invalid E.164 phone number: {phone!r}. Expected format like '+14155550199' or '+61280001234'."
+    )
 
 
 def is_australian_inn_number(e164: str) -> bool:
@@ -109,9 +122,7 @@ def format_sip_dial_string(
         reg_low = (sip_registrar or "").strip().lower()
         cid_clean = re.sub(r"[\s().-]+", "", (sip_caller_id or "").strip())
         is_au_trunk = (
-            reg_low.endswith(".au")
-            or "aussiebb" in reg_low
-            or cid_clean.startswith(("+61", "02", "03", "04", "07", "08"))
+            reg_low.endswith(".au") or "aussiebb" in reg_low or cid_clean.startswith("+61")
         )
         fmt = "au_domestic" if is_au_trunk else "e164"
     if fmt == "au_domestic":

@@ -401,15 +401,17 @@ class WebchatChannelDriver(ChannelDriver):
                     launch_kwargs["env"] = resolve_display_env(runtime.display)
 
             playwright = await async_playwright().start()
+            browser_tz = self._settings.gcal_timezone or "UTC"
             if self._settings.webchat_user_data_dir:
                 context = await playwright.chromium.launch_persistent_context(
                     user_data_dir=acquired_user_data_dir,
+                    timezone_id=browser_tz,
                     **launch_kwargs,
                 )
                 page = context.pages[0] if context.pages else await context.new_page()
             else:
                 browser = await playwright.chromium.launch(**launch_kwargs)
-                context = await browser.new_context()
+                context = await browser.new_context(timezone_id=browser_tz)
                 page = await context.new_page()
 
             async def _on_dom_event(payload: dict[str, Any]) -> None:

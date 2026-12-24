@@ -497,3 +497,84 @@ async def test_start_service_session_auto_creates_reuses_and_honours_one_shot(
     )
     assert r3["case_id"] == ""
     assert len(case_store.list_cases()) == 1
+
+
+def test_global_portability_sip_cctld_pii_dmarc_and_nanp() -> None:
+    """Verify non-AU SIP auto-dial, ccTLD SSO isolation, international PII scrubbing, DMARC, and NANP."""
+    from unhold.channels.portal.driver import _registrable_domain
+    from unhold.channels.voice.caller_verify import _scrub_pii_from_text
+    from unhold.channels.voice.prompts import format_spoken_digits
+    from unhold.core.safety import (
+        SafetyError,
+        format_sip_dial_string,
+        normalize_e164,
+        validate_voice_target,
+    )
+
+    # 1. UK 020 / 07 caller IDs must NOT be misclassified as AU (no 0011 prefix!)
+    assert (
+        format_sip_dial_string(
+            "+442079460123",
+            dial_format="auto",
+            sip_registrar="sip.voipfone.net",
+            sip_caller_id="02079460123",
+        )
+        == "+442079460123"
+    )
+    assert (
+        format_sip_dial_string(
+            "+61280001234",
+            dial_format="auto",
+            sip_registrar="sip.aussiebb.com.au",
+            sip_caller_id="+61280001111",
+        )
+        == "0280001234"
+    )
+
+    # 2. International domestic normalization with default_region + NZ 111 emergency block
+    assert normalize_e164("(415) 555-0199", default_region="US") == "+14155550199"
+    assert normalize_e164("020 7946 0123", default_region="GB") == "+442079460123"
+    with pytest.raises(SafetyError):
+        validate_voice_target("111")
+
+    # 3. 2-level ccTLD registrable domain isolation outside AU/UK/NZ
+    assert _registrable_domain("bank.co.jp") == "bank.co.jp"
+    assert _registrable_domain("evil.co.jp") == "evil.co.jp"
+    assert _registrable_domain("login.bank.com.br") == "bank.com.br"
+    assert _registrable_domain("portal.uni.ac.uk") == "uni.ac.uk"
+
+    # 4. International PII phone scrubbing
+    scrubbed = _scrub_pii_from_text(
+        "Call US (415) 555-0199 or UK +44 20 7946 0123 or AU 0412 345 678"
+    )
+    assert "415" not in scrubbed
+    assert "7946" not in scrubbed
+    assert "0412" not in scrubbed
+
+    # 5. RFC-compliant DMARC pass via DKIM when SPF softfails (iCloud+ / Cloudflare forwarding)
+    dmarc_dkim_only = InboundEmail(
+        uid="9",
+        message_id="<m9@icloud.example>",
+        in_reply_to="",
+        references="",
+        from_addr="owner@custom.example",
+        to_addr="asst@fastmail.example",
+        cc_addr="",
+        subject="Fwd: Invoice",
+        body_text="Please pay",
+        auth_results=(
+            "mx.fastmail.com; spf=softfail; dkim=pass; dmarc=pass header.from=custom.example"
+        ),
+    )
+    ok, _reason = is_verified_owner_email(
+        dmarc_dkim_only, "owner@custom.example", imap_host="imap.fastmail.com"
+    )
+    assert ok is True
+
+    # 6. NANP 3-3-4 spoken digits + default_region auto-inference from timezone
+    assert (
+        format_spoken_digits("+14155550199") == "four one five, five five five, zero one nine nine"
+    )
+    assert Settings(gcal_timezone="America/New_York").default_region == "US"
+    assert Settings(gcal_timezone="Australia/Sydney").default_region == "AU"
+    assert Settings(gcal_timezone="Europe/London").default_region == "GB"

@@ -109,6 +109,7 @@ class Settings(BaseSettings):
     gcal_calendar_id: str = "primary"
     gcal_freebusy_calendar_ids: list[str] = Field(default_factory=list)
     gcal_timezone: str = ""
+    default_region: str = ""
 
     icloud_caldav_username: str = ""
     icloud_caldav_app_password: str = ""
@@ -140,7 +141,7 @@ class Settings(BaseSettings):
                             ident = data.get("identity") or {}
                             if isinstance(ident, dict):
                                 ptz = str(ident.get("timezone") or "").strip()
-                                if ptz and "/" in ptz:
+                                if ptz and "/" in ptz and not ptz.startswith("<"):
                                     resolved_tz = ptz
                 except Exception:
                     pass
@@ -166,7 +167,53 @@ class Settings(BaseSettings):
                 except OSError:
                     pass
             self.gcal_timezone = resolved_tz or "UTC"
+
+        if not (self.default_region or "").strip():
+            self.default_region = _infer_region_from_timezone(self.gcal_timezone)
+        else:
+            self.default_region = self.default_region.strip().upper()
         return self
+
+
+_TZ_PREFIX_TO_REGION: tuple[tuple[str, str], ...] = (
+    ("Australia/", "AU"),
+    ("Pacific/Auckland", "NZ"),
+    ("Pacific/Chatham", "NZ"),
+    ("Europe/London", "GB"),
+    ("Europe/Belfast", "GB"),
+    ("Europe/Dublin", "IE"),
+    ("Europe/Berlin", "DE"),
+    ("Europe/Paris", "FR"),
+    ("Europe/Amsterdam", "NL"),
+    ("Europe/Madrid", "ES"),
+    ("Europe/Rome", "IT"),
+    ("Europe/Zurich", "CH"),
+    ("Asia/Tokyo", "JP"),
+    ("Asia/Singapore", "SG"),
+    ("Asia/Kolkata", "IN"),
+    ("Asia/Calcutta", "IN"),
+    ("Africa/Johannesburg", "ZA"),
+    ("America/Sao_Paulo", "BR"),
+    ("America/Toronto", "CA"),
+    ("America/Vancouver", "CA"),
+    ("America/Edmonton", "CA"),
+    ("America/Winnipeg", "CA"),
+    ("America/Halifax", "CA"),
+    ("America/Montreal", "CA"),
+    ("America/St_Johns", "CA"),
+    ("Canada/", "CA"),
+    ("America/", "US"),
+    ("US/", "US"),
+    ("Pacific/Honolulu", "US"),
+)
+
+
+def _infer_region_from_timezone(tz_name: str) -> str:
+    tz = (tz_name or "").strip()
+    for prefix, region in _TZ_PREFIX_TO_REGION:
+        if tz.startswith(prefix):
+            return region
+    return ""
 
 
 def get_settings() -> Settings:

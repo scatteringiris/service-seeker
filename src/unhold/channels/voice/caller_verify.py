@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import phonenumbers
 from loguru import logger
 from openai import AsyncOpenAI
 
@@ -56,8 +57,11 @@ _AU_PHONE_EXTRACT_RE = re.compile(
 _INTL_E164_EXTRACT_RE = re.compile(r"(?<!\d)\+[1-9](?:[\s.-]?\d){7,14}(?!\d)")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _SENSITIVE_FACT_KEY_RE = re.compile(
-    r"(?:dob|birth|address|street|suburb|postcode|zip|email|mobile|phone|password|pin|passcode|card|cvv|bsb|bank|tfn|ssn|medicare|license|licence|passport)",
+    r"(?:dob|birth|address|street|suburb|postcode|zip|email|mobile|phone|password|pin|passcode|card|cvv|bsb|bank|iban|sort[-_]?code|routing[-_]?num|tfn|ssn|nino|nhs|\bsin\b|medicare|license|licence|passport)",
     re.IGNORECASE,
+)
+_NANP_OR_UK_PHONE_SCRUB_RE = re.compile(
+    r"(?<!\d)(?:\(\d{3}\)\s*\d{3}[\s.-]\d{4}|\d{3}[\s.-]\d{3}[\s.-]\d{4}|0\d{2,4}[\s.-]\d{3,4}[\s.-]\d{3,4})(?!\d)"
 )
 _SAFE_REF_KEY_RE = re.compile(
     r"(?:claim|ticket|case|ref|reference|booking|job|order|invoice|quote|policy|rego|registration|vehicle)",
@@ -73,9 +77,20 @@ _ORG_NOISE_WORDS: frozenset[str] = frozenset(
         "ltd",
         "limited",
         "inc",
+        "llc",
+        "plc",
+        "corp",
+        "corporation",
+        "gmbh",
         "australia",
         "australian",
         "au",
+        "usa",
+        "uk",
+        "nz",
+        "ca",
+        "international",
+        "global",
         "group",
         "holdings",
         "the",
@@ -92,16 +107,26 @@ _ORG_NOISE_WORDS: frozenset[str] = frozenset(
 )
 
 
-def normalize_au_phone(number: str) -> str:
-    """Normalize an Australian phone number to canonical E.164 (`+61...`) or compact digits."""
-    cleaned = re.sub(r"[\s().-]+", "", (number or "").strip())
+def normalize_au_phone(number: str, *, default_region: str = "") -> str:
+    """Normalize a phone number to canonical E.164 (honoring `default_region` when non-AU)."""
+    raw = (number or "").strip()
+    cleaned = re.sub(r"[\s().-]+", "", raw)
     if not cleaned:
         return ""
     if cleaned.startswith("00"):
         cleaned = "+" + cleaned[2:]
     if cleaned.startswith("+610") and len(cleaned) == 13 and cleaned[4:].isdigit():
         return "+61" + cleaned[4:]
-    if cleaned.startswith("+61") and len(cleaned) == 12 and cleaned[3:].isdigit():
+    if cleaned.startswith("+") and 8 <= len(cleaned) <= 16 and cleaned[1:].isdigit():
+        return cleaned
+    region = (default_region or "").strip().upper()
+    if region and region != "AU":
+        try:
+            parsed = phonenumbers.parse(raw, region)
+            if phonenumbers.is_possible_number(parsed):
+                return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        except phonenumbers.NumberParseException:
+            pass
         return cleaned
     if cleaned.startswith("61") and len(cleaned) == 11 and cleaned[2:].isdigit():
         return "+" + cleaned
@@ -115,29 +140,47 @@ def normalize_au_phone(number: str) -> str:
 
 
 def format_au_display(number: str) -> str:
-    """Format an E.164 AU number into standard local display form for web search queries."""
+    """Format an E.164 number into standard local display form for web search queries."""
     norm = normalize_au_phone(number)
     if norm.startswith("+61") and len(norm) == 12 and norm[3:].isdigit():
         local = "0" + norm[3:]
         if local.startswith("04"):
             return f"{local[:4]} {local[4:7]} {local[7:]}"
         return f"({local[:2]}) {local[2:6]} {local[6:]}"
+    if norm.startswith("+"):
+        try:
+            parsed = phonenumbers.parse(norm, None)
+            return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+        except phonenumbers.NumberParseException:
+            pass
     return norm
 
 
-def extract_au_phone_numbers(text: str) -> set[str]:
-    """Extract normalized AU and international E.164 phone numbers from free-form text."""
+def extract_au_phone_numbers(text: str, *, default_region: str = "") -> set[str]:
+    """Extract normalized local and international E.164 phone numbers from free-form text."""
     if not text:
         return set()
     found: set[str] = set()
-    for match in _AU_PHONE_EXTRACT_RE.finditer(text):
-        norm = normalize_au_phone(match.group(0))
-        if norm:
-            found.add(norm)
+    region = (default_region or "").strip().upper()
+    if not region or region == "AU":
+        for match in _AU_PHONE_EXTRACT_RE.finditer(text):
+            norm = normalize_au_phone(match.group(0), default_region=region)
+            if norm:
+                found.add(norm)
     for match in _INTL_E164_EXTRACT_RE.finditer(text):
-        norm = normalize_au_phone(match.group(0))
+        norm = normalize_au_phone(match.group(0), default_region=region)
         if norm and norm.startswith("+") and 8 <= len(norm) <= 16 and norm[1:].isdigit():
             found.add(norm)
+    if region and len(region) == 2:
+        try:
+            for pm in phonenumbers.PhoneNumberMatcher(text, region):
+                formatted = phonenumbers.format_number(
+                    pm.number, phonenumbers.PhoneNumberFormat.E164
+                )
+                if formatted:
+                    found.add(formatted)
+        except Exception:
+            pass
     return found
 
 
@@ -359,9 +402,11 @@ def _reference_matches_session(reference_number: str, session: ManagedSession) -
 
 
 def _scrub_pii_from_text(text: str, *, max_len: int = 360) -> str:
-    """Scrub emails and AU phone numbers from goal/summary before returning to inbound caller."""
+    """Scrub emails and local/international phone numbers before returning to an inbound caller."""
     cleaned = _EMAIL_RE.sub("[email]", text or "")
+    cleaned = _INTL_E164_EXTRACT_RE.sub("[phone]", cleaned)
     cleaned = _AU_PHONE_EXTRACT_RE.sub("[phone]", cleaned)
+    cleaned = _NANP_OR_UK_PHONE_SCRUB_RE.sub("[phone]", cleaned)
     return cleaned.strip()[:max_len]
 
 
@@ -392,20 +437,29 @@ async def default_web_verify_caller(
     settings: Settings,
     timeout: float = 8.0,
 ) -> tuple[bool, str]:
-    """Tier 2 live web lookup via OpenAI Responses web search to verify an AU Caller ID."""
+    """Tier 2 live web lookup via OpenAI Responses web search to verify a Caller ID."""
     if not settings.openai_api_key:
         return False, "no_api_key"
-    norm = normalize_au_phone(caller_number)
+    region = getattr(settings, "default_region", "") or ""
+    norm = normalize_au_phone(caller_number, default_region=region)
     if not norm or norm.lower() in ("unknown", "anonymous", "private"):
         return False, "no_caller_id"
 
     display_num = format_au_display(norm)
+    num_region = region
+    if norm.startswith("+"):
+        try:
+            parsed = phonenumbers.parse(norm, None)
+            detected = phonenumbers.region_code_for_number(parsed)
+            if detected:
+                num_region = detected
+        except phonenumbers.NumberParseException:
+            pass
+    region_clause = f" (country/region code: {num_region})" if num_region else ""
     prompt = (
-        f"Verify whether the Australian phone number {display_num} ({norm}) is legitimately "
-        f"published or known as an official inbound/outbound phone number for '{organisation}' "
-        f"in Australia.\n"
-        "Search official websites, business listings, and reputable Australian reverse-lookup "
-        "records.\n"
+        f"Verify whether the phone number {display_num} ({norm}){region_clause} is legitimately "
+        f"published or known as an official inbound/outbound phone number for '{organisation}'.\n"
+        "Search official websites, business listings, and reputable reverse-lookup records.\n"
         "Reply ONLY with strict JSON: "
         '{"verified": true|false, "confidence": "high"|"medium"|"low", "reason": "short 1-sentence reason"}\n'
         "Set verified=true ONLY if there is concrete evidence linking this exact phone number "
@@ -597,11 +651,18 @@ async def verify_caller_and_get_task_context(
                     own_nums.add(norm_own)
         prof = load_profile(settings.profile_path)
         ident = prof.get("identity") if isinstance(prof, dict) else None
-        if isinstance(ident, dict) and ident.get("phone"):
-            own_nums |= extract_au_phone_numbers(str(ident["phone"]))
-            norm_prof = normalize_au_phone(str(ident["phone"]))
-            if norm_prof:
-                own_nums.add(norm_prof)
+        if isinstance(ident, dict):
+            for phone_key in ("phone", "mobile_phone", "landline_phone"):
+                raw_prof_phone = ident.get(phone_key)
+                if raw_prof_phone:
+                    own_nums |= extract_au_phone_numbers(
+                        str(raw_prof_phone), default_region=getattr(settings, "default_region", "")
+                    )
+                    norm_prof = normalize_au_phone(
+                        str(raw_prof_phone), default_region=getattr(settings, "default_region", "")
+                    )
+                    if norm_prof:
+                        own_nums.add(norm_prof)
         known_nums -= own_nums
         if norm_caller in known_nums:
             return CallerVerificationResult(

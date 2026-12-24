@@ -355,7 +355,7 @@ uv run python scripts/setup_gcal_oauth.py --client-secret-file /path/to/client_s
 ```
 
 #### Optional: Read-Only Apple iCloud CalDAV Visibility
-To let Unhold see your personal/family Apple Calendar events when checking availability (strictly read-only — Unhold still writes only to Google Calendar, and notes that external work diaries are not included):
+To let Unhold see your personal/family Apple Calendar events when checking availability (strictly read-only — Unhold still writes only to Google Calendar):
 
 1. Go to [account.apple.com](https://account.apple.com/) → **Sign-In and Security → App-Specific Passwords** → generate a password for `Unhold`.
 2. Add to `.env`:
@@ -378,7 +378,7 @@ async def main():
         "Configured:", cal.is_configured,
         "| Explicit:", len(avail.get("explicit_windows", [])),
         "| FreeBusy:", len(avail.get("freebusy_windows", [])),
-        "| Caveat:", avail.get("availability_caveat", ""),
+        "| Personal:", avail.get("personal_calendars_checked", []),
     )
 asyncio.run(main())
 '

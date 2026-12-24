@@ -30,7 +30,6 @@ from unhold.channels.voice.sip_bridge import (
 )
 from unhold.config import Settings, get_settings
 from unhold.core.models import TERMINAL_STATES, ChannelType, SessionState
-from unhold.core.safety import is_australian_inn_number
 from unhold.core.session_manager import ManagedSession
 
 _VALID_DTMF_CHARS = frozenset("0123456789*#wW")
@@ -372,9 +371,8 @@ class VoiceChannelDriver(ChannelDriver):
         target = session.brief.target
 
         hub_connected = self._sip_bridge_hub is not None and self._sip_bridge_hub.is_connected
-        use_sip_bridge_hub = hub_connected and (
-            carrier == "sip_bridge" or (carrier == "auto" and is_australian_inn_number(target))
-        )
+        resolved_carrier = self._resolve_carrier(session)
+        use_sip_bridge_hub = hub_connected and resolved_carrier == "sip_bridge"
 
         if use_sip_bridge_hub and self._sip_bridge_hub is not None:
             call_sid = f"SIP_{uuid.uuid4().hex[:16]}"
@@ -397,9 +395,7 @@ class VoiceChannelDriver(ChannelDriver):
             )
             return
 
-        use_local_sip = self.has_local_sip and (
-            carrier == "sip_bridge" or (carrier == "auto" and target.startswith("+61"))
-        )
+        use_local_sip = self.has_local_sip and resolved_carrier == "local_sip"
 
         if use_local_sip:
             call_sid = f"SIP_{uuid.uuid4().hex[:16]}"

@@ -391,7 +391,7 @@ class ICloudCalDAVClient:
         """Fetch read-only expanded events across configured iCloud calendars."""
         if not self.is_configured:
             return [], []
-        tz = ZoneInfo(self._settings.gcal_timezone or "Australia/Sydney")
+        tz = ZoneInfo(self._settings.gcal_timezone or "UTC")
         now = datetime.now(UTC)
         end = now + timedelta(days=max(1, min(int(days_ahead), 60)))
         start_s = now.strftime("%Y%m%dT%H%M%SZ")
@@ -639,7 +639,7 @@ class GoogleCalendarClient:
             resp.raise_for_status()
             raw_items = resp.json().get("items") or []
 
-        tz = ZoneInfo(self._settings.gcal_timezone or "Australia/Sydney")
+        tz = ZoneInfo(self._settings.gcal_timezone or "UTC")
         events: list[dict[str, Any]] = []
         for item in raw_items:
             if item.get("status") == "cancelled":
@@ -690,7 +690,7 @@ class GoogleCalendarClient:
         business_end_hour: int = 17,
     ) -> dict[str, Any]:
         """Return explicit `Available:` blocks on Imogen's calendar plus Free/Busy open windows."""
-        tz = ZoneInfo(self._settings.gcal_timezone or "Australia/Sydney")
+        tz = ZoneInfo(self._settings.gcal_timezone or "UTC")
         events = await self.list_events(
             days_ahead=days_ahead, max_results=100, include_icloud=False
         )
@@ -876,7 +876,7 @@ class GoogleCalendarClient:
         calendar_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a booked appointment event on the assistant's Google Calendar."""
-        tz_name = self._settings.gcal_timezone or "Australia/Sydney"
+        tz_name = self._settings.gcal_timezone or "UTC"
         tz = ZoneInfo(tz_name)
         st = _parse_iso_dt(start_iso, tz)
         en = _parse_iso_dt(end_iso, tz)

@@ -732,7 +732,9 @@ async def run_inbound_voice_pipeline(
             instructions=system_prompt,
             audio=AudioConfiguration(
                 input=AudioInput(
-                    transcription=InputAudioTranscription(model="gpt-4o-mini-transcribe"),
+                    transcription=InputAudioTranscription(
+                        model=settings.openai_stt_model or "gpt-4o-mini-transcribe"
+                    ),
                     turn_detection=SemanticTurnDetection(eagerness="auto"),
                 ),
                 output=AudioOutput(voice=rt_voice),

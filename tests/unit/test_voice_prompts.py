@@ -20,7 +20,7 @@ class TestFormatSpokenDigits:
 
     def test_international_us_number_uses_plus_prefix(self) -> None:
         result = format_spoken_digits("+14155550199")
-        assert result == "plus one, four one, five five, five five, zero one, nine nine"
+        assert result == "four one five, five five five, zero one nine nine"
 
     def test_other_international_number_uses_plus_prefix(self) -> None:
         result = format_spoken_digits("+442079460958")

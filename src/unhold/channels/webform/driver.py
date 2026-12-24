@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -60,7 +61,8 @@ _PAYMENT_OR_BINDING_RE = re.compile(
 _SENSITIVE_FIELD_RE = re.compile(
     r"\b(?:password|passwd|passcode|otp|one[- ]?time[- ]?code|verification\s*code|"
     r"2fa|mfa|totp|pin|credit\s*card|card\s*number|cardholder|cvv|cvc|security\s*code|"
-    r"expir(?:y|ation)|bsb|bank\s*account|tfn|tax\s*file|ssn|medicare|passport)\b",
+    r"expir(?:y|ation)|bsb|iban|sort\s*code|routing\s*number|bank\s*account|"
+    r"tfn|tax\s*file|ssn|nino|nhs|sin|medicare|passport)\b",
     re.IGNORECASE,
 )
 
@@ -256,21 +258,27 @@ class WebformChannelDriver(ChannelDriver):
         launch_env: dict[str, str] | None = None
         launch_headless = self._settings.webchat_headless
         if self._settings.webchat_handoff_enabled:
-            try:
-                xvfb = XvfbDisplay()
-                runtime.display = await xvfb.start()
-                launch_env = {**os.environ, "DISPLAY": runtime.display}
+            if sys.platform == "darwin":
                 launch_headless = False
-            except Exception as exc:
-                logger.debug(f"[Webform] Xvfb unavailable, falling back to headless: {exc}")
-                xvfb = None
-                runtime.display = ""
-                launch_headless = True
+            else:
+                try:
+                    xvfb = XvfbDisplay()
+                    runtime.display = await xvfb.start()
+                    launch_env = {**os.environ, "DISPLAY": runtime.display}
+                    launch_headless = False
+                except Exception as exc:
+                    logger.debug(f"[Webform] Xvfb unavailable, falling back to headless: {exc}")
+                    xvfb = None
+                    runtime.display = ""
+                    launch_headless = True
 
         try:
             async with async_playwright() as p:
                 browser = await p.chromium.launch(headless=launch_headless, env=launch_env)
-                context = await browser.new_context(viewport={"width": 1280, "height": 900})
+                context = await browser.new_context(
+                    viewport={"width": 1280, "height": 900},
+                    timezone_id=self._settings.gcal_timezone or "UTC",
+                )
                 await install_context_ssrf_guard(
                     context,
                     allow_local_http=self._settings.webchat_allow_local_http,

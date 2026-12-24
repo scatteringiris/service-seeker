@@ -19,8 +19,8 @@ identity:
   street_address: "<Street Address>"
   suburb: "<Suburb / City>"
   state: "<State>"
-  postcode: "<Postcode>"
-  timezone: "Australia/Sydney"
+  postcode: "<Postcode / ZIP>"
+  timezone: "<IANA Timezone e.g. America/New_York or Australia/Sydney>"
   preferred_appointment_windows: "<e.g., Weekdays after 9am>"
 
 guardrails:

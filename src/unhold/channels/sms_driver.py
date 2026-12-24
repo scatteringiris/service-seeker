@@ -69,7 +69,14 @@ class SmsChannelDriver(ChannelDriver):
         assistant = raw_assistant.split()[0] if raw_assistant else "Assistant"
         caller = brief.caller_name or "my client"
         avail = brief.context_facts.get("availability", "").strip()
-        suburb = brief.context_facts.get("suburb", "").strip()
+        suburb = (
+            brief.context_facts.get("suburb")
+            or brief.context_facts.get("city")
+            or brief.context_facts.get("town")
+            or brief.context_facts.get("postcode")
+            or brief.context_facts.get("zip")
+            or ""
+        ).strip()
         has_prior_contact = (
             str(brief.context_facts.get("has_prior_outbound_contact", "")).strip().lower() == "true"
         )

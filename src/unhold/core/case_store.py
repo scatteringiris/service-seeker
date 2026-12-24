@@ -28,7 +28,8 @@ from unhold.core.models import utc_now
 
 _SENSITIVE_REF_KEY_RE = re.compile(
     r"(?:\b(?:dob|birth|address|street|suburb|postcode|zip|email|mobile|phone|"
-    r"password|passwd|pin|passcode|card|cvv|bsb|bank|tfn|ssn|medicare|license|licence|"
+    r"password|passwd|pin|passcode|card|cvv|bsb|iban|sort_code|routing_number|bank|"
+    r"tfn|ssn|nino|nhs|sin|medicare|license|licence|"
     r"passport|account_number|account_no|acct)\b)",
     re.IGNORECASE,
 )

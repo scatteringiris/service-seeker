@@ -233,14 +233,28 @@ class _PendingSmsPlan:
     created_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
 
 
-def normalize_phone_number(number: str) -> str:
-    """Normalize a phone number for comparison (handles AU 04xx <-> +614xx)."""
-    cleaned = re.sub(r"[\s().-]+", "", (number or "").strip())
+def normalize_phone_number(number: str, *, default_region: str = "") -> str:
+    """Normalize a phone number for comparison (handles AU 04xx and international via phonenumbers)."""
+    raw = (number or "").strip()
+    cleaned = re.sub(r"[\s().-]+", "", raw)
     if not cleaned:
         return ""
     if cleaned.startswith("00"):
         cleaned = "+" + cleaned[2:]
-    elif cleaned.startswith("04") and len(cleaned) == 10 and cleaned.isdigit():
+    if cleaned.startswith("+") and 8 <= len(cleaned) <= 16 and cleaned[1:].isdigit():
+        return cleaned
+    region = (default_region or "").strip().upper()
+    if region and region != "AU":
+        import phonenumbers
+
+        try:
+            parsed = phonenumbers.parse(raw, region)
+            if phonenumbers.is_possible_number(parsed):
+                return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        except phonenumbers.NumberParseException:
+            pass
+        return cleaned
+    if cleaned.startswith("04") and len(cleaned) == 10 and cleaned.isdigit():
         cleaned = "+61" + cleaned[1:]
     elif cleaned.startswith("614") and len(cleaned) == 11 and cleaned.isdigit():
         cleaned = "+" + cleaned
@@ -367,7 +381,14 @@ async def _default_plan_sms_request(body: str, settings: Settings) -> dict[str, 
     """Use OpenAI JSON mode to turn a verified owner SMS into a structured session plan."""
     if not settings.openai_api_key:
         raise RuntimeError("OPENAI_API_KEY not configured for SMS request planning")
-    now_local = datetime.now().astimezone().isoformat(timespec="seconds")
+    from zoneinfo import ZoneInfo
+
+    try:
+        now_local = datetime.now(ZoneInfo(settings.gcal_timezone or "UTC")).isoformat(
+            timespec="seconds"
+        )
+    except Exception:
+        now_local = datetime.now().astimezone().isoformat(timespec="seconds")
     hints = _known_provider_hints(settings)
     user_content = f"Current local time: {now_local}\n"
     if hints:
@@ -965,7 +986,7 @@ def create_sms_webhook_router(
         if _HELP_CMD_RE.match(body):
             return _twiml_message(
                 "Commands (case-insensitive): status | go (approve) | next (next provider) | "
-                "cancel [name/mission] | help. Or text any task (e.g. 'Check my AGL balance')."
+                "cancel [name/mission] | help. Or text any task (e.g. 'Check my electric bill')."
             )
 
         if _STATUS_CMD_RE.match(body):
@@ -1025,7 +1046,7 @@ def create_sms_webhook_router(
         except Exception as exc:
             logger.warning(f"[InboundSMS] Request planning failed: {exc}")
             return _twiml_message(
-                "Couldn't parse that request — try e.g. 'Check my AGL balance' or 'status'."
+                "Couldn't parse that request — try e.g. 'Check my electric bill' or 'status'."
             )
 
         if scheduled_for is not None and scheduled_for <= datetime.now().astimezone():
