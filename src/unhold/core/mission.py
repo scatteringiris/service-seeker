@@ -161,7 +161,7 @@ _DAY_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 _SINGLE_DAY_RE = re.compile(rf"\b({_DAY_TOKEN_PATTERN})\b", re.IGNORECASE)
-_TIME_TOKEN_PATTERN = r"(?:midnight|noon|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})"
+_TIME_TOKEN_PATTERN = r"(?:midnight|noon|\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)|\d{1,2}[:.]\d{2})"
 _TIME_RANGE_RE = re.compile(
     rf"\b({_TIME_TOKEN_PATTERN})\s*(?:to|-|–)\s*({_TIME_TOKEN_PATTERN})\b",
     re.IGNORECASE,
@@ -176,7 +176,7 @@ def _parse_time_minutes(token: str, *, is_end: bool = False) -> int | None:
         return 24 * 60 if is_end else 0
     if t == "noon":
         return 12 * 60
-    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?(am|pm)?", t)
+    m = re.fullmatch(r"(\d{1,2})(?:[:.](\d{2}))?(am|pm)?", t)
     if not m:
         return None
     hour = int(m.group(1))
@@ -226,11 +226,28 @@ def _parse_days_in_segment(seg: str) -> set[int]:
     return days
 
 
+_CLOSED_CLAUSE_RE = re.compile(
+    r"\(?\b(?:closed|excl(?:uding)?)\s+([^,;.)\n]+)\)?",
+    re.IGNORECASE,
+)
+
+
 def _hours_cover_local_dt(hours_text: str, local_dt: datetime) -> bool:
     """Return True only if `hours_text` explicitly covers `local_dt`'s day and time."""
     text = " ".join((hours_text or "").split())
     if not text:
         return False
+
+    # Collect any explicitly excluded/closed days (e.g. "(Closed weekends)", "closed Sunday")
+    closed_days: set[int] = set()
+    for cm in _CLOSED_CLAUSE_RE.finditer(text):
+        closed_days.update(_parse_days_in_segment(cm.group(1)))
+    if local_dt.weekday() in closed_days:
+        return False
+    text = _CLOSED_CLAUSE_RE.sub("", text).strip()
+    if not text:
+        return False
+
     low = text.lower()
     if re.search(r"\b24\s*/\s*7\b|\b24\s*hours?\s*(?:a\s*day\s*,?\s*)?7\s*days\b", low):
         return True
@@ -240,14 +257,14 @@ def _hours_cover_local_dt(hours_text: str, local_dt: datetime) -> bool:
 
     current_min = local_dt.hour * 60 + local_dt.minute
     inherited_days: set[int] | None = None
-    for seg in re.split(r"[,;]", text):
+    for seg in re.split(r"[,;|/]|\band\b", text, flags=re.IGNORECASE):
         seg = seg.strip()
         if not seg:
             continue
         seg_days = _parse_days_in_segment(seg)
         if seg_days:
             inherited_days = seg_days
-        effective_days = seg_days or inherited_days or {0, 1, 2, 3, 4}
+        effective_days = (seg_days or inherited_days or {0, 1, 2, 3, 4}) - closed_days
         if local_dt.weekday() not in effective_days:
             continue
         for tm in _TIME_RANGE_RE.finditer(seg):
@@ -613,11 +630,14 @@ class MissionRunner:
                 if mission.active_scheduled_job_id and self._scheduler is not None:
                     job = self._scheduler._jobs.get(mission.active_scheduled_job_id)
                     if job is None or job.status in ("missed", "cancelled", "skipped", "failed"):
+                        stale_job_id = mission.active_scheduled_job_id
                         st = job.status if job is not None else "missing"
+                        mission.active_scheduled_job_id = ""
+                        self._store.save_mission(mission)
                         self._spawn(
                             self._handle_case_followup_trigger(
                                 mission.mission_id,
-                                trigger=f"Scheduled follow-up job {mission.active_scheduled_job_id} is {st} after restart; re-evaluating.",
+                                trigger=f"Scheduled follow-up job {stale_job_id} is {st} after restart; re-evaluating.",
                             )
                         )
                 elif mission.active_session_id:

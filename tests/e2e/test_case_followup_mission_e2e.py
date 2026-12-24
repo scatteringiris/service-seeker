@@ -927,6 +927,17 @@ async def test_case_followup_hours_must_cover_slot_and_be_company_scoped_e2e(
         == "Monday to Friday 8am to 5pm AEST"
     )
 
+    # Verify Australian hours parsing edge cases directly
+    from unhold.core.mission import _hours_cover_local_dt
+
+    sat_7pm = datetime(2026, 12, 26, 19, 0, tzinfo=tz)
+    sat_11am = datetime(2026, 12, 26, 11, 0, tzinfo=tz)
+    wed_7pm = datetime(2026, 12, 30, 19, 0, tzinfo=tz)
+    assert _hours_cover_local_dt("Mon-Fri 8am-8pm and Sat 9am-2pm", sat_7pm) is False
+    assert _hours_cover_local_dt("Mon-Fri 8am-8pm / Sat 9am-2pm", sat_11am) is True
+    assert _hours_cover_local_dt("Open 8am - 8pm (Closed weekends)", sat_7pm) is False
+    assert _hours_cover_local_dt("Mon-Fri 8.30am - 7.30pm", wed_7pm) is True
+
 
 @pytest.mark.asyncio
 async def test_case_followup_wait_timer_and_restart_recovery_e2e(tmp_path: Path) -> None:

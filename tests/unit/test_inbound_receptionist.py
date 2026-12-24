@@ -521,6 +521,7 @@ async def test_inbound_tier1_verifies_case_reference_phone_and_exposes_next_acti
         cases_state_file=str(tmp_path / "cases.json"),
         known_callers_file=str(tmp_path / "known_callers.json"),
         profile_path=str(tmp_path / "missing_profile.yaml"),
+        notify_sms_to="+61411222333",
     )
     case_store = CaseStore(settings.cases_state_file)
     mgr = SessionManager(settings=settings, case_store=case_store)
@@ -537,6 +538,7 @@ async def test_inbound_tier1_verifies_case_reference_phone_and_exposes_next_acti
         references={
             "claim_number": "K003475082",
             "capital_smart_mascot_phone_current": "(02) 7258 4077",
+            "callback_mobile": "0411 222 333",
             "booking_preferences": long_prefs,
         },
     )
@@ -561,6 +563,16 @@ async def test_inbound_tier1_verifies_case_reference_phone_and_exposes_next_acti
     assert res.task_context is not None
     assert "6 Jan" in res.task_context["next_action"]
     assert res.task_context["safe_references"]["booking_preferences"] == long_prefs
+
+    # Owner's own phone number saved under a generic key MUST NOT pass Tier-1 verification!
+    spoof_res = await verify_caller_and_get_task_context(
+        caller_number="+61411222333",
+        organisation="Capital S.M.A.R.T",
+        session_manager=mgr,
+        settings=settings,
+        web_verify_fn=_should_not_run,
+    )
+    assert spoof_res.verified is False
 
 
 @pytest.mark.asyncio
@@ -605,8 +617,11 @@ async def test_inbound_tier2_queries_matched_alias_first_and_calendar_helper_str
     assert res.tier == "tier2_web_verified"
     assert orgs_queried == ["Capital S.M.A.R.T Repairs Ingleburn"]
 
+    seen_topics: list[str] = []
+
     class _FakeCalClient:
-        async def get_availability(self, days_ahead: int = 14) -> dict[str, Any]:
+        async def get_availability(self, days_ahead: int = 14, topic: str = "") -> dict[str, Any]:
+            seen_topics.append(topic)
             return {
                 "source": "freebusy",
                 "timezone": "Australia/Sydney",
@@ -626,9 +641,11 @@ async def test_inbound_tier2_queries_matched_alias_first_and_calendar_helper_str
     cal = await fetch_safe_inbound_calendar_availability(
         settings=settings,
         days_ahead=14,
+        topic="Capital SMART repair",
         calendar_client=_FakeCalClient(),
     )
     assert cal["available"] is True
+    assert seen_topics == ["Capital SMART repair"]
     assert "Mon 12 Jan 8:00 AM–5:00 PM" in cal["open_personal_windows"]
     assert "Secret Dentist" not in json.dumps(cal)
     assert "work diary" in cal["work_diary_note"].lower()

@@ -583,6 +583,26 @@ async def verify_caller_and_get_task_context(
                     known_nums |= extract_au_phone_numbers(str(v))
         elif best_kind == "session":
             known_nums |= extract_au_phone_numbers(best_obj.brief.target)
+        # Never allow the owner's or assistant's own phone numbers to pass Tier-1 verification
+        own_nums: set[str] = set()
+        for raw_own in (
+            settings.notify_sms_to,
+            settings.twilio_phone_number,
+            settings.sip_caller_id,
+        ):
+            if raw_own:
+                own_nums |= extract_au_phone_numbers(raw_own)
+                norm_own = normalize_au_phone(raw_own)
+                if norm_own:
+                    own_nums.add(norm_own)
+        prof = load_profile(settings.profile_path)
+        ident = prof.get("identity") if isinstance(prof, dict) else None
+        if isinstance(ident, dict) and ident.get("phone"):
+            own_nums |= extract_au_phone_numbers(str(ident["phone"]))
+            norm_prof = normalize_au_phone(str(ident["phone"]))
+            if norm_prof:
+                own_nums.add(norm_prof)
+        known_nums -= own_nums
         if norm_caller in known_nums:
             return CallerVerificationResult(
                 matched=True,

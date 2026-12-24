@@ -503,6 +503,7 @@ async def fetch_safe_inbound_calendar_availability(
     *,
     settings: Settings,
     days_ahead: int = 14,
+    topic: str = "",
     calendar_client: Any | None = None,
 ) -> dict[str, Any]:
     """Return strictly non-PII free/busy availability labels for a verified inbound caller.
@@ -515,7 +516,10 @@ async def fetch_safe_inbound_calendar_availability(
     client = calendar_client or GoogleCalendarClient(settings)
     try:
         raw = await asyncio.wait_for(
-            client.get_availability(days_ahead=max(1, min(int(days_ahead), 30))),
+            client.get_availability(
+                days_ahead=max(1, min(int(days_ahead), 30)),
+                topic=(topic or "").strip(),
+            ),
             timeout=8.0,
         )
     except CalendarNotConfiguredError:
@@ -862,6 +866,10 @@ async def run_inbound_voice_pipeline(
         )
         if result.verified:
             session.driver_context["inbound_caller_verified"] = True
+            ctx = result.task_context or {}
+            session.driver_context["inbound_verified_topic"] = str(
+                ctx.get("title") or ctx.get("company_name") or org_arg
+            ).strip()
         session.record_action(
             "inbound_caller_verify",
             f"org={org_arg!r} verified={result.verified} tier={result.tier or 'none'}",
@@ -893,6 +901,7 @@ async def run_inbound_voice_pipeline(
         result = await fetch_safe_inbound_calendar_availability(
             settings=settings,
             days_ahead=days_ahead,
+            topic=str(session.driver_context.get("inbound_verified_topic") or ""),
         )
         session.record_action(
             "inbound_calendar_check",
