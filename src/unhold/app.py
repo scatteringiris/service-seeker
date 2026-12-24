@@ -210,6 +210,7 @@ def create_app(
         mission_store=mission_store,
         session_manager=session_manager,
         case_store=session_manager.case_store or case_store,
+        scheduler=scheduler,
         notifier=notifier,
     )
 

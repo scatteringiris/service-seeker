@@ -15,6 +15,7 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -103,7 +104,12 @@ class CaseStore:
         self._lock = threading.RLock()
         self._cases: dict[str, ServiceCase] = {}
         self._last_partial_backup_mtime_ns: int = -1
+        self._event_observers: list[Callable[[ServiceCase, CaseEvent], None]] = []
         self._load()
+
+    def add_event_observer(self, callback: Callable[[ServiceCase, CaseEvent], None]) -> None:
+        """Register a callback invoked after `record_event` persists a new CaseEvent."""
+        self._event_observers.append(callback)
 
     @contextlib.contextmanager
     def _file_lock(self) -> Any:
@@ -347,7 +353,13 @@ class CaseStore:
                         case.references[ks] = vs
             case.updated_at = utc_now()
             self._save()
-            return case.model_copy(deep=True)
+            snapshot = case.model_copy(deep=True)
+        for obs in list(self._event_observers):
+            try:
+                obs(snapshot, event)
+            except Exception as exc:
+                logger.warning(f"[CaseStore] Event observer failed for {case_id}: {exc}")
+        return snapshot
 
     def build_case_context_facts(self, case_id: str, *, max_events: int = 8) -> dict[str, str]:
         """Build safe context_facts (non-sensitive references + fenced verified history)."""

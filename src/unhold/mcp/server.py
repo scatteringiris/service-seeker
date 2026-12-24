@@ -923,27 +923,31 @@ def create_mcp_server(
         mission_store=MissionStore(resolved_settings.missions_state_file),
         session_manager=session_manager,
         case_store=_get_case_store(),
+        scheduler=resolved_scheduler,
         notifier=resolved_notifier,
     )
 
     @mcp.tool(
         name="start_mission",
         description=(
-            "Start a persistent Mission across a ranked shortlist of providers (or a 1-candidate "
-            "list when you want automatic hands-off channel fallback for a single provider). "
-            "Automatically creates an isolated Case per candidate, tries `preferred_channels` in "
-            "order (`webform` -> `email` -> `sms` -> `voice`), falls back across channels/providers "
-            "on failure or decline, and pauses for owner GO/NEXT before any paid or binding "
-            "commitment. Each candidate object requires `company_name` and accepts optional "
-            "`webform_url`, `email`, `phone`, `sms_number`, and `rating_summary`."
+            "Start a persistent autonomous Mission in one of three modes:\n"
+            "- `sequential` / `parallel_quotes`: Multi-provider sourcing/booking across a ranked "
+            "shortlist of `candidates`, creating isolated Cases per candidate and pausing for owner "
+            "GO/NEXT before any paid or binding commitment.\n"
+            "- `case_followup`: Autonomous multi-channel follow-up attached to an existing `case_id` "
+            "(e.g. an ongoing insurance claim or dispute). After each session or inbound provider "
+            "reply, dynamically chooses the next channel, counterparty, and schedule (via "
+            "SessionScheduler, respecting business hours and `max_attempts`), while gating any new "
+            "unapproved third-party target or unauthorized commitment for owner GO approval."
         ),
     )
     async def start_mission(
-        title: str,
-        goal: str,
-        candidates: list[MissionCandidateInput],
+        title: str = "",
+        goal: str = "",
+        candidates: list[MissionCandidateInput] | None = None,
         availability: str = "",
-        mode: Literal["sequential", "parallel_quotes"] = "sequential",
+        mode: Literal["sequential", "parallel_quotes", "case_followup"] = "sequential",
+        case_id: str = "",
         preferred_channels: list[str] | None = None,
         max_budget: str = "",
         caller_name: str = "",
@@ -952,10 +956,12 @@ def create_mcp_server(
         allowed_decisions: list[str] | None = None,
         must_ask_user_for: list[str] | None = None,
         wait_before_escalate_hours: float = 24.0,
+        max_attempts: int = 8,
+        min_followup_gap_hours: float = 24.0,
         dry_run: bool = False,
         notify_mode: Literal["auto", "email", "sms", "both", "none"] = "auto",
     ) -> dict[str, Any]:
-        """Create and launch a multi-candidate Mission."""
+        """Create and launch a multi-candidate or single-case autonomous Mission."""
         effective_allowed_dirs = (
             [*resolved_settings.attachment_allowed_dirs, resolved_settings.case_attachments_dir]
             if resolved_settings.attachment_allowed_dirs and resolved_settings.case_attachments_dir
@@ -989,14 +995,21 @@ def create_mcp_server(
                     sms_number=str(raw.get("sms_number") or "").strip(),
                 )
             )
-        if not parsed_candidates:
-            raise ToolError("start_mission requires at least one candidate.")
+        if mode == "case_followup":
+            if not case_id.strip():
+                raise ToolError("start_mission with mode='case_followup' requires case_id.")
+        else:
+            if not title.strip() or not goal.strip():
+                raise ToolError("start_mission requires non-empty title and goal.")
+            if not parsed_candidates:
+                raise ToolError("start_mission requires at least one candidate.")
 
         mission = Mission(
             title=title.strip(),
             goal=goal.strip(),
             availability=availability.strip(),
             mode=mode,
+            case_id=case_id.strip(),
             preferred_channels=list(preferred_channels or ["webform", "email", "sms", "voice"]),
             max_budget=max_budget.strip(),
             caller_name=caller_name.strip(),
@@ -1005,6 +1018,8 @@ def create_mcp_server(
             allowed_decisions=list(allowed_decisions or []),
             must_ask_user_for=list(must_ask_user_for or []),
             wait_before_escalate_hours=float(wait_before_escalate_hours),
+            max_attempts=max(1, int(max_attempts)),
+            min_followup_gap_hours=max(0.0, float(min_followup_gap_hours)),
             dry_run=bool(dry_run),
             notify_mode=notify_mode,
             candidates=parsed_candidates,
@@ -1039,8 +1054,12 @@ def create_mcp_server(
                 "title": m.title,
                 "status": m.status.value,
                 "mode": m.mode,
+                "case_id": m.case_id,
                 "candidates_count": len(m.candidates),
                 "active_candidate_id": m.active_candidate_id,
+                "attempts_made": m.attempts_made,
+                "max_attempts": m.max_attempts,
+                "active_scheduled_job_id": m.active_scheduled_job_id,
                 "pending_owner_prompt": m.pending_owner_prompt,
                 "updated_at": m.updated_at.isoformat(),
             }
