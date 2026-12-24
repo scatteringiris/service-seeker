@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 
 import httpx
@@ -742,13 +743,29 @@ def create_mcp_server(
 
     @mcp.tool(
         name="list_service_sessions",
-        description="List summaries of all managed customer service sessions (or active only).",
+        description=(
+            "List summaries of all managed customer service sessions (or active only). "
+            "Set include_recent_recordings=True to also include recent persisted call recordings "
+            "from disk (such as unassociated inbound calls after a restart) with linked_case_ids."
+        ),
     )
-    async def list_service_sessions(active_only: bool = False) -> list[dict[str, Any]]:
-        """Return summary records for managed sessions, optionally filtered to active ones."""
+    async def list_service_sessions(
+        active_only: bool = False,
+        include_recent_recordings: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return summary records for managed sessions, optionally including archived recordings."""
         sessions = session_manager.list_sessions()
         if active_only:
             sessions = [s for s in sessions if s.state not in TERMINAL_STATES]
+
+        linked_by_sid: dict[str, list[str]] = {}
+        if session_manager.case_store is not None:
+            for c in session_manager.case_store.list_cases(open_only=False):
+                for ev in c.timeline:
+                    if ev.session_id:
+                        linked_by_sid.setdefault(ev.session_id, [])
+                        if c.case_id not in linked_by_sid[ev.session_id]:
+                            linked_by_sid[ev.session_id].append(c.case_id)
 
         combined: list[dict[str, Any]] = [
             {
@@ -760,10 +777,47 @@ def create_mcp_server(
                 "total_queue_seconds": s.total_queue_seconds,
                 "hold_announcements_filtered": s.hold_announcements_filtered,
                 "outcome_summary": s.outcome_summary,
+                "recording_path": s.recording_path or "",
+                "linked_case_ids": linked_by_sid.get(s.session_id, []),
             }
             for s in sessions
         ]
         seen_ids = {item["session_id"] for item in combined}
+
+        if include_recent_recordings and not active_only and resolved_settings.recordings_dir:
+            rec_dir = Path(resolved_settings.recordings_dir).expanduser()
+            if rec_dir.is_dir():
+                json_files = sorted(
+                    rec_dir.glob("*.json"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )[:25]
+                for jf in json_files:
+                    try:
+                        data = json.loads(jf.read_text(encoding="utf-8"))
+                        sid = str(data.get("session_id") or "").strip()
+                        if not sid or sid in seen_ids:
+                            continue
+                        seen_ids.add(sid)
+                        combined.append(
+                            {
+                                "session_id": sid,
+                                "channel": str(data.get("channel") or "voice"),
+                                "company_name": str(data.get("company_name") or ""),
+                                "target": str(data.get("target") or ""),
+                                "state": str(data.get("state") or "resolved"),
+                                "total_queue_seconds": float(data.get("total_queue_seconds") or 0),
+                                "hold_announcements_filtered": int(
+                                    data.get("hold_announcements_filtered") or 0
+                                ),
+                                "outcome_summary": str(data.get("outcome_summary") or ""),
+                                "recording_path": str(data.get("recording_path") or ""),
+                                "linked_case_ids": linked_by_sid.get(sid, []),
+                                "from_recording_archive": True,
+                            }
+                        )
+                    except Exception:
+                        continue
 
         if resolved_forwarder is not None:
             try:
@@ -811,12 +865,107 @@ def create_mcp_server(
         assert session_manager.case_store is not None
         return session_manager.case_store
 
+    def _attach_session_to_case(target_case_id: str, raw_session_id: str) -> None:
+        """Attach an in-memory or archived recording session to a Case timeline post-hoc."""
+        import re as _re
+
+        from unhold.core.case_store import CaseEvent
+
+        sid = (raw_session_id or "").strip()
+        if not sid:
+            return
+        if not _re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
+            raise ToolError(f"Invalid attach_session_id format: {sid!r}")
+
+        channel = "voice"
+        company_name = ""
+        target = ""
+        summary = ""
+        recording_path = ""
+        is_inbound = False
+
+        try:
+            sess = session_manager.get_session(sid)
+            channel = sess.brief.channel.value
+            company_name = sess.brief.company_name
+            target = sess.brief.target
+            summary = (
+                sess.status.outcome_summary
+                or sess.status.error_message
+                or f"{channel} session ({sess.status.state.value})"
+            )
+            recording_path = sess.status.recording_path or ""
+            is_inbound = bool(sess.driver_context.get("inbound")) or company_name.startswith(
+                "Inbound Call"
+            )
+        except SessionNotFoundError:
+            found_data: dict[str, Any] | None = None
+            if resolved_settings.recordings_dir:
+                rec_dir = Path(resolved_settings.recordings_dir).expanduser()
+                if rec_dir.is_dir():
+                    for jf in sorted(
+                        rec_dir.glob(f"*_{sid}.json"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    ):
+                        try:
+                            parsed = json.loads(jf.read_text(encoding="utf-8"))
+                            if str(parsed.get("session_id") or "").strip() == sid:
+                                found_data = parsed
+                                break
+                        except Exception:
+                            continue
+            if found_data is None:
+                raise ToolError(
+                    f"Session {sid!r} not found in active sessions or recordings archive."
+                ) from None
+            channel = str(found_data.get("channel") or "voice")
+            company_name = str(found_data.get("company_name") or "")
+            target = str(found_data.get("target") or "")
+            summary = (
+                str(found_data.get("outcome_summary") or "").strip()
+                or f"{channel} recording ({company_name or target})"
+            )
+            recording_path = str(found_data.get("recording_path") or "")
+            is_inbound = company_name.startswith("Inbound Call")
+
+        store = _get_case_store()
+        existing_case = store.get_case(target_case_id)
+        if any(ev.session_id == sid for ev in existing_case.timeline):
+            return
+
+        event_type = "inbound_call" if is_inbound else "session_completed"
+        direction = "inbound" if is_inbound else "outbound"
+        ev_summary = (
+            f"Inbound call ({target or company_name}): {summary[:360]}"
+            if is_inbound
+            else summary[:400]
+        )
+        store.record_event(
+            target_case_id,
+            CaseEvent(
+                event_type=event_type,
+                channel=channel,
+                direction=direction,
+                session_id=sid,
+                summary=ev_summary,
+                recording_path=recording_path,
+                metadata={"attached_post_hoc": True},
+            ),
+        )
+        if is_inbound and target and target.startswith("+"):
+            store.update_case(
+                target_case_id,
+                references={f"inbound_caller_phone_{sid[:6]}": target},
+            )
+
     @mcp.tool(
         name="create_case",
         description=(
             "Create a persistent multi-channel Case to track an ongoing customer service issue "
             "across multiple calls, emails, SMS, webchats, and portal runs (survives restarts). "
-            "Pass the returned case_id to start_service_session to auto-carry history & references."
+            "Pass attach_session_id to promote an unassociated inbound call or prior session into "
+            "this new Case (including its summary and recording path, even after a restart)."
         ),
     )
     async def create_case(
@@ -831,6 +980,7 @@ def create_mcp_server(
         initial_note: str = "",
         next_action: str = "",
         next_follow_up_at: str = "",
+        attach_session_id: str = "",
     ) -> dict[str, Any]:
         """Create and persist a new multi-channel ServiceCase."""
         case = _get_case_store().create_case(
@@ -844,6 +994,9 @@ def create_mcp_server(
             next_action=next_action,
             next_follow_up_at=next_follow_up_at,
         )
+        if attach_session_id.strip():
+            _attach_session_to_case(case.case_id, attach_session_id.strip())
+            case = _get_case_store().get_case(case.case_id)
         return case.model_dump(mode="json")
 
     @mcp.tool(
@@ -893,7 +1046,8 @@ def create_mcp_server(
         description=(
             "Update a persistent Case: change status (e.g. waiting_on_provider / resolved), "
             "add an owner note (e.g. 'went to assessment centre'), merge new reference numbers "
-            "or related company aliases (e.g. repairer name), or set next_action."
+            "or related company aliases (e.g. repairer name), set next_action, or pass "
+            "attach_session_id to link an unassociated inbound call or archived recording post-hoc."
         ),
     )
     async def update_case(
@@ -905,8 +1059,9 @@ def create_mcp_server(
         aliases: list[str] | None = None,
         next_action: str | None = None,
         next_follow_up_at: str | None = None,
+        attach_session_id: str = "",
     ) -> dict[str, Any]:
-        """Update fields and/or append an owner note to an existing ServiceCase."""
+        """Update fields and/or append an owner note or archived session to an existing ServiceCase."""
         try:
             case = _get_case_store().update_case(
                 case_id,
@@ -917,6 +1072,9 @@ def create_mcp_server(
                 next_action=next_action,
                 next_follow_up_at=next_follow_up_at,
             )
+            if attach_session_id.strip():
+                _attach_session_to_case(case_id, attach_session_id.strip())
+                case = _get_case_store().get_case(case_id)
             return case.model_dump(mode="json")
         except CaseNotFoundError as exc:
             raise ToolError(str(exc)) from exc

@@ -39,6 +39,11 @@ from .conftest import make_e2e_settings
 async def _call_tool(mcp: Any, name: str, args: dict[str, Any]) -> Any:
     """Invoke a FastMCP tool directly and parse its JSON payload."""
     res = await mcp.call_tool(name, args)
+    sc = getattr(res, "structured_content", None)
+    if isinstance(sc, dict):
+        if set(sc.keys()) == {"result"} and isinstance(sc["result"], list):
+            return sc["result"]
+        return sc
     if isinstance(res, tuple):
         content_blocks = res[0]
     elif hasattr(res, "content"):
@@ -319,3 +324,102 @@ def test_inbound_receptionist_voice_webhook_to_ws_pipeline_e2e(
     sess = sm.get_session(sid)
     assert sess.status.state == SessionState.RESOLVED
     assert "Acme Solar" in (sess.status.outcome_summary or "")
+
+
+@pytest.mark.asyncio
+async def test_promote_and_attach_unassociated_inbound_calls_post_hoc_e2e(tmp_path: Path) -> None:
+    """Unassociated inbound recordings survive restart, show up in list_service_sessions, and attach to Cases."""
+    settings = make_e2e_settings(tmp_path)
+    rec_dir = Path(settings.recordings_dir)
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    wav1 = rec_dir / "2026-12-24_110000_inbound-call_inb111111111.wav"
+    wav1.write_bytes(b"RIFF")
+    (rec_dir / "2026-12-24_110000_inbound-call_inb111111111.json").write_text(
+        json.dumps(
+            {
+                "session_id": "inb111111111",
+                "channel": "voice",
+                "company_name": "Inbound Call (+61290005555)",
+                "target": "+61290005555",
+                "state": "resolved",
+                "outcome_summary": "Plumber Joe called to quote $220 for tap replacement.",
+                "recording_path": str(wav1),
+            }
+        ),
+        encoding="utf-8",
+    )
+    wav2 = rec_dir / "2026-12-24_120000_inbound-call_inb222222222.wav"
+    wav2.write_bytes(b"RIFF")
+    (rec_dir / "2026-12-24_120000_inbound-call_inb222222222.json").write_text(
+        json.dumps(
+            {
+                "session_id": "inb222222222",
+                "channel": "voice",
+                "company_name": "Inbound Call (+61290005555)",
+                "target": "+61290005555",
+                "state": "resolved",
+                "outcome_summary": "Plumber Joe confirmed Tuesday 9am availability.",
+                "recording_path": str(wav2),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    case_store = CaseStore(settings.cases_state_file)
+    sm = SessionManager(settings=settings, case_store=case_store)
+    mcp = create_mcp_server(session_manager=sm, settings=settings)
+
+    # 1. Discover archived unassociated inbound calls
+    listed = await _call_tool(
+        mcp,
+        "list_service_sessions",
+        {"active_only": False, "include_recent_recordings": True},
+    )
+    by_sid = {item["session_id"]: item for item in listed}
+    assert "inb111111111" in by_sid
+    assert by_sid["inb111111111"]["linked_case_ids"] == []
+    assert by_sid["inb111111111"]["from_recording_archive"] is True
+
+    # 2. Promote first inbound call into a brand-new Case via create_case(attach_session_id=...)
+    created = await _call_tool(
+        mcp,
+        "create_case",
+        {
+            "company_name": "Joe Plumbing",
+            "title": "Kitchen Tap Replacement",
+            "overall_goal": "Book tap replacement",
+            "attach_session_id": "inb111111111",
+        },
+    )
+    cid = created["case_id"]
+    inb_events = [ev for ev in created["timeline"] if ev["event_type"] == "inbound_call"]
+    assert len(inb_events) == 1
+    assert inb_events[0]["session_id"] == "inb111111111"
+    assert inb_events[0]["recording_path"] == str(wav1)
+    assert created["references"].get("inbound_caller_phone_inb111") == "+61290005555"
+
+    # 3. Attach second inbound call post-hoc via update_case(attach_session_id=...) + idempotency
+    updated = await _call_tool(
+        mcp,
+        "update_case",
+        {"case_id": cid, "attach_session_id": "inb222222222"},
+    )
+    updated_again = await _call_tool(
+        mcp,
+        "update_case",
+        {"case_id": cid, "attach_session_id": "inb222222222"},
+    )
+    inb_events2 = [ev for ev in updated_again["timeline"] if ev["event_type"] == "inbound_call"]
+    assert len(inb_events2) == 2
+    assert {ev["session_id"] for ev in inb_events2} == {"inb111111111", "inb222222222"}
+    assert updated["case_id"] == cid
+
+    # 4. list_service_sessions now reflects linked_case_ids
+    listed_after = await _call_tool(
+        mcp,
+        "list_service_sessions",
+        {"active_only": False, "include_recent_recordings": True},
+    )
+    by_sid_after = {item["session_id"]: item for item in listed_after}
+    assert by_sid_after["inb111111111"]["linked_case_ids"] == [cid]
+    assert by_sid_after["inb222222222"]["linked_case_ids"] == [cid]
