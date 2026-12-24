@@ -24,6 +24,7 @@ Use the `unhold` MCP tools to handle customer service interactions autonomously 
    - Use `start_service_session` for a single provider on a chosen channel (passing `case_id` to carry context across follow-ups; pass `one_shot=True` for trivial stateless lookups).
    - Use `start_mission` (`mode="sequential"` or `"parallel_quotes"`) when contacting multiple providers or when you want hands-off cross-channel fallback with an explicit owner `GO` gate before any binding commitment.
    - Use `start_mission(mode="case_followup", case_id=...)` to put an existing multi-step Case (e.g., an insurance claim or dispute) on autopilot: after each session or inbound provider reply, Unhold dynamically chooses the next channel, counterparty, and business-hours schedule (via `SessionScheduler`), while pausing for owner `GO` approval before contacting any new third party or exceeding `allowed_decisions`.
+   - When creating a Case or starting a `case_followup` mission, include `contact_hours` in `references` / `context_facts` if you already know the organisation's published extended or 24/7 phone hours (otherwise Unhold defaults to Mon–Fri 08:30–17:00 local time and caches hours discovered from IVRs or on-demand web lookups).
 
 ## 2. Monitoring Sessions Without Stalling
 

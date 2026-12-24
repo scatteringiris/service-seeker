@@ -436,6 +436,7 @@ class MissionRunner:
         settings: Settings | None = None,
         planner_override: Callable[[Mission, ServiceCase, str], Awaitable[dict[str, Any]]]
         | None = None,
+        hours_lookup_override: Callable[[str, str], Awaitable[str]] | None = None,
     ) -> None:
         self._store = mission_store
         self._session_manager = session_manager
@@ -444,6 +445,7 @@ class MissionRunner:
         self._notifier = notifier
         self._settings = settings or getattr(session_manager, "_settings", None) or get_settings()
         self._planner_override = planner_override
+        self._hours_lookup_override = hours_lookup_override
         self._advance_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._escalation_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1277,6 +1279,74 @@ class MissionRunner:
             "reason": "Planner fallback",
         }
 
+    async def _lookup_and_cache_published_hours(
+        self,
+        mission: Mission,
+        case: ServiceCase,
+        company_name: str,
+    ) -> str:
+        """Return cached published contact hours from CaseStore, or verify once via web search."""
+        for key, val in (case.references or {}).items():
+            if "hours" in str(key).lower() and str(val).strip():
+                return str(val).strip()
+
+        tz_name = self._settings.gcal_timezone or "UTC"
+        raw = ""
+        if self._hours_lookup_override is not None:
+            try:
+                raw = str(await self._hours_lookup_override(company_name, tz_name) or "").strip()
+            except Exception as exc:
+                logger.warning(
+                    f"[Mission {mission.mission_id}] Hours lookup override failed: {exc}"
+                )
+                return ""
+        elif not mission.dry_run and self._settings.openai_api_key:
+            try:
+                async with AsyncOpenAI(
+                    api_key=self._settings.openai_api_key, timeout=15.0
+                ) as client:
+                    resp = await client.responses.create(
+                        model=self._settings.mission_model,
+                        tools=[{"type": "web_search_preview"}],
+                        input=(
+                            f"What are the official published customer service phone/contact hours "
+                            f"for {company_name} (timezone context: {tz_name})? "
+                            f"Reply ONLY with a concise single-line summary of the published days, "
+                            f"times, and timezone (e.g. 'Mon-Fri 7am-8pm, Sat-Sun 8am-5pm AEST' "
+                            f"or '24/7'), or 'UNKNOWN' if not clearly published."
+                        ),
+                    )
+                    raw = (getattr(resp, "output_text", "") or "").strip()
+            except Exception as exc:
+                logger.warning(
+                    f"[Mission {mission.mission_id}] Web lookup for {company_name!r} contact hours failed: {exc}"
+                )
+                return ""
+
+        cleaned = " ".join(raw.split())[:160]
+        lowered = cleaned.lower()
+        if (
+            not cleaned
+            or lowered == "unknown"
+            or lowered.startswith(("unknown", "not found", "no published", "unable to"))
+        ):
+            return ""
+
+        case.references["contact_hours"] = cleaned
+        if self._case_store is not None:
+            with contextlib.suppress(Exception):
+                self._case_store.update_case(
+                    case.case_id,
+                    references={"contact_hours": cleaned},
+                )
+        mission.timeline.append(
+            MissionEvent(
+                event_type="contact_hours_cached",
+                detail=f"Verified published hours for {company_name}: {cleaned}",
+            )
+        )
+        return cleaned
+
     async def _advance_case_followup(self, mission: Mission, *, trigger: str) -> None:
         if self._case_store is None:
             return
@@ -1479,13 +1549,19 @@ class MissionRunner:
                     run_at = None
 
             # Enforce default Mon-Fri 08:30-17:00 business hours for voice calls unless
-            # the planner confirmed the target's published contact hours cover this time.
+            # published contact hours are cached on the Case or verified via web lookup.
             within_published_hours = bool(plan.get("within_published_hours", False))
-            if channel == ChannelType.VOICE and not within_published_hours:
+            if channel == ChannelType.VOICE:
                 candidate_dt = run_at if run_at is not None else now_utc
                 clamped = _clamp_to_business_hours(candidate_dt, self._settings.gcal_timezone)
-                if clamped > now_utc + timedelta(minutes=1):
-                    run_at = clamped
+                if clamped > candidate_dt + timedelta(minutes=1):
+                    verified_hours = ""
+                    if within_published_hours:
+                        verified_hours = await self._lookup_and_cache_published_hours(
+                            mission, case, company
+                        )
+                    if not verified_hours and clamped > now_utc + timedelta(minutes=1):
+                        run_at = clamped
 
             self._cancel_active_scheduled_job(mission)
 

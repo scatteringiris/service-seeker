@@ -32,9 +32,13 @@ from unhold.core.mission import (
     MissionStore,
     _clamp_to_business_hours,
 )
-from unhold.core.models import ChannelType, SessionState
+from unhold.core.models import CaseBrief, ChannelType, SessionState
 from unhold.core.scheduler import SessionScheduler
-from unhold.core.session_manager import ManagedSession, SessionManager
+from unhold.core.session_manager import (
+    ManagedSession,
+    SessionManager,
+    extract_contact_hours_from_text,
+)
 from unhold.mcp.server import create_mcp_server
 
 from .conftest import make_e2e_settings
@@ -470,3 +474,206 @@ async def test_case_followup_honours_extended_published_contact_hours_for_voice_
     scheduled_local = job.scheduled_for.astimezone(tz)
     assert scheduled_local.weekday() == 5  # Saturday preserved!
     assert (scheduled_local.hour, scheduled_local.minute) == (20, 0)
+
+
+@pytest.mark.asyncio
+async def test_extract_contact_hours_and_auto_save_on_session_completion_e2e(
+    tmp_path: Path,
+) -> None:
+    """Closed-office IVR/summary hours are auto-extracted and saved onto CaseStore."""
+    assert (
+        extract_contact_hours_from_text(
+            "Thank you for calling. Our office hours are Monday to Friday 8am to 6pm AEST. Goodbye."
+        )
+        == "Monday to Friday 8am to 6pm AEST"
+    )
+    assert (
+        extract_contact_hours_from_text("Support is available 24/7 for urgent outages.")
+        == "24/7 for urgent outages"
+    )
+    assert extract_contact_hours_from_text("We are open to discussing your claim offer.") == ""
+
+    settings = make_e2e_settings(tmp_path)
+    case_store = CaseStore(settings.cases_state_file)
+    sm = SessionManager(settings=settings, case_store=case_store)
+    voice_driver = _StubChannelDriver(ChannelType.VOICE)
+    sm.register_driver(voice_driver)
+
+    case = case_store.create_case(
+        company_name="Acme Insurance",
+        title="Windscreen Claim",
+        overall_goal="Check windscreen claim",
+    )
+    sess = await sm.create_and_start_session(
+        CaseBrief(
+            case_id=case.case_id,
+            channel=ChannelType.VOICE,
+            target="+61272584077",
+            company_name="Acme Insurance",
+            routing_goal="Claims",
+            resolution_goal="Check windscreen claim",
+        )
+    )
+    sess.add_transcript(
+        "remote_automation",
+        "You have called outside operating hours. Our contact hours are Mon-Sat 7:30am to 8:00pm AEST.",
+    )
+    sess.status.outcome_summary = "Reached closed-office IVR recording."
+    sess.set_state(SessionState.FAILED, detail="Office closed")
+
+    updated = case_store.get_case(case.case_id)
+    assert updated.references.get("contact_hours") == "Mon-Sat 7:30am to 8:00pm AEST"
+
+
+@pytest.mark.asyncio
+async def test_case_followup_on_demand_hours_lookup_caches_and_reuses_e2e(
+    tmp_path: Path,
+) -> None:
+    """Extended-hours call triggers one web lookup, caches contact_hours, and reuses it."""
+    settings = make_e2e_settings(tmp_path, gcal_timezone="Australia/Sydney")
+    case_store = CaseStore(settings.cases_state_file)
+    sm = SessionManager(settings=settings, case_store=case_store)
+    scheduler = SessionScheduler(session_manager=sm, settings=settings)
+
+    case = case_store.create_case(
+        company_name="Acme Broadband",
+        title="NBN Speed Drop",
+        overall_goal="Restore NBN speed",
+        references={"support_phone": "1300 880 905"},
+    )
+
+    tz = ZoneInfo("Australia/Sydney")
+    now_local = datetime.now(tz)
+    days_to_sat = (5 - now_local.weekday()) % 7 or 7
+    sat_evening = (now_local + timedelta(days=days_to_sat)).replace(
+        hour=20, minute=0, second=0, microsecond=0
+    )
+    sun_evening = sat_evening + timedelta(days=1)
+
+    lookup_calls: list[tuple[str, str]] = []
+
+    async def _fake_hours_lookup(company: str, tz_name: str) -> str:
+        lookup_calls.append((company, tz_name))
+        return "7 days 8am-midnight AEDT"
+
+    schedule_times = [sat_evening.isoformat(), sun_evening.isoformat()]
+
+    async def _schedule_extended(_m: Mission, _c: Any, _t: str) -> dict[str, Any]:
+        return {
+            "action": "schedule_contact",
+            "channel": "voice",
+            "company_name": "Acme Broadband",
+            "target": "+611300880905",
+            "run_at_iso": schedule_times.pop(0),
+            "within_published_hours": True,
+            "routing_goal": "Tech support",
+            "resolution_goal": "Restore NBN speed",
+            "reason": "Support operates evenings and weekends.",
+        }
+
+    runner = MissionRunner(
+        mission_store=MissionStore(settings.missions_state_file),
+        session_manager=sm,
+        case_store=case_store,
+        scheduler=scheduler,
+        settings=settings,
+        planner_override=_schedule_extended,
+        hours_lookup_override=_fake_hours_lookup,
+    )
+    m = await runner.start_mission(
+        Mission(
+            title="NBN Speed Autopilot",
+            goal="Restore NBN speed",
+            mode="case_followup",
+            case_id=case.case_id,
+        )
+    )
+    assert len(lookup_calls) == 1
+    assert (
+        case_store.get_case(case.case_id).references["contact_hours"] == "7 days 8am-midnight AEDT"
+    )
+    job1 = scheduler._jobs[m.active_scheduled_job_id]
+    assert job1.scheduled_for.astimezone(tz).weekday() == 5
+
+    # Second extended-hours call reuses cached contact_hours with 0 extra lookups!
+    case_store.record_event(
+        case.case_id,
+        CaseEvent(
+            event_type="inbound_email",
+            channel="email",
+            direction="inbound",
+            summary="Please call us back tomorrow evening to run a line test.",
+        ),
+    )
+    for _ in range(50):
+        if runner.store.get_mission(m.mission_id).attempts_made == 2:
+            break
+        await asyncio.sleep(0.02)
+    m2 = runner.store.get_mission(m.mission_id)
+    assert m2.attempts_made == 2
+    assert len(lookup_calls) == 1  # Zero extra web lookups!
+    assert scheduler._jobs[m2.active_scheduled_job_id].scheduled_for.astimezone(tz).weekday() == 6
+
+
+@pytest.mark.asyncio
+async def test_case_followup_unverified_extended_hours_fails_safe_to_business_hours_e2e(
+    tmp_path: Path,
+) -> None:
+    """If within_published_hours=True cannot be verified (UNKNOWN), fail safe to Mon 09:30."""
+    settings = make_e2e_settings(tmp_path, gcal_timezone="Australia/Sydney")
+    case_store = CaseStore(settings.cases_state_file)
+    sm = SessionManager(settings=settings, case_store=case_store)
+    scheduler = SessionScheduler(session_manager=sm, settings=settings)
+
+    case = case_store.create_case(
+        company_name="Local Plumbing Co",
+        title="Invoice Query",
+        overall_goal="Clarify invoice",
+        references={"phone": "(02) 7258 4077"},
+    )
+
+    tz = ZoneInfo("Australia/Sydney")
+    now_local = datetime.now(tz)
+    days_to_sat = (5 - now_local.weekday()) % 7 or 7
+    sat_evening = (now_local + timedelta(days=days_to_sat)).replace(
+        hour=21, minute=0, second=0, microsecond=0
+    )
+
+    async def _unknown_hours(_company: str, _tz_name: str) -> str:
+        return "UNKNOWN"
+
+    async def _schedule_unverified(_m: Mission, _c: Any, _t: str) -> dict[str, Any]:
+        return {
+            "action": "schedule_contact",
+            "channel": "voice",
+            "company_name": "Local Plumbing Co",
+            "target": "+61272584077",
+            "run_at_iso": sat_evening.isoformat(),
+            "within_published_hours": True,
+            "routing_goal": "Accounts",
+            "resolution_goal": "Clarify invoice",
+            "reason": "Try Saturday night.",
+        }
+
+    runner = MissionRunner(
+        mission_store=MissionStore(settings.missions_state_file),
+        session_manager=sm,
+        case_store=case_store,
+        scheduler=scheduler,
+        settings=settings,
+        planner_override=_schedule_unverified,
+        hours_lookup_override=_unknown_hours,
+    )
+    m = await runner.start_mission(
+        Mission(
+            title="Invoice Autopilot",
+            goal="Clarify invoice",
+            mode="case_followup",
+            case_id=case.case_id,
+        )
+    )
+    job = scheduler._jobs[m.active_scheduled_job_id]
+    scheduled_local = job.scheduled_for.astimezone(tz)
+    assert scheduled_local.weekday() == 0  # Clamped to Monday!
+    assert (scheduled_local.hour, scheduled_local.minute) == (9, 30)
+    assert "contact_hours" not in case_store.get_case(case.case_id).references

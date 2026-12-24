@@ -39,6 +39,35 @@ class UnsupportedChannelError(ValueError):
     """Raised when no ChannelDriver is registered for a requested ChannelType."""
 
 
+_CONTACT_HOURS_TIME_HINT_RE = re.compile(
+    r"(?:\b24\s*/\s*7\b|\b24\s*hours?\b|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\b\d{1,2}:\d{2}\b)",
+    re.IGNORECASE,
+)
+_CONTACT_HOURS_LABELED_RE = re.compile(
+    r"\b(?:our\s+|office\s+|opening\s+|business\s+|operating\s+|contact\s+|support\s+|trading\s+|call\s+cent(?:re|er)\s+)hours\s*(?:are|:|-)\s*([^.!?\n]{4,140})",
+    re.IGNORECASE,
+)
+_CONTACT_HOURS_OPEN_RE = re.compile(
+    r"\b(?:open|available)\s+((?:(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|weekdays?|weekends?|7\s*days|every\s*day|daily|24\s*/\s*7|24\s*hours?)[^.!?\n]{0,120})|(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)\s*(?:to|-|–)\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)[^.!?\n]{0,80}))",
+    re.IGNORECASE,
+)
+
+
+def extract_contact_hours_from_text(text: str) -> str:
+    """Extract a concise published contact/opening hours string from IVR/summary text, if present."""
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return ""
+    for pattern in (_CONTACT_HOURS_LABELED_RE, _CONTACT_HOURS_OPEN_RE):
+        m = pattern.search(cleaned)
+        if not m:
+            continue
+        candidate = m.group(1).strip(" ,;:-")
+        if candidate and _CONTACT_HOURS_TIME_HINT_RE.search(candidate):
+            return candidate[:140]
+    return ""
+
+
 class ManagedSession:
     """Mutable runtime state wrapper for an active or completed customer service session."""
 
@@ -212,10 +241,18 @@ class SessionManager:
                 downloaded = [
                     str(p) for p in (session.driver_context.get("downloaded_files") or []) if p
                 ]
-                if downloaded:
+                extracted_hours = extract_contact_hours_from_text(summary)
+                if not extracted_hours:
+                    for turn in reversed(session.status.transcript[-20:]):
+                        if turn.speaker in ("remote_automation", "remote_human"):
+                            extracted_hours = extract_contact_hours_from_text(turn.text)
+                            if extracted_hours:
+                                break
+                if downloaded or extracted_hours:
                     self._case_store.update_case(
                         session.brief.case_id,
-                        attachments=downloaded,
+                        attachments=downloaded if downloaded else None,
+                        references={"contact_hours": extracted_hours} if extracted_hours else None,
                     )
                 self._case_store.record_event(
                     session.brief.case_id,
