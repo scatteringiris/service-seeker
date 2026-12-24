@@ -96,6 +96,7 @@ from unhold.channels.voice.hold_gate import (
 )
 from unhold.channels.voice.prompts import build_voice_system_instructions
 from unhold.config import Settings
+from unhold.core.loop_detector import IVR_MENU_PATTERNS
 from unhold.core.models import TERMINAL_STATES, SessionState, SessionStatus, utc_now
 from unhold.core.session_manager import ManagedSession
 
@@ -1097,6 +1098,20 @@ def _collect_current_ivr_menu_lines(
     return lines
 
 
+def _is_effective_keypad_menu(
+    session: ManagedSession,
+    latest_text: str,
+    is_keypad: bool,
+) -> bool:
+    """Return True if the current menu epoch has any keypad prompt (protects trailing filler lines)."""
+    if is_keypad:
+        return True
+    return any(
+        any(p.search(line) for p in IVR_MENU_PATTERNS)
+        for line in _collect_current_ivr_menu_lines(session, latest_text)
+    )
+
+
 def _should_skip_duplicate_fallback_dtmf(
     session: ManagedSession,
     digits: str,
@@ -1875,11 +1890,16 @@ async def run_voice_pipeline(
     ) -> tuple[str, Callable[[], Awaitable[None]] | None]:
         """Record and send DTMF digits via the active transport (SIP RFC2833, Twilio TwiML, or frame)."""
         session.record_dtmf(cleaned)
+        now_sent = time.monotonic()
+        transcript_idx = len(session.status.transcript)
         session.driver_context["prev_ivr_menu_transcript_start_idx"] = session.driver_context.get(
             "ivr_menu_transcript_start_idx", 0
         )
-        session.driver_context["ivr_menu_transcript_start_idx"] = len(session.status.transcript)
-        session.driver_context["last_dtmf_sent_at"] = time.monotonic()
+        session.driver_context["ivr_menu_transcript_start_idx"] = transcript_idx
+        session.driver_context["last_dtmf_sent_at"] = now_sent
+        session.driver_context["last_fallback_dtmf"] = cleaned
+        session.driver_context["last_fallback_dtmf_at"] = now_sent
+        session.driver_context["last_fallback_dtmf_transcript_idx"] = transcript_idx
         if reason:
             session.record_action("dtmf_reason", f"{cleaned}: {reason}")
 
@@ -2620,13 +2640,8 @@ async def run_voice_pipeline(
                         now_dtmf = time.monotonic()
                         if _should_skip_duplicate_fallback_dtmf(session, digits, now_dtmf):
                             return
-                        session.driver_context["last_fallback_dtmf"] = digits
-                        session.driver_context["last_fallback_dtmf_at"] = now_dtmf
                         transport_name, deferred_task = await _dispatch_dtmf(
                             digits, reason, push_frame_fn=llm_switcher.push_frame
-                        )
-                        session.driver_context["last_fallback_dtmf_transcript_idx"] = len(
-                            session.status.transcript
                         )
                         if deferred_task is not None:
                             _spawn_background_task(deferred_task())
@@ -2647,6 +2662,7 @@ async def run_voice_pipeline(
                         f"[Voice] Hybrid keypad+voice IVR falling through to spoken reply "
                         f"({reason})"
                     )
+                    session.driver_context["suppress_tts_for_keypad_ivr"] = False
                     cue = (
                         f"[AUTOMATED HYBRID IVR PROMPT]: {fenced_text}\n"
                         f"{untrusted_note}\n"
@@ -2665,12 +2681,16 @@ async def run_voice_pipeline(
             else:
                 return
 
+        session.driver_context["suppress_tts_for_keypad_ivr"] = False
         cue = (
             f"[AUTOMATED VOICE IVR PROMPT]: {fenced_text}\n"
             f"{untrusted_note}\n"
-            f"You are in Phase A (NAVIGATING_AUTOMATION). Respond out loud with ONLY the "
-            f"concise 2 to 4 word phrase requested by the automated system toward your "
-            f"Routing Goal ({session.brief.routing_goal}), then stop immediately."
+            f"You are in Phase A (NAVIGATING_AUTOMATION). If this automated utterance is only a "
+            f"welcome greeting, notice, or incomplete statement that has NOT asked you a question "
+            f"or asked you to say anything yet, call `stay_silent()` immediately with ZERO spoken "
+            f"words. Otherwise, respond out loud with ONLY the concise 2 to 4 word phrase "
+            f"requested by the automated system toward your Routing Goal "
+            f"({session.brief.routing_goal}), then stop immediately."
         )
         try:
             await inject_realtime_prompt(llm_switcher.active_llm, cue, speak=True)
@@ -2772,21 +2792,24 @@ async def run_voice_pipeline(
         keypad_fallback_task_ref[0] = None
 
     async def _on_keypad_ivr_debounced(text: str, is_keypad: bool) -> None:
-        """Coalesced keypad DTMF resolver for both gpt-live and gpt-realtime modes.
+        """Coalesced keypad/voice IVR resolver for both gpt-live and gpt-realtime modes.
 
         Cancels any earlier pending timer on every new menu chunk so long menus never
-        stampede parallel LLM calls, waits briefly for in-flight STT (not the whole
-        30s menu, preserving fast barge-in on clear matches), and handles spoken IVRs
-        in gpt-realtime mode.
+        stampede parallel LLM calls, preserves keypad mode when trailing non-keypad
+        filler ("Please make your selection now") follows a keypad option, waits
+        briefly for in-flight STT (preserving fast barge-in on clear matches), and
+        debounces non-keypad welcome banners in gpt-realtime mode.
         """
         _cancel_keypad_fallback()
-        if not is_keypad:
-            if not llm_switcher.is_live:
-                await _on_ivr_prompt(text, False)
+        effective_is_keypad = _is_effective_keypad_menu(session, text, is_keypad)
+        if not effective_is_keypad and llm_switcher.is_live:
             return
 
         dtmf_before = len(session.status.dtmf_history)
-        debounce_secs = 1.8 if llm_switcher.is_live else 0.6
+        if effective_is_keypad:
+            debounce_secs = 1.8 if llm_switcher.is_live else 0.6
+        else:
+            debounce_secs = 0.9
 
         async def _delayed_check() -> None:
             try:
@@ -2800,7 +2823,7 @@ async def run_voice_pipeline(
                     or len(session.status.dtmf_history) != dtmf_before
                 ):
                     return
-                await _on_ivr_prompt(text, True)
+                await _on_ivr_prompt(text, effective_is_keypad)
             except asyncio.CancelledError:
                 return
 

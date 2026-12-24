@@ -1264,3 +1264,37 @@ def test_ivr_invalid_entry_rolls_back_menu_boundary():
     assert "For motor claims press 1." in lines
     assert "For home claims press 2." in lines
     assert retry_text in lines
+
+
+def test_effective_keypad_menu_survives_trailing_non_keypad_sentence():
+    """Trailing filler ('Please make your selection now') must keep keypad mode active."""
+    from unhold.channels.voice.pipeline import _is_effective_keypad_menu
+    from unhold.core.models import CaseBrief, ChannelType
+    from unhold.core.session_manager import ManagedSession
+
+    session = ManagedSession(
+        brief=CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+611300555019",
+            company_name="Acme Insurance",
+            routing_goal="Reach claims",
+            resolution_goal="Check claim status",
+        )
+    )
+    # Pure welcome banner with no prior keypad prompt -> not keypad
+    session.add_transcript("remote_automation", "Welcome to Acme Insurance.")
+    assert _is_effective_keypad_menu(session, "Welcome to Acme Insurance.", False) is False
+
+    # Keypad option arrives, followed by a non-keypad trailing prompt -> still keypad!
+    session.add_transcript("remote_automation", "For existing claims, press 2.")
+    session.add_transcript("remote_automation", "Please make your selection now.")
+    assert _is_effective_keypad_menu(session, "Please make your selection now.", False) is True
+
+    # After DTMF press advances epoch, a pure voice prompt in the next menu is not keypad
+    session.record_dtmf("2")
+    session.driver_context["ivr_menu_transcript_start_idx"] = len(session.status.transcript)
+    session.add_transcript("remote_automation", "Tell me in a few words why you are calling.")
+    assert (
+        _is_effective_keypad_menu(session, "Tell me in a few words why you are calling.", False)
+        is False
+    )
