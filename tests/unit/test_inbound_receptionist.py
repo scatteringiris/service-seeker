@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from twilio.request_validator import RequestValidator
@@ -504,3 +507,128 @@ def test_inbound_voice_ringback_prewarm_delivers_instant_greeting() -> None:
             assert greeting_frame["streamSid"] == "MZ_LIVE_STREAM_99"
             assert greeting_frame["media"]["payload"] == "PREWARMED_PEARL_AUDIO"
         assert runner_calls == 1  # Reused the pre-warmed pipeline; did not spawn a second one!
+
+
+@pytest.mark.asyncio
+async def test_inbound_tier1_verifies_case_reference_phone_and_exposes_next_action_and_preferences(
+    tmp_path: Path,
+) -> None:
+    """Case references phone numbers verify on Tier 1 in 0 ms and return next_action + full preferences."""
+    from unhold.channels.voice.caller_verify import verify_caller_and_get_task_context
+    from unhold.core.case_store import CaseStore
+
+    settings = Settings(
+        cases_state_file=str(tmp_path / "cases.json"),
+        known_callers_file=str(tmp_path / "known_callers.json"),
+        profile_path=str(tmp_path / "missing_profile.yaml"),
+    )
+    case_store = CaseStore(settings.cases_state_file)
+    mgr = SessionManager(settings=settings, case_store=case_store)
+    long_prefs = (
+        "Prefer dropping off vehicle on Mon 12 Jan or Tue 13 Jan morning between 8:00 AM and 9:30 AM; "
+        "require a courtesy vehicle/hire car for the duration of the bonnet respray and cannot do Thu 15 Jan."
+    )
+    case_store.create_case(
+        company_name="Vero Insurance",
+        aliases=["Capital S.M.A.R.T Repairs Mascot", "Capital SMART"],
+        title="Bonnet Paint Warranty (Claim K003475082)",
+        overall_goal="Book bonnet strip and respray with courtesy car.",
+        next_action="Await callback from Renee on 6 Jan to book repairs.",
+        references={
+            "claim_number": "K003475082",
+            "capital_smart_mascot_phone_current": "(02) 7258 4077",
+            "booking_preferences": long_prefs,
+        },
+    )
+
+    web_called = False
+
+    async def _should_not_run(**_kwargs: Any) -> tuple[bool, str]:
+        nonlocal web_called
+        web_called = True
+        return False, "should_not_run"
+
+    res = await verify_caller_and_get_task_context(
+        caller_number="+61272584077",
+        organisation="Capital S.M.A.R.T",
+        session_manager=mgr,
+        settings=settings,
+        web_verify_fn=_should_not_run,
+    )
+    assert res.verified is True
+    assert res.tier == "tier1_known_number"
+    assert web_called is False
+    assert res.task_context is not None
+    assert "6 Jan" in res.task_context["next_action"]
+    assert res.task_context["safe_references"]["booking_preferences"] == long_prefs
+
+
+@pytest.mark.asyncio
+async def test_inbound_tier2_queries_matched_alias_first_and_calendar_helper_strips_titles(
+    tmp_path: Path,
+) -> None:
+    """Tier-2 web lookup checks the matched alias before primary company; calendar helper hides titles."""
+    from unhold.channels.voice.caller_verify import verify_caller_and_get_task_context
+    from unhold.channels.voice.inbound import fetch_safe_inbound_calendar_availability
+    from unhold.core.case_store import CaseStore
+
+    settings = Settings(
+        cases_state_file=str(tmp_path / "cases.json"),
+        known_callers_file=str(tmp_path / "known_callers.json"),
+        profile_path=str(tmp_path / "missing_profile.yaml"),
+    )
+    case_store = CaseStore(settings.cases_state_file)
+    mgr = SessionManager(settings=settings, case_store=case_store)
+    case_store.create_case(
+        company_name="Vero Insurance",
+        aliases=["Capital S.M.A.R.T Repairs Ingleburn"],
+        title="Bonnet Paint Warranty",
+        overall_goal="Book repair",
+    )
+
+    orgs_queried: list[str] = []
+
+    async def _fake_web_verify(
+        *, caller_number: str, organisation: str, settings: Settings
+    ) -> tuple[bool, str]:
+        orgs_queried.append(organisation)
+        return ("Ingleburn" in organisation, "Matched repair centre")
+
+    res = await verify_caller_and_get_task_context(
+        caller_number="+61299998888",
+        organisation="Capital S.M.A.R.T Repairs Ingleburn",
+        session_manager=mgr,
+        settings=settings,
+        web_verify_fn=_fake_web_verify,
+    )
+    assert res.verified is True
+    assert res.tier == "tier2_web_verified"
+    assert orgs_queried == ["Capital S.M.A.R.T Repairs Ingleburn"]
+
+    class _FakeCalClient:
+        async def get_availability(self, days_ahead: int = 14) -> dict[str, Any]:
+            return {
+                "source": "freebusy",
+                "timezone": "Australia/Sydney",
+                "availability_summary": "Open weekday business-hours windows: Mon 12 Jan 8:00 AM–5:00 PM",
+                "explicit_windows": [],
+                "freebusy_windows": [
+                    {
+                        "start": "2027-01-12T08:00:00+11:00",
+                        "end": "2027-01-12T17:00:00+11:00",
+                        "label": "Mon 12 Jan 8:00 AM–5:00 PM",
+                    }
+                ],
+                "work_diary_note": "Personal & family iCloud calendars checked (work diary is NOT included).",
+                "raw_private_events": [{"summary": "Secret Dentist Appointment"}],
+            }
+
+    cal = await fetch_safe_inbound_calendar_availability(
+        settings=settings,
+        days_ahead=14,
+        calendar_client=_FakeCalClient(),
+    )
+    assert cal["available"] is True
+    assert "Mon 12 Jan 8:00 AM–5:00 PM" in cal["open_personal_windows"]
+    assert "Secret Dentist" not in json.dumps(cal)
+    assert "work diary" in cal["work_diary_note"].lower()

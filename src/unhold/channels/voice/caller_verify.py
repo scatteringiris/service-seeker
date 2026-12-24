@@ -314,30 +314,40 @@ def _extract_case_reference_tokens(case: ServiceCase) -> set[str]:
     return tokens
 
 
+_EXTENDED_REF_KEY_RE = re.compile(
+    r"(?:availab|prefer|booking|schedule|window|hours|courtesy|hire|notes|instruction)",
+    re.IGNORECASE,
+)
+
+
 def build_safe_verified_case_context(case: ServiceCase) -> dict[str, Any]:
     """Build a strictly non-PII task context payload from a persistent multi-channel Case."""
-    safe_refs = {
-        k: _scrub_pii_from_text(str(v), max_len=120)
-        for k, v in (case.references or {}).items()
-        if not _SENSITIVE_FACT_KEY_RE.search(k)
-    }
+    safe_refs: dict[str, str] = {}
+    for k, v in (case.references or {}).items():
+        if _SENSITIVE_FACT_KEY_RE.search(k):
+            continue
+        limit = 400 if _EXTENDED_REF_KEY_RE.search(k) else 120
+        safe_refs[k] = _scrub_pii_from_text(str(v), max_len=limit)
     # Never echo unverified inbound events back into live context
     recent_events = [
-        f"{ev.timestamp.strftime('%Y-%m-%d')} [{ev.channel}] {_scrub_pii_from_text(ev.summary, max_len=160)}"
+        f"{ev.timestamp.strftime('%Y-%m-%d')} [{ev.channel}] {_scrub_pii_from_text(ev.summary, max_len=260)}"
         for ev in case.timeline
         if ev.event_type != "session_started"
         and ev.summary.strip()
         and not ev.metadata.get("unverified")
-    ][-4:]
-    return {
+    ][-5:]
+    ctx: dict[str, Any] = {
         "case_id": case.case_id,
         "company_name": _scrub_pii_from_text(case.company_name, max_len=120),
         "title": _scrub_pii_from_text(case.title, max_len=140),
         "status": case.status.value,
-        "overall_goal": _scrub_pii_from_text(case.overall_goal, max_len=360),
+        "overall_goal": _scrub_pii_from_text(case.overall_goal, max_len=400),
         "safe_references": safe_refs,
         "recent_history": recent_events,
     }
+    if (case.next_action or "").strip():
+        ctx["next_action"] = _scrub_pii_from_text(case.next_action, max_len=360)
+    return ctx
 
 
 def _reference_matches_session(reference_number: str, session: ManagedSession) -> bool:
@@ -493,17 +503,25 @@ async def verify_caller_and_get_task_context(
 
     cutoff = datetime.now(UTC) - _RECENT_TASK_WINDOW
     # Match against BOTH persistent open Cases (including aliases!) and in-memory sessions.
-    # Each entry: (score, updated_at, kind, obj, matched_org_name)
-    scored_candidates: list[tuple[float, datetime, str, Any, str]] = []
+    # Each entry: (score, updated_at, kind, obj, primary_company_name, matched_org_name)
+    scored_candidates: list[tuple[float, datetime, str, Any, str, str]] = []
     if session_manager.case_store is not None:
         for case in session_manager.case_store.list_cases(open_only=True):
             updated = case.updated_at
             if updated.tzinfo is None:
                 updated = updated.replace(tzinfo=UTC)
             names = [case.company_name, *case.aliases]
-            best_score = max((_org_match_score(n, org_clean) for n in names), default=0.0)
+            best_name = case.company_name
+            best_score = 0.0
+            for n in names:
+                sc = _org_match_score(n, org_clean)
+                if sc > best_score:
+                    best_score = sc
+                    best_name = n
             if best_score >= 0.5:
-                scored_candidates.append((best_score, updated, "case", case, case.company_name))
+                scored_candidates.append(
+                    (best_score, updated, "case", case, case.company_name, best_name)
+                )
 
     for sess in session_manager._sessions.values():
         if sess.driver_context.get("inbound") or sess.brief.company_name.startswith("Inbound Call"):
@@ -516,14 +534,23 @@ async def verify_caller_and_get_task_context(
             continue
         score = _org_match_score(sess.brief.company_name, org_clean)
         if score >= 0.5:
-            scored_candidates.append((score, updated, "session", sess, sess.brief.company_name))
+            scored_candidates.append(
+                (
+                    score,
+                    updated,
+                    "session",
+                    sess,
+                    sess.brief.company_name,
+                    sess.brief.company_name,
+                )
+            )
 
     if not scored_candidates:
         return CallerVerificationResult(matched=False, verified=False, reason="no_matching_task")
 
     # Pick the BEST-matching organisation first, breaking ties by most recently updated
     scored_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    _, _, best_kind, best_obj, best_company = scored_candidates[0]
+    _, _, best_kind, best_obj, best_company, best_matched_name = scored_candidates[0]
     norm_caller = normalize_au_phone(caller_number)
     has_valid_cli = bool(
         norm_caller
@@ -539,7 +566,7 @@ async def verify_caller_and_get_task_context(
             return build_safe_verified_case_context(best_obj)
         return build_safe_verified_task_context(best_obj)
 
-    # Tier 1 (0 ms): Known/mined numbers from profile.yaml, session target, or KnownCallersStore
+    # Tier 1 (0 ms): Known/mined numbers from profile.yaml, Case references, session target, or KnownCallersStore
     if has_valid_cli:
         org_names_to_check = (
             [best_obj.company_name, *best_obj.aliases] if best_kind == "case" else [best_company]
@@ -548,7 +575,13 @@ async def verify_caller_and_get_task_context(
         for name in org_names_to_check:
             known_nums |= _collect_profile_numbers_for_org(settings, name)
             known_nums |= store.numbers_for_org(name)
-        if best_kind == "session":
+        if best_kind == "case":
+            for k, v in (best_obj.references or {}).items():
+                if not re.search(
+                    r"(?:owner|customer|caller|personal|my_|home_|private)", k, re.IGNORECASE
+                ):
+                    known_nums |= extract_au_phone_numbers(str(v))
+        elif best_kind == "session":
             known_nums |= extract_au_phone_numbers(best_obj.brief.target)
         if norm_caller in known_nums:
             return CallerVerificationResult(
@@ -592,23 +625,27 @@ async def verify_caller_and_get_task_context(
             recent_fails.append(now_m)
             _tier3_task_failures[task_key] = recent_fails
 
-    # Tier 2 (~1-2s): Live web search verification on Caller ID (stored under matched company key!)
+    # Tier 2 (~1-2s): Live web search verification on Caller ID (preferring the exact matched alias!)
     if has_valid_cli:
         verifier = web_verify_fn or default_web_verify_caller
-        ok, reason = await verifier(
-            caller_number=norm_caller,
-            organisation=best_company,
-            settings=settings,
-        )
-        if ok:
-            store.record_numbers(best_company, {norm_caller})
-            return CallerVerificationResult(
-                matched=True,
-                verified=True,
-                tier="tier2_web_verified",
-                reason=reason or "Verified via web lookup",
-                task_context=_build_context(),
+        tier2_orgs = [best_matched_name]
+        if best_company and best_company.lower() != best_matched_name.lower():
+            tier2_orgs.append(best_company)
+        for target_org in tier2_orgs:
+            ok, reason = await verifier(
+                caller_number=norm_caller,
+                organisation=target_org,
+                settings=settings,
             )
+            if ok:
+                store.record_numbers(target_org, {norm_caller})
+                return CallerVerificationResult(
+                    matched=True,
+                    verified=True,
+                    tier="tier2_web_verified",
+                    reason=reason or "Verified via web lookup",
+                    task_context=_build_context(),
+                )
 
     return CallerVerificationResult(
         matched=True,
