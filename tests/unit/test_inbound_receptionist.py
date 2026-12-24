@@ -577,6 +577,29 @@ async def test_inbound_tier1_verifies_case_reference_phone_and_exposes_next_acti
     )
     assert spoof_res.verified is False
 
+    # Exact-only fallback when org name misses: known Tier-1 CLI still unlocks Case!
+    cli_fb = await verify_caller_and_get_task_context(
+        caller_number="+61272584077",
+        organisation="the smash shop down the road",
+        session_manager=mgr,
+        settings=settings,
+        web_verify_fn=_should_not_run,
+    )
+    assert cli_fb.verified is True
+    assert cli_fb.tier == "tier1_known_number"
+
+    # Exact-only fallback when org name misses: exact Tier-3 reference token still unlocks Case!
+    ref_fb = await verify_caller_and_get_task_context(
+        caller_number="+61290009999",
+        organisation="the smash shop down the road",
+        reference_number="K003475082",
+        session_manager=mgr,
+        settings=settings,
+        web_verify_fn=_should_not_run,
+    )
+    assert ref_fb.verified is True
+    assert ref_fb.tier == "tier3_reference_match"
+
 
 @pytest.mark.asyncio
 async def test_inbound_tier2_queries_matched_alias_first_and_calendar_helper_strips_titles(
