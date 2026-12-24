@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket, status
+from loguru import logger
 
 from unhold.channels.voice.pipeline import run_voice_pipeline
 from unhold.channels.voice.sip_bridge import SipBridgeHub
@@ -211,6 +212,38 @@ def create_voice_router(
             session.status.provider_sid = call_sid
 
         session.record_action("twilio_call_status", f"CallStatus={call_status}")
+
+        if call_status in ("busy", "no-answer", "failed", "canceled", "completed"):
+            stashed_rec = session.driver_context.pop("twiml_dtmf_recorder", None)
+            session.driver_context.pop("twiml_dtmf_reconnect_until", None)
+            if (
+                stashed_rec is not None
+                and hasattr(stashed_rec, "has_audio")
+                and stashed_rec.has_audio()
+                and not session.status.recording_path
+                and resolved_settings.recordings_dir
+            ):
+                try:
+                    import asyncio
+                    from pathlib import Path
+
+                    from unhold.channels.voice.pipeline import (
+                        _build_recording_stem,
+                        _save_recorder_artifacts,
+                    )
+
+                    saved_path = await asyncio.to_thread(
+                        _save_recorder_artifacts,
+                        Path(resolved_settings.recordings_dir).expanduser(),
+                        _build_recording_stem(session),
+                        session.status.model_copy(deep=True),
+                        stashed_rec,
+                    )
+                    if saved_path is not None:
+                        session.status.recording_path = str(saved_path)
+                        session.record_action("call_recorded", str(saved_path))
+                except Exception as exc:
+                    logger.warning(f"[Webhook] Failed saving stashed DTMF recorder: {exc}")
 
         if session.status.state not in TERMINAL_STATES:
             if call_status in ("busy", "no-answer", "failed"):

@@ -1820,6 +1820,7 @@ async def run_voice_pipeline(
 
     # Clear any pending TwiML <Play digits> reconnect flag now that the new stream attached,
     # and reuse the stashed stereo recorder so audio is continuous across DTMF reconnects.
+    twiml_reconnect_initiated_by_this_ws = False
     session.driver_context.pop("twiml_dtmf_reconnect_until", None)
     stashed_recorder = session.driver_context.pop("twiml_dtmf_recorder", None)
     recorder: _StereoCallRecorder | None = (
@@ -1986,16 +1987,20 @@ async def run_voice_pipeline(
                 "  </Connect>\n"
                 "</Response>"
             )
+            nonlocal twiml_reconnect_initiated_by_this_ws
             try:
                 # Twilio closes Media Stream WS #1 to execute <Play digits>, then opens WS #2.
-                # Mark the reconnect window and stash the recorder so finally: does not mark
-                # the active call FAILED or finalize the recording mid-IVR.
+                # Mark the reconnect on BOTH this local invocation (immune to WS #2 popping
+                # shared context early) and session.driver_context, and stash the recorder so
+                # finally: does not mark the active call FAILED or finalize audio mid-IVR.
+                twiml_reconnect_initiated_by_this_ws = True
                 session.driver_context["twiml_dtmf_reconnect_until"] = time.monotonic() + 12.0
                 if recorder is not None:
                     session.driver_context["twiml_dtmf_recorder"] = recorder
                 client = create_twilio_client(settings)
                 await asyncio.to_thread(lambda: client.calls(call_sid).update(twiml=twiml))
             except Exception as exc:
+                twiml_reconnect_initiated_by_this_ws = False
                 session.driver_context.pop("twiml_dtmf_reconnect_until", None)
                 session.driver_context.pop("twiml_dtmf_recorder", None)
                 logger.warning(f"[Voice] Twilio TwiML DTMF failed for {cleaned}: {exc}")
@@ -2451,6 +2456,8 @@ async def run_voice_pipeline(
             f"\n\nCALL PROGRESS NOTE: You have already pressed DTMF digits "
             f"{session.status.dtmf_history} on the IVR menu."
         )
+    if any(t.speaker == "remote_human" for t in session.status.transcript):
+        system_instruction += f"\n\n{build_realtime_rehydration_context(session)}"
 
     resolved_voice_model = settings.openai_realtime_model
     is_live_mode = resolved_voice_model.strip().lower().startswith("gpt-live")
@@ -3233,9 +3240,7 @@ async def run_voice_pipeline(
         for bg_task in list(background_tasks):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await bg_task
-        reconnecting_for_dtmf = time.monotonic() < float(
-            session.driver_context.get("twiml_dtmf_reconnect_until", 0.0)
-        )
+        reconnecting_for_dtmf = twiml_reconnect_initiated_by_this_ws
         # 1. Save stereo WAV + initial JSON transcript FIRST (before any external network call)
         #    so task cancellation or a slow OpenAI summary retry can NEVER lose the audio recording.
         #    Skip during a Twilio <Play digits> WebSocket reconnect (WS #2 reuses the stashed recorder).
