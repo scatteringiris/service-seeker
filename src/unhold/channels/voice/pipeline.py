@@ -1804,6 +1804,10 @@ async def run_voice_pipeline(
     settings: Settings,
     stream_sid: str,
     call_sid: str,
+    *,
+    stt_service: FrameProcessor | None = None,
+    initial_llm_override: Any | None = None,
+    classifier_openai_override: Any | None = None,
 ) -> None:
     """Build and run the Pipecat voice pipeline for an active Twilio Media Stream."""
     background_tasks: set[asyncio.Task[Any]] = set()
@@ -1814,13 +1818,32 @@ async def run_voice_pipeline(
         bg_task.add_done_callback(background_tasks.discard)
         return bg_task
 
+    # Clear any pending TwiML <Play digits> reconnect flag now that the new stream attached,
+    # and reuse the stashed stereo recorder so audio is continuous across DTMF reconnects.
+    session.driver_context.pop("twiml_dtmf_reconnect_until", None)
+    stashed_recorder = session.driver_context.pop("twiml_dtmf_recorder", None)
+    recorder: _StereoCallRecorder | None = (
+        stashed_recorder
+        if isinstance(stashed_recorder, _StereoCallRecorder)
+        else (
+            _StereoCallRecorder(sample_rate=8000)
+            if (settings.record_calls and settings.recordings_dir)
+            else None
+        )
+    )
+
     classifier_http: httpx.AsyncClient | None = (
         httpx.AsyncClient(timeout=1.5) if settings.gemini_api_key else None
     )
-    classifier_openai: AsyncOpenAI | None = (
-        AsyncOpenAI(api_key=settings.openai_api_key, timeout=1.8)
-        if settings.openai_api_key
-        else None
+    owns_classifier_openai = classifier_openai_override is None
+    classifier_openai: Any | None = (
+        classifier_openai_override
+        if classifier_openai_override is not None
+        else (
+            AsyncOpenAI(api_key=settings.openai_api_key, timeout=1.8)
+            if settings.openai_api_key
+            else None
+        )
     )
 
     serializer = _build_twilio_serializer(
@@ -1844,7 +1867,9 @@ async def run_voice_pipeline(
         hangup_twilio_call,
     )
 
-    conference_bridge = ConferenceBridgeWebSocket(websocket, rep_stream_sid=stream_sid)
+    conference_bridge = ConferenceBridgeWebSocket(
+        websocket, rep_stream_sid=stream_sid, recorder=recorder
+    )
     session.driver_context["conference_bridge"] = conference_bridge
 
     transport = FastAPIWebsocketTransport(
@@ -1875,11 +1900,15 @@ async def run_voice_pipeline(
 
     out_transport._write_dtmf_audio = _chunked_write_dtmf_audio  # type: ignore[method-assign]
 
-    stt = OpenAISTTService(
-        model=settings.openai_stt_model,
-        api_key=settings.openai_api_key,
-    )
-    stt._push_empty_transcripts = True
+    stt: FrameProcessor
+    if stt_service is not None:
+        stt = stt_service
+    else:
+        stt = OpenAISTTService(
+            model=settings.openai_stt_model,
+            api_key=settings.openai_api_key,
+        )
+        stt._push_empty_transcripts = True
     _set_server_semantic_vad_ref: list[Any] = [None]
 
     async def _dispatch_dtmf(
@@ -1958,9 +1987,17 @@ async def run_voice_pipeline(
                 "</Response>"
             )
             try:
+                # Twilio closes Media Stream WS #1 to execute <Play digits>, then opens WS #2.
+                # Mark the reconnect window and stash the recorder so finally: does not mark
+                # the active call FAILED or finalize the recording mid-IVR.
+                session.driver_context["twiml_dtmf_reconnect_until"] = time.monotonic() + 12.0
+                if recorder is not None:
+                    session.driver_context["twiml_dtmf_recorder"] = recorder
                 client = create_twilio_client(settings)
                 await asyncio.to_thread(lambda: client.calls(call_sid).update(twiml=twiml))
             except Exception as exc:
+                session.driver_context.pop("twiml_dtmf_reconnect_until", None)
+                session.driver_context.pop("twiml_dtmf_recorder", None)
                 logger.warning(f"[Voice] Twilio TwiML DTMF failed for {cleaned}: {exc}")
                 session.record_action(
                     "dtmf_error", f"Twilio TwiML DTMF failed for {cleaned}: {exc}"
@@ -2444,8 +2481,12 @@ async def run_voice_pipeline(
         svc._llm_needs_conversation_setup = False
         return svc
 
-    initial_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService
-    if is_live_mode:
+    initial_llm: Any
+    if initial_llm_override is not None:
+        initial_llm = initial_llm_override
+        if hasattr(initial_llm, "_sync_registered_tool_handlers"):
+            initial_llm._sync_registered_tool_handlers(live_tools if is_live_mode else tools)
+    elif is_live_mode:
         initial_llm = OpenAILiveLLMService(
             api_key=settings.openai_api_key,
             settings=OpenAILiveLLMService.Settings(
@@ -2806,7 +2847,10 @@ async def run_voice_pipeline(
             return
 
         dtmf_before = len(session.status.dtmf_history)
-        if effective_is_keypad:
+        debounce_override = session.driver_context.get("ivr_keypad_debounce_secs")
+        if debounce_override is not None:
+            debounce_secs = max(0.0, float(debounce_override))
+        elif effective_is_keypad:
             debounce_secs = 1.8 if llm_switcher.is_live else 0.6
         else:
             debounce_secs = 0.9
@@ -2937,13 +2981,6 @@ async def run_voice_pipeline(
         ):
             session.driver_context["closing_armed"] = True
             _schedule_closing_hangup(4.5, f"Agent said farewell: {cleaned}")
-
-    recorder: _StereoCallRecorder | None = (
-        _StereoCallRecorder(sample_rate=8000)
-        if (settings.record_calls and settings.recordings_dir)
-        else None
-    )
-    conference_bridge._recorder = recorder
 
     pipeline_processors: list[FrameProcessor] = [transport.input()]
     if recorder is not None:
@@ -3196,11 +3233,20 @@ async def run_voice_pipeline(
         for bg_task in list(background_tasks):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await bg_task
+        reconnecting_for_dtmf = time.monotonic() < float(
+            session.driver_context.get("twiml_dtmf_reconnect_until", 0.0)
+        )
         # 1. Save stereo WAV + initial JSON transcript FIRST (before any external network call)
         #    so task cancellation or a slow OpenAI summary retry can NEVER lose the audio recording.
+        #    Skip during a Twilio <Play digits> WebSocket reconnect (WS #2 reuses the stashed recorder).
         saved_recording_dir: Path | None = None
         saved_recording_stem: str | None = None
-        if recorder is not None and recorder.has_audio() and settings.recordings_dir:
+        if (
+            not reconnecting_for_dtmf
+            and recorder is not None
+            and recorder.has_audio()
+            and settings.recordings_dir
+        ):
             try:
                 saved_recording_dir = Path(settings.recordings_dir).expanduser()
                 saved_recording_stem = _build_recording_stem(session)
@@ -3220,7 +3266,8 @@ async def run_voice_pipeline(
 
         # 2. Post-call transcript summary (updates outcome_summary and refreshes the JSON sidecar)
         if (
-            session.status.state not in TERMINAL_STATES
+            not reconnecting_for_dtmf
+            and session.status.state not in TERMINAL_STATES
             and session.status.transcript
             and settings.openai_api_key
         ):
@@ -3259,8 +3306,10 @@ async def run_voice_pipeline(
         if session.driver_context.get("pipeline_task") is task:
             session.driver_context.pop("pipeline_task", None)
             session.driver_context.pop("realtime_llm", None)
-        if session.status.state not in TERMINAL_STATES and session.driver_context.get(
-            "remote_hangup_detail"
+        if (
+            not reconnecting_for_dtmf
+            and session.status.state not in TERMINAL_STATES
+            and session.driver_context.get("remote_hangup_detail")
         ):
             hangup_detail = str(session.driver_context["remote_hangup_detail"])
             if not session.status.error_message:
@@ -3269,7 +3318,7 @@ async def run_voice_pipeline(
         if classifier_http is not None:
             with contextlib.suppress(Exception):
                 await classifier_http.aclose()
-        if classifier_openai is not None:
+        if classifier_openai is not None and owns_classifier_openai:
             with contextlib.suppress(Exception):
                 await classifier_openai.close()
         if call_sid.startswith("SIP_"):

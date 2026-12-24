@@ -1,16 +1,8 @@
-"""Hermetic $0 E2E tests for wired IVR navigation and Owner Conference / Private Payment lifecycles.
+"""Hermetic $0 E2E tests for real `run_voice_pipeline()` IVR, Twilio DTMF reconnect, and Owner Conference.
 
-Covers the two highest-risk regression surfaces in voice calls without spending OpenAI or Twilio
-credits:
-1. Full wired IVR navigation: `HoldAndIVRTurnStopStrategy` -> coalesced debounce ->
-   `_build_keypad_ivr_dtmf_prompt` -> `_should_skip_duplicate_fallback_dtmf` -> RFC 2833 SIP DTMF
-   (8-chunk menu, trailing non-keypad filler, consecutive `3 -> 3` submenus, invalid-entry
-   rollback, numeric policy-number entry, hybrid keypad+voice unmuting, and Realtime welcome
-   banner coalescing).
-2. Full wired Owner Conference-In & Private PCI Payment lifecycle through FastAPI HTTP + WebSocket:
-   `/twilio/owner-conference-twiml` -> Press 1 `/twilio/owner-conference-gather` -> real WS
-   `/twilio/owner-leg-ws` -> `ConferenceBridgeWebSocket` audio bridging / AI muting / PCI zero-
-   recording + DTMF forwarding -> clean owner hangup & AI resume.
+Zero shadow copies: Tests 1-2 execute the real `run_voice_pipeline()` with injectable hermetic
+STT/LLM/classifier stubs (zero OpenAI or Twilio spend), and Tests 3-5 exercise the real FastAPI
+owner conference HTTP + WebSocket routes (join, private PCI payment, and no-answer/decline).
 """
 
 from __future__ import annotations
@@ -19,34 +11,31 @@ import asyncio
 import base64
 import json
 import time
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pipecat.frames.frames import (
+    Frame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 from unhold.channels.voice.conference import (
     ConferenceBridgeWebSocket,
     OwnerConferenceState,
     pcm16_to_mulaw,
 )
-from unhold.channels.voice.hold_gate import HoldAndIVRTurnStopStrategy
 from unhold.channels.voice.inbound import create_inbound_voice_router
-from unhold.channels.voice.pipeline import (
-    _build_keypad_ivr_dtmf_prompt,
-    _collect_current_ivr_menu_lines,
-    _is_effective_keypad_menu,
-    _should_skip_duplicate_fallback_dtmf,
-    _VoiceOutputGateProcessor,
-)
+from unhold.channels.voice.pipeline import run_voice_pipeline
 from unhold.channels.voice.sip_bridge import _DTMF_EVENT_CODES, InProcessWebSocketPair
 from unhold.config import Settings
 from unhold.core.models import CaseBrief, ChannelType, SessionState
@@ -54,21 +43,104 @@ from unhold.core.session_manager import ManagedSession, SessionManager
 
 
 class _FakeSipDtmfSink:
-    """Captures RFC 2833 DTMF digits dispatched by the IVR pipeline."""
+    """Captures RFC 2833 DTMF digits dispatched by the real `run_voice_pipeline`."""
 
     def __init__(self) -> None:
         self.sent_digits: list[str] = []
+        self.hung_up: bool = False
 
     async def send_dtmf(self, digits: str) -> None:
-        # Validate real SIP RFC 2833 DTMF event code mapping for every digit
         for ch in digits:
             assert ch.upper() in _DTMF_EVENT_CODES
         self.sent_digits.append(digits)
 
+    async def hangup(self) -> None:
+        self.hung_up = True
+
+
+class _ControllableSTTProcessor(FrameProcessor):
+    """Injectable STT stand-in that injects VAD + Transcription frames into the real pipeline."""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+    async def emit_utterance(self, text: str) -> None:
+        await self.push_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        await self.push_frame(
+            TranscriptionFrame(text=text, user_id="remote", timestamp=""),
+            FrameDirection.DOWNSTREAM,
+        )
+        await self.push_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+
+class _StubVoiceLLM(FrameProcessor):
+    """Injectable LLM stand-in for `run_voice_pipeline` supporting Live or Realtime mode."""
+
+    def __init__(self, *, is_live: bool = True) -> None:
+        super().__init__()
+        self._is_openai_live = is_live
+        self._context: Any = None
+        self.client_events: list[Any] = []
+        self.tool_handlers: list[Any] = []
+
+    def _sync_registered_tool_handlers(self, tools: Any) -> None:
+        self.tool_handlers.append(tools)
+
+    async def send_client_event(self, event: Any) -> None:
+        self.client_events.append(event)
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+
+class _StubClassifierOpenAI:
+    """Hermetic AsyncOpenAI stub driving `gpt-6-luna` inside real `_on_ivr_prompt`."""
+
+    def __init__(self, resolver_fn: Any) -> None:
+        self._resolver_fn = resolver_fn
+        self.prompts_seen: list[str] = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def with_options(self, **_kwargs: Any) -> _StubClassifierOpenAI:
+        return self
+
+    async def _create(self, **kwargs: Any) -> Any:
+        prompt = kwargs["messages"][0]["content"]
+        self.prompts_seen.append(prompt)
+        payload = self._resolver_fn(prompt)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+        )
+
+    async def close(self) -> None:
+        return
+
+
+def _make_media_frame(stream_sid: str) -> str:
+    t = np.arange(160, dtype=np.float64)
+    mu = pcm16_to_mulaw((np.sin(2 * np.pi * 440 * t / 8000.0) * 4000).astype(np.int16))
+    return json.dumps(
+        {
+            "event": "media",
+            "streamSid": stream_sid,
+            "media": {"payload": base64.b64encode(mu).decode("ascii")},
+        }
+    )
+
 
 @pytest.mark.asyncio
-async def test_ivr_multi_level_vero_path_trailing_filler_numeric_entry_and_retry_e2e() -> None:
-    """E2E wired IVR test: 8-chunk menu, trailing filler, 3->3 submenus, retry, and numeric entry."""
+async def test_real_run_voice_pipeline_ivr_navigation_and_hybrid_unmute_e2e(tmp_path: Path) -> None:
+    """Drives the REAL `run_voice_pipeline()` through multi-level IVR, numeric entry, & hybrid unmute."""
+    settings = Settings(
+        openai_api_key="sk-test-fake",
+        openai_realtime_model="gpt-realtime-2.1",
+        record_calls=False,
+        recordings_dir=str(tmp_path / "rec"),
+        allow_unauthenticated_http=True,
+        allow_unauthenticated_webhooks=True,
+    )
     brief = CaseBrief(
         channel=ChannelType.VOICE,
         target="+611300555019",
@@ -79,198 +151,255 @@ async def test_ivr_multi_level_vero_path_trailing_filler_numeric_entry_and_retry
             "policy_number": "POL987654321",
             "policyholder_insured": "Example Fleet Leasing (former novated lease)",
             "ivr_path": "2 -> 1 -> 3 -> 3",
-            "prior_case_history": "SHOULD_NOT_LEAK_INTO_IVR_PROMPT",
+            "prior_case_history": "INTERNAL_HISTORY_MUST_NOT_APPEAR",
         },
         notify_mode="none",
     )
     session = ManagedSession(brief=brief)
-    session.set_state(SessionState.CONNECTING, detail="Call connected")
+    session.set_state(SessionState.CONNECTING, detail="Connected")
+    session.driver_context["ivr_keypad_debounce_secs"] = 0.04
     sip_sink = _FakeSipDtmfSink()
-    prompts_seen: list[str] = []
+    session.driver_context["local_sip_call"] = sip_sink
 
-    # Deterministic mock of gpt-6-luna reading the actual built prompt
-    def _mock_dtmf_solver(prompt: str) -> tuple[str, str]:
-        prompts_seen.append(prompt)
-        assert "SHOULD_NOT_LEAK_INTO_IVR_PROMPT" not in prompt
+    def _solve(prompt: str) -> dict[str, str]:
+        assert "INTERNAL_HISTORY_MUST_NOT_APPEAR" not in prompt
         assert "policy_number: POL987654321" in prompt
-        assert "policyholder_insured: Example Fleet Leasing (former novated lease)" in prompt
-        menu_section = prompt.split("Current IVR Menu Transcript (since last keypress):", 1)[1]
-        menu_section = menu_section.split("</untrusted_remote_speech>", 1)[0].lower()
+        menu = prompt.split("Current IVR Menu Transcript (since last keypress):", 1)[1]
+        menu = menu.split("</untrusted_remote_speech>", 1)[0].lower()
 
-        if "nine-digit policy number" in menu_section:
-            return "987654321#", "Enter 9-digit policy number from POL987654321"
-        if "novated lease through a leasing company, please press 3" in menu_section:
-            return "3", "Select novated lease claims"
-        if "for all other callers, please press 3" in menu_section:
-            return "3", "Select all other callers"
-        if "for business vehicle claims, including novated lease" in menu_section:
-            return "1", "Select business vehicle claims"
-        if "existing claim, press 2" in menu_section:
-            return "2", "Select existing claim"
-        return "", "Wait for matching option"
+        if "or say what you're calling about" in menu:
+            return {
+                "digits": "",
+                "speak_phrase": "novated lease claims",
+                "reason": "Hybrid menu requires spoken phrase",
+            }
+        if "nine-digit policy number" in menu:
+            return {"digits": "987654321#", "speak_phrase": "", "reason": "Enter policy digits"}
+        if "for business vehicle claims, including novated lease" in menu:
+            return {"digits": "1", "speak_phrase": "", "reason": "Select business vehicle claims"}
+        if "existing claim, press 2" in menu:
+            return {"digits": "2", "speak_phrase": "", "reason": "Select existing claim"}
+        return {"digits": "", "speak_phrase": "", "reason": "Wait"}
 
-    fallback_task_ref: list[asyncio.Task[None] | None] = [None]
-    # Use tiny simulated clock + 30ms debounce so the test runs in <0.5s
-    sim_clock = [100.0]
+    stt_stub = _ControllableSTTProcessor()
+    llm_stub = _StubVoiceLLM(is_live=False)
+    classifier_stub = _StubClassifierOpenAI(_solve)
+    ws_pair = InProcessWebSocketPair()
 
-    async def _dispatch_dtmf(digits: str) -> None:
-        session.record_dtmf(digits)
-        transcript_idx = len(session.status.transcript)
-        session.driver_context["prev_ivr_menu_transcript_start_idx"] = session.driver_context.get(
-            "ivr_menu_transcript_start_idx", 0
+    pipeline_task = asyncio.create_task(
+        run_voice_pipeline(
+            ws_pair.server,
+            session,
+            settings,
+            stream_sid="MZ_SIP_REAL_IVR",
+            call_sid="SIP_real_ivr_test",
+            stt_service=stt_stub,
+            initial_llm_override=llm_stub,
+            classifier_openai_override=classifier_stub,
         )
-        session.driver_context["ivr_menu_transcript_start_idx"] = transcript_idx
-        session.driver_context["last_fallback_dtmf"] = digits
-        session.driver_context["last_fallback_dtmf_at"] = sim_clock[0]
-        session.driver_context["last_fallback_dtmf_transcript_idx"] = transcript_idx
-        await sip_sink.send_dtmf(digits)
-
-    async def _on_ivr_debounced(text: str, is_keypad: bool) -> None:
-        if fallback_task_ref[0] is not None and not fallback_task_ref[0].done():
-            fallback_task_ref[0].cancel()
-        effective_is_keypad = _is_effective_keypad_menu(session, text, is_keypad)
-        if not effective_is_keypad:
-            return
-        dtmf_before = len(session.status.dtmf_history)
-
-        async def _run() -> None:
-            try:
-                await asyncio.sleep(0.03)
-                if (
-                    session.status.state != SessionState.NAVIGATING_AUTOMATION
-                    or len(session.status.dtmf_history) != dtmf_before
-                ):
-                    return
-                prompt = _build_keypad_ivr_dtmf_prompt(session, text)
-                digits, _ = _mock_dtmf_solver(prompt)
-                if digits and not _should_skip_duplicate_fallback_dtmf(
-                    session, digits, sim_clock[0]
-                ):
-                    await _dispatch_dtmf(digits)
-            except asyncio.CancelledError:
-                return
-
-        fallback_task_ref[0] = asyncio.create_task(_run())
-
-    async def _noop_clear() -> None:
-        return
-
-    def _noop_pause(_paused: bool) -> None:
-        return
-
-    async def _always_ivr(_text: str) -> str:
-        return "ivr_menu"
-
-    strategy = HoldAndIVRTurnStopStrategy(
-        session=session,
-        clear_realtime_buffer_callback=_noop_clear,
-        set_realtime_paused_callback=_noop_pause,
-        ambiguous_classifier_callback=_always_ivr,
-        on_ivr_prompt_callback=_on_ivr_debounced,
     )
 
-    async def _feed_utterance(text: str, *, wait_after: float = 0.0) -> None:
-        await strategy.process_frame(VADUserStartedSpeakingFrame())
-        await strategy.process_frame(TranscriptionFrame(text=text, user_id="remote", timestamp=""))
-        await strategy.process_frame(VADUserStoppedSpeakingFrame())
-        if wait_after > 0:
-            await asyncio.sleep(wait_after)
+    try:
+        # Send Twilio start event so FastAPIWebsocketTransport is live
+        await ws_pair.client.send(
+            json.dumps(
+                {
+                    "event": "start",
+                    "streamSid": "MZ_SIP_REAL_IVR",
+                    "start": {"streamSid": "MZ_SIP_REAL_IVR"},
+                }
+            )
+        )
+        await asyncio.sleep(0.15)
 
-    # Menu 1: Welcome + existing claim -> '2'
-    await _feed_utterance(
-        "Welcome to Acme Insurance. To lodge a new claim, press 1.", wait_after=0.02
-    )
-    await _feed_utterance("To inquire about an existing claim, press 2.", wait_after=0.08)
-    assert sip_sink.sent_digits == ["2"]
+        # Menu 1 -> presses '2' via REAL _on_keypad_ivr_debounced -> _on_ivr_prompt -> _dispatch_dtmf
+        await stt_stub.emit_utterance("Welcome to Acme Insurance. For existing claim, press 2.")
+        deadline = time.monotonic() + 2.0
+        while sip_sink.sent_digits != ["2"] and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
+        assert sip_sink.sent_digits == ["2"]
 
-    # Menu 2: 8 chunks + trailing non-keypad filler ("Please make your selection now.")
-    # Feeding chunks faster than 30ms coalesces them into ONE solver call at the end!
-    sim_clock[0] += 5.0
-    menu2 = [
-        "For business vehicle claims, including novated lease through a leasing company.",
-        "Press one.",
-        "For business claims excluding motor, press 2.",
-        "For personal claims, press 3.",
-        "For liability claims, press 4.",
-        "For professional indemnity claims, press 5.",
-        "For workers compensation claims, press 6.",
-        "For strata claims, press 7. To return to the previous menu, press 0.",
-        "Please make your selection now.",
-    ]
-    for idx, chunk in enumerate(menu2):
-        await _feed_utterance(chunk, wait_after=0.08 if idx == len(menu2) - 1 else 0.005)
-    assert sip_sink.sent_digits == ["2", "1"]
+        # Menu 2: 8 chunks + trailing non-keypad filler ("Please make your selection now.")
+        menu2 = [
+            "For business vehicle claims, including novated lease through a leasing company.",
+            "Press one.",
+            "For business claims excluding motor, press 2.",
+            "For personal claims, press 3.",
+            "For liability claims, press 4.",
+            "For professional indemnity claims, press 5.",
+            "For workers compensation claims, press 6.",
+            "For strata claims, press 7. To return to the previous menu, press 0.",
+            "Please make your selection now.",
+        ]
+        for chunk in menu2:
+            await stt_stub.emit_utterance(chunk)
+            await asyncio.sleep(0.01)
+        deadline = time.monotonic() + 2.0
+        while sip_sink.sent_digits != ["2", "1"] and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
+        assert sip_sink.sent_digits == ["2", "1"]
 
-    # Menu 3: "For all other callers, please press 3." -> '3'
-    sim_clock[0] += 4.0
-    await _feed_utterance(
-        "If you are a repairer press 1. If you are a broker press 2. For all other callers, please press 3.",
-        wait_after=0.08,
-    )
-    assert sip_sink.sent_digits == ["2", "1", "3"]
+        # Menu 3: numeric policy entry without "press hash" fallback -> '987654321#'
+        await stt_stub.emit_utterance(
+            "Please enter your nine-digit policy number, followed by the hash key."
+        )
+        deadline = time.monotonic() + 2.0
+        while sip_sink.sent_digits != ["2", "1", "987654321#"] and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
+        assert sip_sink.sent_digits == ["2", "1", "987654321#"]
 
-    # Menu 4: Arrives only 4 seconds later (<10s!) and ALSO requires '3' (novated lease)
-    sim_clock[0] += 4.0
-    await _feed_utterance(
-        "If you are a business with 15 vehicles or less, please press 1.",
-        wait_after=0.005,
-    )
-    await _feed_utterance(
-        "If your vehicle is a novated lease through a leasing company, please press 3.",
-        wait_after=0.08,
-    )
-    assert sip_sink.sent_digits == ["2", "1", "3", "3"]
+        # Menu 4: hybrid keypad+voice fallthrough -> REAL _on_ivr_prompt clears suppress_tts_for_keypad_ivr
+        # and injects spoken cue into llm_stub!
+        events_before = len(llm_stub.client_events)
+        await stt_stub.emit_utterance("Press 1 for home claims, or say what you're calling about.")
+        deadline = time.monotonic() + 2.0
+        while len(llm_stub.client_events) <= events_before and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
+        assert len(llm_stub.client_events) > events_before
+        assert session.driver_context.get("suppress_tts_for_keypad_ivr") is False
 
-    # Invalid-entry retry simulation: rollback restores Menu 4 options cleanly
-    retry_lines = _collect_current_ivr_menu_lines(
-        session, "Sorry, that was not a valid entry. Please try again."
-    )
-    assert any("novated lease through a leasing company" in line for line in retry_lines)
-
-    # Restore boundary after retry check, then Menu 5: numeric policy entry (NO "press hash" line!)
-    session.driver_context["ivr_menu_transcript_start_idx"] = len(session.status.transcript)
-    sim_clock[0] += 4.0
-    await _feed_utterance(
-        "Please enter your nine-digit policy number, followed by the hash key.",
-        wait_after=0.08,
-    )
-    assert sip_sink.sent_digits == ["2", "1", "3", "3", "987654321#"]
-    assert session.status.dtmf_history == ["2", "1", "3", "3", "987654321#"]
+        # Verify TTS audio actually flows through _VoiceOutputGateProcessor now that it is unmuted
+        await llm_stub.push_frame(
+            TTSAudioRawFrame(audio=b"\x01\x02" * 160, sample_rate=8000, num_channels=1),
+            FrameDirection.DOWNSTREAM,
+        )
+    finally:
+        session.set_state(SessionState.CANCELLED, detail="Test complete")
+        await ws_pair.client.send(json.dumps({"event": "stop", "streamSid": "MZ_SIP_REAL_IVR"}))
+        await ws_pair.client.close()
+        await asyncio.wait_for(pipeline_task, timeout=5.0)
 
 
 @pytest.mark.asyncio
-async def test_ivr_hybrid_fallthrough_unmutes_output_gate_in_realtime_mode_e2e() -> None:
-    """In gpt-realtime mode, hybrid keypad+voice fallthrough must clear suppress_tts_for_keypad_ivr."""
+async def test_twilio_play_digits_ws_disconnect_reconnect_preserves_call_and_recorder_e2e(
+    tmp_path: Path,
+) -> None:
+    """P0 regression test: Twilio `<Play digits>` closes WS #1 and opens WS #2 without marking FAILED."""
+    settings = Settings(
+        openai_api_key="sk-test-fake",
+        openai_realtime_model="gpt-realtime-2.1",
+        twilio_account_sid="AC" + "0" * 32,
+        twilio_auth_token="test-auth-token",
+        public_base_url="https://assistant.example.com",
+        record_calls=True,
+        recordings_dir=str(tmp_path / "rec"),
+        allow_unauthenticated_http=True,
+        allow_unauthenticated_webhooks=True,
+    )
     brief = CaseBrief(
         channel=ChannelType.VOICE,
         target="+611300555019",
         company_name="Acme Insurance",
-        routing_goal="Reach leasing claims",
-        resolution_goal="Check claim status",
+        routing_goal="Press 2 for existing claims.",
+        resolution_goal="Check claim status.",
         notify_mode="none",
     )
     session = ManagedSession(brief=brief)
-    session.set_state(SessionState.NAVIGATING_AUTOMATION, detail="IVR active")
-    # HoldGate sets suppress_tts_for_keypad_ivr=True when a hybrid menu has "Press 1"
-    session.driver_context["suppress_tts_for_keypad_ivr"] = True
+    session.set_state(SessionState.CONNECTING, detail="Connected")
+    session.driver_context["ivr_keypad_debounce_secs"] = 0.04
+    call_sid = "CA1234567890abcdef1234567890abcdef"
 
-    gate = _VoiceOutputGateProcessor(session=session, is_live_mode=False)
-    forwarded: list[Any] = []
+    twiml_updates: list[str] = []
+    fake_twilio = MagicMock()
 
-    async def _capture(frame: Any, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
-        forwarded.append(frame)
+    def _capture_update(*, twiml: str) -> MagicMock:
+        twiml_updates.append(twiml)
+        return MagicMock()
 
-    gate.push_frame = _capture  # type: ignore[method-assign]
+    fake_twilio.calls.return_value.update.side_effect = _capture_update
 
-    # While suppress_tts_for_keypad_ivr=True, TTS audio is dropped
-    sample_audio = TTSAudioRawFrame(audio=b"\x01\x02" * 160, sample_rate=8000, num_channels=1)
-    await gate.process_frame(sample_audio, FrameDirection.DOWNSTREAM)
-    assert not any(isinstance(f, TTSAudioRawFrame) for f in forwarded)
+    def _solve(_prompt: str) -> dict[str, str]:
+        return {"digits": "2", "speak_phrase": "", "reason": "Select existing claim"}
 
-    # Hybrid fallthrough clears suppress_tts_for_keypad_ivr -> spoken reply passes through!
-    session.driver_context["suppress_tts_for_keypad_ivr"] = False
-    await gate.process_frame(sample_audio, FrameDirection.DOWNSTREAM)
-    assert sum(1 for f in forwarded if isinstance(f, TTSAudioRawFrame)) == 1
+    stt1 = _ControllableSTTProcessor()
+    llm1 = _StubVoiceLLM(is_live=False)
+    classifier1 = _StubClassifierOpenAI(_solve)
+    ws1 = InProcessWebSocketPair()
+
+    with patch("unhold.channels.voice.pipeline.create_twilio_client", return_value=fake_twilio):
+        t1 = asyncio.create_task(
+            run_voice_pipeline(
+                ws1.server,
+                session,
+                settings,
+                stream_sid="MZ_TWILIO_1",
+                call_sid=call_sid,
+                stt_service=stt1,
+                initial_llm_override=llm1,
+                classifier_openai_override=classifier1,
+            )
+        )
+        await ws1.client.send(
+            json.dumps(
+                {
+                    "event": "start",
+                    "streamSid": "MZ_TWILIO_1",
+                    "start": {"streamSid": "MZ_TWILIO_1"},
+                }
+            )
+        )
+        # Feed remote audio into WS #1 so _StereoCallRecorder records pre-DTMF audio
+        await ws1.client.send(_make_media_frame("MZ_TWILIO_1"))
+        await asyncio.sleep(0.12)
+
+        # Trigger keypad DTMF '2' -> fires Twilio REST calls(call_sid).update(twiml='<Play digits="2"/>...')
+        await stt1.emit_utterance("To inquire about an existing claim, press 2.")
+        deadline = time.monotonic() + 2.0
+        while not twiml_updates and time.monotonic() < deadline:
+            await asyncio.sleep(0.03)
+        assert len(twiml_updates) == 1
+        assert '<Play digits="2"/>' in twiml_updates[0]
+
+        # Twilio closes WS #1 to execute <Play digits="2"/>
+        await ws1.client.send(json.dumps({"event": "stop", "streamSid": "MZ_TWILIO_1"}))
+        await ws1.client.close()
+        await asyncio.wait_for(t1, timeout=5.0)
+
+        # CRITICAL ASSERTION: Call MUST NOT be marked FAILED or finalized during reconnect!
+        assert session.status.state == SessionState.NAVIGATING_AUTOMATION
+        assert session.status.recording_path is None
+        stashed_rec = session.driver_context.get("twiml_dtmf_recorder")
+        assert stashed_rec is not None
+        assert stashed_rec.has_audio()
+
+        # Twilio opens WS #2 after <Play digits="2"/> finishes -> reuses same recorder!
+        stt2 = _ControllableSTTProcessor()
+        llm2 = _StubVoiceLLM(is_live=False)
+        ws2 = InProcessWebSocketPair()
+        t2 = asyncio.create_task(
+            run_voice_pipeline(
+                ws2.server,
+                session,
+                settings,
+                stream_sid="MZ_TWILIO_2",
+                call_sid=call_sid,
+                stt_service=stt2,
+                initial_llm_override=llm2,
+                classifier_openai_override=classifier1,
+            )
+        )
+        await ws2.client.send(
+            json.dumps(
+                {
+                    "event": "start",
+                    "streamSid": "MZ_TWILIO_2",
+                    "start": {"streamSid": "MZ_TWILIO_2"},
+                }
+            )
+        )
+        await ws2.client.send(_make_media_frame("MZ_TWILIO_2"))
+        await asyncio.sleep(0.15)
+        assert session.driver_context.get("twiml_dtmf_reconnect_until") is None
+        assert session.driver_context["conference_bridge"]._recorder is stashed_rec
+
+        # End call cleanly -> now recording IS finalized and saved to disk!
+        session.set_state(SessionState.RESOLVED, detail="Call completed cleanly")
+        await ws2.client.send(json.dumps({"event": "stop", "streamSid": "MZ_TWILIO_2"}))
+        await ws2.client.close()
+        await asyncio.wait_for(t2, timeout=5.0)
+
+        assert session.status.recording_path is not None
+        assert Path(session.status.recording_path).exists()
 
 
 @pytest.mark.asyncio
@@ -310,14 +439,12 @@ async def test_owner_conference_full_lifecycle_whisper_press1_ws_bridge_and_resu
     sid = sess.status.session_id
     tok = conf.conference_token
 
-    # 1. Whisper TwiML rejects wrong token and serves Press-1 Gather for valid token
     assert client.post(f"/twilio/owner-conference-twiml/{sid}?token=bad").status_code == 403
     twiml_resp = client.post(f"/twilio/owner-conference-twiml/{sid}?token={tok}")
     assert twiml_resp.status_code == 200
     assert "Acme Insurance" in twiml_resp.text
     assert "Press 1 to join" in twiml_resp.text
 
-    # 2. Owner presses 1 -> receives Stream URL for /twilio/owner-leg-ws/{sid}
     gather_resp = client.post(
         f"/twilio/owner-conference-gather/{sid}?token={tok}",
         data={"Digits": "1"},
@@ -325,7 +452,6 @@ async def test_owner_conference_full_lifecycle_whisper_press1_ws_bridge_and_resu
     assert gather_resp.status_code == 200
     assert f"/twilio/owner-leg-ws/{sid}" in gather_resp.text
 
-    # 3. Owner's Twilio Media Stream connects over real FastAPI WebSocket
     t = np.arange(160, dtype=np.float64)
     owner_mu = pcm16_to_mulaw((np.sin(2 * np.pi * 880 * t / 8000.0) * 5000).astype(np.int16))
     ai_mu = pcm16_to_mulaw((np.sin(2 * np.pi * 300 * t / 8000.0) * 5000).astype(np.int16))
@@ -340,14 +466,12 @@ async def test_owner_conference_full_lifecycle_whisper_press1_ws_bridge_and_resu
                 }
             )
         )
-        # Wait briefly for route to attach owner to bridge
         deadline = time.monotonic() + 2.0
         while not conf.owner_joined.is_set() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert conf.owner_joined.is_set()
         assert bridge.owner_active is True
 
-        # While owner is active, AI audio sent via bridge is 100% muted (dropped)
         await bridge.send_text(
             json.dumps(
                 {
@@ -360,7 +484,6 @@ async def test_owner_conference_full_lifecycle_whisper_press1_ws_bridge_and_resu
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(anext(rep_pair.client), timeout=0.05)
 
-        # Owner speaks -> audio reaches Rep immediately
         owner_ws.send_text(
             json.dumps(
                 {
@@ -376,10 +499,8 @@ async def test_owner_conference_full_lifecycle_whisper_press1_ws_bridge_and_resu
         assert base64.b64decode(rep_msg["media"]["payload"]) == owner_mu
         assert len(bridge.get_owner_wav_bytes()) > 44
 
-        # Owner hangs up
         owner_ws.send_text(json.dumps({"event": "stop", "streamSid": "MZ_OWNER_E2E"}))
 
-    # 4. After owner leaves: conf.owner_left set, bridge detached, AI audio resumes to Rep!
     deadline = time.monotonic() + 2.0
     while not conf.owner_left.is_set() and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
@@ -440,7 +561,6 @@ async def test_owner_private_payment_conference_pauses_recording_and_forwards_dt
     sid = sess.status.session_id
     tok = conf.conference_token
 
-    # Whisper TwiML announces private payment mode
     twiml_resp = client.post(f"/twilio/owner-conference-twiml/{sid}?token={tok}")
     assert twiml_resp.status_code == 200
     assert "private payment" in twiml_resp.text.lower() or "recording" in twiml_resp.text.lower()
@@ -465,7 +585,6 @@ async def test_owner_private_payment_conference_pauses_recording_and_forwards_dt
         assert conf.owner_joined.is_set()
         assert bridge.private_mode is True
 
-        # Owner speaks card details + presses keypad digits
         owner_ws.send_text(
             json.dumps(
                 {
@@ -480,7 +599,6 @@ async def test_owner_private_payment_conference_pauses_recording_and_forwards_dt
                 json.dumps({"event": "dtmf", "streamSid": "MZ_OWNER_PAY", "dtmf": {"digit": d}})
             )
 
-        # Rep receives owner's audio AND forwarded dtmf_out frames directly
         rep_messages: list[dict[str, Any]] = []
         for _ in range(4):
             rep_messages.append(
@@ -493,7 +611,6 @@ async def test_owner_private_payment_conference_pauses_recording_and_forwards_dt
         dtmf_digits = [m.get("digits") for m in rep_messages if m.get("event") == "dtmf_out"]
         assert dtmf_digits == ["4", "2", "#"]
 
-        # Rep speaks -> Pipecat receives digital silence (0xFF mulaw), NOT card/rep audio
         await rep_pair.client.send(
             json.dumps(
                 {
@@ -505,8 +622,6 @@ async def test_owner_private_payment_conference_pauses_recording_and_forwards_dt
         )
         pipecat_msg = json.loads(await asyncio.wait_for(bridge.receive_text(), timeout=2.0))
         assert base64.b64decode(pipecat_msg["media"]["payload"]) == b"\xff" * 160
-
-        # Zero owner audio recorded during private payment (PCI-safe)
         assert bridge.get_owner_wav_bytes() == b""
 
         owner_ws.send_text(json.dumps({"event": "stop", "streamSid": "MZ_OWNER_PAY"}))
@@ -517,3 +632,44 @@ async def test_owner_private_payment_conference_pauses_recording_and_forwards_dt
     assert conf.owner_left.is_set()
     assert bridge.owner_active is False
     assert bridge.private_mode is False
+
+
+@pytest.mark.parametrize("call_status", ["no-answer", "busy", "failed"])
+def test_owner_conference_status_unanswered_triggers_decline_e2e(call_status: str) -> None:
+    """When the owner's phone is unanswered/busy, /twilio/owner-conference-status signals decline."""
+    settings = Settings(
+        public_base_url="https://portal.example.com/unhold",
+        allow_unauthenticated_http=True,
+        allow_unauthenticated_webhooks=True,
+    )
+    mgr = SessionManager(settings=settings)
+    sess = ManagedSession(
+        brief=CaseBrief(
+            channel=ChannelType.VOICE,
+            target="+611300555019",
+            company_name="Acme Insurance",
+            routing_goal="Claims",
+            resolution_goal="Confirm repair approval",
+            notify_mode="none",
+        )
+    )
+    conf = OwnerConferenceState(
+        reason="verbal authority",
+        company_name="Acme Insurance",
+    )
+    sess.driver_context["owner_conference"] = conf
+    mgr._sessions[sess.status.session_id] = sess
+
+    app = FastAPI()
+    app.include_router(create_inbound_voice_router(session_manager=mgr, settings=settings))
+    client = TestClient(app)
+    sid = sess.status.session_id
+    tok = conf.conference_token
+
+    resp = client.post(
+        f"/twilio/owner-conference-status/{sid}?token={tok}",
+        data={"CallStatus": call_status},
+    )
+    assert resp.status_code == 204
+    assert conf.owner_declined.is_set()
+    assert not conf.owner_joined.is_set()

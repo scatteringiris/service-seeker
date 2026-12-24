@@ -37,8 +37,8 @@ jobs:
       - name: Check for secrets & sensitive files
         run: uv run python scripts/check_secrets_and_pii.py --ci
 
-      - name: Run pytest
-        run: uv run pytest
+      - name: Run pytest with coverage
+        run: uv run pytest --cov=unhold --cov-report=term-missing:skip-covered
 
   docker-smoke:
     runs-on: ubuntu-latest
