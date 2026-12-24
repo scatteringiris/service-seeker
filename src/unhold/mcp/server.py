@@ -823,7 +823,10 @@ def create_mcp_server(
             try:
                 remote_list = await resolved_forwarder.call_tool(
                     "list_service_sessions",
-                    {"active_only": active_only},
+                    {
+                        "active_only": active_only,
+                        "include_recent_recordings": include_recent_recordings,
+                    },
                 )
                 if isinstance(remote_list, list):
                     for item in remote_list:
@@ -865,24 +868,13 @@ def create_mcp_server(
         assert session_manager.case_store is not None
         return session_manager.case_store
 
-    def _attach_session_to_case(target_case_id: str, raw_session_id: str) -> None:
-        """Attach an in-memory or archived recording session to a Case timeline post-hoc."""
+    def _resolve_session_record_for_case_attach(raw_session_id: str) -> dict[str, Any]:
+        """Validate and resolve an in-memory or archived recording session before mutating CaseStore."""
         import re as _re
 
-        from unhold.core.case_store import CaseEvent
-
         sid = (raw_session_id or "").strip()
-        if not sid:
-            return
         if not _re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
             raise ToolError(f"Invalid attach_session_id format: {sid!r}")
-
-        channel = "voice"
-        company_name = ""
-        target = ""
-        summary = ""
-        recording_path = ""
-        is_inbound = False
 
         try:
             sess = session_manager.get_session(sid)
@@ -929,11 +921,30 @@ def create_mcp_server(
             recording_path = str(found_data.get("recording_path") or "")
             is_inbound = company_name.startswith("Inbound Call")
 
+        return {
+            "session_id": sid,
+            "channel": channel,
+            "company_name": company_name,
+            "target": target,
+            "summary": summary,
+            "recording_path": recording_path,
+            "is_inbound": is_inbound,
+        }
+
+    def _write_attached_session_event(target_case_id: str, record: dict[str, Any]) -> None:
+        """Append a deduplicated timeline event and provider phone reference onto a Case."""
+        from unhold.core.case_store import CaseEvent
+
+        sid = record["session_id"]
         store = _get_case_store()
         existing_case = store.get_case(target_case_id)
         if any(ev.session_id == sid for ev in existing_case.timeline):
             return
 
+        is_inbound = bool(record["is_inbound"])
+        target = str(record["target"] or "")
+        company_name = str(record["company_name"] or "")
+        summary = str(record["summary"] or "")
         event_type = "inbound_call" if is_inbound else "session_completed"
         direction = "inbound" if is_inbound else "outbound"
         ev_summary = (
@@ -945,18 +956,18 @@ def create_mcp_server(
             target_case_id,
             CaseEvent(
                 event_type=event_type,
-                channel=channel,
+                channel=str(record["channel"] or "voice"),
                 direction=direction,
                 session_id=sid,
                 summary=ev_summary,
-                recording_path=recording_path,
+                recording_path=str(record["recording_path"] or ""),
                 metadata={"attached_post_hoc": True},
             ),
         )
         if is_inbound and target and target.startswith("+"):
             store.update_case(
                 target_case_id,
-                references={f"inbound_caller_phone_{sid[:6]}": target},
+                references={f"provider_phone_{sid[:6]}": target},
             )
 
     @mcp.tool(
@@ -983,6 +994,11 @@ def create_mcp_server(
         attach_session_id: str = "",
     ) -> dict[str, Any]:
         """Create and persist a new multi-channel ServiceCase."""
+        attach_record = (
+            _resolve_session_record_for_case_attach(attach_session_id)
+            if attach_session_id.strip()
+            else None
+        )
         case = _get_case_store().create_case(
             company_name=company_name,
             title=title,
@@ -994,8 +1010,8 @@ def create_mcp_server(
             next_action=next_action,
             next_follow_up_at=next_follow_up_at,
         )
-        if attach_session_id.strip():
-            _attach_session_to_case(case.case_id, attach_session_id.strip())
+        if attach_record is not None:
+            _write_attached_session_event(case.case_id, attach_record)
             case = _get_case_store().get_case(case.case_id)
         return case.model_dump(mode="json")
 
@@ -1063,6 +1079,11 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         """Update fields and/or append an owner note or archived session to an existing ServiceCase."""
         try:
+            attach_record = (
+                _resolve_session_record_for_case_attach(attach_session_id)
+                if attach_session_id.strip()
+                else None
+            )
             case = _get_case_store().update_case(
                 case_id,
                 status=CaseStatus(status) if status is not None else None,
@@ -1072,8 +1093,8 @@ def create_mcp_server(
                 next_action=next_action,
                 next_follow_up_at=next_follow_up_at,
             )
-            if attach_session_id.strip():
-                _attach_session_to_case(case_id, attach_session_id.strip())
+            if attach_record is not None:
+                _write_attached_session_event(case_id, attach_record)
                 case = _get_case_store().get_case(case_id)
             return case.model_dump(mode="json")
         except CaseNotFoundError as exc:

@@ -396,7 +396,19 @@ async def test_promote_and_attach_unassociated_inbound_calls_post_hoc_e2e(tmp_pa
     assert len(inb_events) == 1
     assert inb_events[0]["session_id"] == "inb111111111"
     assert inb_events[0]["recording_path"] == str(wav1)
-    assert created["references"].get("inbound_caller_phone_inb111") == "+61290005555"
+    assert created["references"].get("provider_phone_inb111") == "+61290005555"
+
+    # Verify future callback from that promoted number passes Tier-1 verification in 0 ms!
+    from unhold.channels.voice.caller_verify import verify_caller_and_get_task_context
+
+    v_res = await verify_caller_and_get_task_context(
+        caller_number="+61290005555",
+        organisation="Joe Plumbing",
+        session_manager=sm,
+        settings=settings,
+    )
+    assert v_res.verified is True
+    assert v_res.tier == "tier1_known_number"
 
     # 3. Attach second inbound call post-hoc via update_case(attach_session_id=...) + idempotency
     updated = await _call_tool(
