@@ -2,6 +2,23 @@
 
 All notable changes to **Unhold** are documented in this file.
 
+## [1.2.0] - 2026-12-26
+
+Global portability, split regional Twilio Voice/SMS (`au1`/`ie1` + `us1`), personal/family inbound receptionist upgrades, remote call-recording downloads, and full inbound pipeline E2E coverage.
+
+### Global Portability & Split-Region Twilio Voice
+- **International Phone & Carrier Portability:** Added `phonenumbers` parsing with auto-inferred `DEFAULT_REGION` (from `GCAL_TIMEZONE` / `profile.yaml`), unified SIP/carrier routing (`_resolve_carrier`) for non-AU numbers, tightened `format_sip_dial_string("auto")` (avoiding AU `0011` misrouting on UK/EU/NZ/JP trunks), added 2-level ccTLD isolation in `_registrable_domain`, international PII phone scrubbing, SMTP port-587 `STARTTLS`, RFC-compliant `dmarc=pass and (dkim or spf)` email verification, and Playwright `timezone_id` propagation across Portal/Webchat/Webform.
+- **Split Twilio Voice & SMS Regions (`TWILIO_VOICE_*`):** Added optional Voice-only overrides (`TWILIO_VOICE_REGION`, `TWILIO_VOICE_EDGE`, `TWILIO_VOICE_AUTH_TOKEN`, `TWILIO_VOICE_API_KEY_SID`/`SECRET`) so users in Australia (`au1`/`sydney`) or Europe (`ie1`/`dublin`) can run low-latency local Voice & Media Streams while keeping SMS in `us1` (cutting ~440 ms of trans-Pacific latency per turn in Australia). Auto-defaults regional edges (`au1 → sydney`, `ie1 → dublin`), prevents cross-region `us1` token leakage, updates `unhold --doctor` for split-region webhook verification, and routes `SmsChannelDriver` through `create_twilio_client()`.
+
+### Inbound Receptionist, Personal Contacts & Call Recordings
+- **Personal & Family Contact Greetings (`contacts:` + MCP):** Recognizes the owner's own CLI and seeded `profile.yaml` `contacts:` (plus safe auto-learning of non-business caller names in `personal_contacts.json`, rejecting prompt injection, robocall hangups, and international toll-free/switchboard trunks). Uses the standard intro on a contact's first call and switches to a concise familiar greeting (*"Hi Jane, it's Imogen..."*) on repeat calls, handles shared household landlines gracefully, preserves owner-only confirmed relationships, and adds strictly **reactive**, fenced `<untrusted_caller_history>` call memory (last 3 local-date summaries, never volunteered proactively, with cross-person shared-line privacy).
+- **Personal Contacts MCP Tools:** Added `list_personal_contacts` and `manage_personal_contact` (`upsert` / `delete` / `clear_history`, with hybrid `remote_forwarder` support).
+- **Post-Hoc Inbound Call Promotion & Remote Recording Downloads:** Added `list_service_sessions(include_recent_recordings=True)` + `linked_case_ids` and `attach_session_id` on `create_case` / `update_case` (saving `provider_phone_*` for 0 ms Tier-1 callback verification). Extended `get_case_attachment` and signed 15-minute `/attachments/{token}/{filename}` URLs to serve `.wav`/`.mp3`/`.ogg`/`.m4a`/`.json` call recordings from `recordings_dir` (with sensitive-file protection and hybrid laptop→VPS fallback).
+- **Callback Verification, Calendar & Natural Voice Polish:** Added 0 ms Tier-1 `case.references` verification, alias-first Tier-2 web search, multi-Case disambiguation (`reference_number` and direct CLI beat `updated_at`), verified-only `check_calendar_availability` tool, local date/time grounding + natural seasonal warmth, "only if asked" Unhold platform identity, rate-limited inbound failure alerting, and dual Case-availability + `Available:` calendar block workflow hints in MCP tool descriptions & `skills/unhold/SKILL.md`.
+
+### Testing & CI
+- **Full Inbound Pipeline E2E Coverage:** Added injectable `realtime_llm_override` / `triage_openai_override` to `run_inbound_voice_pipeline()` and hermetic `$0` E2E tests covering greetings, live tool handlers (`lookup_task_context`, `check_calendar_availability`, `hang_up`), `mark_met` / auto-learning, inbound SMS personal-contact labelling, signed WAV downloads, and split-region Twilio credentials (**453 passed, 2 skipped**; `inbound.py` coverage jumped from **51% → 79%**).
+
 ## [1.1.0] - 2026-12-24
 
 Major reliability, voice/IVR, browser automation, and E2E testing release.
