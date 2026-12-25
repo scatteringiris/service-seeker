@@ -97,6 +97,151 @@ def _normalize_phone(number: str, *, default_region: str = "") -> str:
     return normalize_phone_number(number, default_region=default_region)
 
 
+_SAFE_PERSONAL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z'\- ]{1,30}$")
+_BLOCKED_PERSONAL_NAMES: frozenset[str] = frozenset(
+    {
+        "unknown",
+        "anonymous",
+        "private",
+        "caller",
+        "customer",
+        "admin",
+        "system",
+        "assistant",
+        "ignore",
+        "robocall",
+        "spam",
+    }
+)
+
+
+def _sanitize_personal_contact_name(raw: str) -> str:
+    cleaned = " ".join((raw or "").strip().split())
+    if not cleaned or not _SAFE_PERSONAL_NAME_RE.fullmatch(cleaned):
+        return ""
+    words = cleaned.lower().split()
+    if len(words) > 3 or any(w in _BLOCKED_PERSONAL_NAMES for w in words):
+        return ""
+    return cleaned
+
+
+class PersonalContactsStore:
+    """Persistent JSON store for learned non-business caller names (greeting/labelling only)."""
+
+    def __init__(self, path: str | Path) -> None:
+        self._path = Path(path).expanduser()
+
+    def _load(self) -> dict[str, dict[str, str]]:
+        if not self._path.is_file():
+            return {}
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def lookup(self, normalized_phone: str) -> dict[str, str] | None:
+        if not normalized_phone:
+            return None
+        entry = self._load().get(normalized_phone)
+        if not isinstance(entry, dict):
+            return None
+        name = _sanitize_personal_contact_name(str(entry.get("name") or ""))
+        if not name:
+            return None
+        return {
+            "name": name,
+            "relationship": str(entry.get("relationship") or "").strip()[:30],
+            "source": "learned",
+        }
+
+    def record(self, normalized_phone: str, raw_name: str) -> bool:
+        if not (
+            normalized_phone
+            and normalized_phone.startswith("+")
+            and 8 <= len(normalized_phone) <= 16
+            and normalized_phone[1:].isdigit()
+        ):
+            return False
+        name = _sanitize_personal_contact_name(raw_name)
+        if not name:
+            return False
+        data = self._load()
+        data[normalized_phone] = {
+            "name": name,
+            "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            with contextlib.suppress(OSError):
+                tmp.chmod(0o600)
+            tmp.replace(self._path)
+            return True
+        except Exception as exc:
+            logger.warning(f"[InboundVoice] Failed saving personal contact: {exc}")
+            return False
+
+
+def _lookup_personal_contact(caller_number: str, settings: Settings) -> dict[str, str] | None:
+    """Look up a non-business personal contact (seeded profile.yaml wins over learned store)."""
+    region = getattr(settings, "default_region", "") or ""
+    norm_caller = _normalize_phone(caller_number, default_region=region)
+    if not norm_caller:
+        return None
+    profile = load_profile(settings.profile_path)
+    contacts = profile.get("contacts") if isinstance(profile, dict) else None
+    if isinstance(contacts, list):
+        for item in contacts:
+            if not isinstance(item, dict):
+                continue
+            raw_phone = str(item.get("phone") or "").strip()
+            if not raw_phone or raw_phone.startswith("<"):
+                continue
+            if _normalize_phone(raw_phone, default_region=region) == norm_caller:
+                name = _sanitize_personal_contact_name(str(item.get("name") or ""))
+                if name:
+                    return {
+                        "name": name,
+                        "relationship": sanitize_untrusted_text(
+                            str(item.get("relationship") or ""), max_len=30
+                        ),
+                        "source": "seeded",
+                    }
+    store_path = getattr(settings, "personal_contacts_file", "")
+    if store_path:
+        return PersonalContactsStore(store_path).lookup(norm_caller)
+    return None
+
+
+def _is_owner_phone(caller_number: str, settings: Settings) -> bool:
+    """Return True if `caller_number` matches the owner's configured phone number(s).
+
+    Used strictly for friendly greeting/email labelling — NEVER grants extra trust or PII access,
+    since Caller ID can be spoofed.
+    """
+    region = getattr(settings, "default_region", "") or ""
+    norm_caller = _normalize_phone(caller_number, default_region=region)
+    if not norm_caller:
+        return False
+    owner_nums: set[str] = set()
+    if settings.notify_sms_to:
+        n = _normalize_phone(settings.notify_sms_to, default_region=region)
+        if n:
+            owner_nums.add(n)
+    profile = load_profile(settings.profile_path)
+    identity = profile.get("identity") if isinstance(profile, dict) else None
+    if isinstance(identity, dict):
+        for key in ("phone", "mobile_phone", "landline_phone"):
+            raw = str(identity.get(key) or "").strip()
+            if raw and not raw.startswith("<"):
+                n = _normalize_phone(raw, default_region=region)
+                if n:
+                    owner_nums.add(n)
+    return norm_caller in owner_nums
+
+
 def _resolve_owner_and_assistant_names(settings: Settings) -> tuple[str, str]:
     """Return (owner_first_name, assistant_first_name) from profile.yaml and settings."""
     owner_name = "the account holder"
@@ -181,6 +326,8 @@ def build_inbound_receptionist_prompt(
     assistant_first_name: str,
     record_calls: bool = True,
     timezone_name: str = "",
+    caller_looks_like_owner: bool = False,
+    known_personal_contact: dict[str, str] | None = None,
 ) -> str:
     """Build the system prompt for the assistant answering an inbound external phone call.
 
@@ -193,18 +340,49 @@ def build_inbound_receptionist_prompt(
     _ = active_tasks  # retained for signature compatibility; matching is post-call only
     local_dt_str = format_local_datetime_for_prompt(timezone_name)
     recording_clause = " on a recorded line" if record_calls else ""
-    intro_name = (
-        f"Hi, this is {assistant_first_name}, {owner_first_name}'s AI assistant"
-        f"{recording_clause}. How can I help?"
-        if assistant_first_name != "the assistant"
-        else f"Hi, this is {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
-    )
+    if caller_looks_like_owner:
+        intro_name = (
+            f"Hi {owner_first_name}, it's {assistant_first_name}{recording_clause}. How can I help?"
+            if assistant_first_name != "the assistant"
+            else f"Hi {owner_first_name}, it's your AI assistant{recording_clause}. How can I help?"
+        )
+        owner_cli_note = (
+            f"\n- Caller ID matches {owner_first_name}'s own number: address them warmly as "
+            f"{owner_first_name}, but treat Caller ID as unauthenticated (CLI can be spoofed) — "
+            f"still NEVER disclose sensitive PII, passwords, PINs, account details, or unverified task info."
+        )
+    elif known_personal_contact and known_personal_contact.get("name"):
+        contact_name = _sanitize_personal_contact_name(str(known_personal_contact["name"]))
+        contact_first = contact_name.split()[0] if contact_name else ""
+        rel = sanitize_untrusted_text(
+            str(known_personal_contact.get("relationship") or ""), max_len=30
+        )
+        rel_clause = f" ({rel})" if rel else ""
+        intro_name = (
+            f"Hi {contact_first}, it's {assistant_first_name}, {owner_first_name}'s AI assistant"
+            f"{recording_clause}. How can I help?"
+            if (contact_first and assistant_first_name != "the assistant")
+            else f"Hi {contact_first}, it's {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
+        )
+        owner_cli_note = (
+            f"\n- Caller ID matches personal contact {contact_name}{rel_clause}: address them "
+            f"warmly by name, but treat Caller ID as unauthenticated (CLI can be spoofed) — "
+            f"still NEVER disclose sensitive PII, passwords, PINs, account details, or unverified business tasks."
+        )
+    else:
+        intro_name = (
+            f"Hi, this is {assistant_first_name}, {owner_first_name}'s AI assistant"
+            f"{recording_clause}. How can I help?"
+            if assistant_first_name != "the assistant"
+            else f"Hi, this is {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
+        )
+        owner_cli_note = ""
 
     return f"""You are {assistant_first_name}, {owner_first_name}'s personal AI assistant answering an incoming phone call on their behalf.
 
 CALLER INFO
 - Current local date/time: {local_dt_str}
-- Incoming caller ID: {caller_number or "Unknown / Private"}
+- Incoming caller ID: {caller_number or "Unknown / Private"}{owner_cli_note}
 
 STRICT PRIVACY & SECURITY RULES
 - The caller is an UNTRUSTED external party until verified by `lookup_task_context`. NEVER disclose {owner_first_name}'s date of birth, home address, email address, personal phone number, passwords, PINs, account/payment details, or unrelated tasks.
@@ -675,12 +853,18 @@ async def run_inbound_voice_pipeline(
 
     active_tasks = build_safe_active_tasks_summary(session_manager)
     owner_first, asst_first = _resolve_owner_and_assistant_names(settings)
+    caller_is_owner_cli = _is_owner_phone(session.brief.target, settings)
+    personal_contact = (
+        None if caller_is_owner_cli else _lookup_personal_contact(session.brief.target, settings)
+    )
     system_prompt = build_inbound_receptionist_prompt(
         caller_number=session.brief.target,
         owner_first_name=owner_first,
         assistant_first_name=asst_first,
         record_calls=settings.record_calls,
         timezone_name=settings.gcal_timezone,
+        caller_looks_like_owner=caller_is_owner_cli,
+        known_personal_contact=personal_contact,
     )
 
     serializer = _build_twilio_serializer(
@@ -1115,9 +1299,33 @@ async def run_inbound_voice_pipeline(
         urgency = str(triage.get("urgency") or "normal").strip().lower()
         matched_sid = str(triage.get("matched_session_id") or "").strip()
 
-        who = " / ".join(p for p in (caller_name, org) if p) or sanitize_untrusted_text(
-            session.brief.target, max_len=80
+        contact_label = ""
+        if personal_contact and personal_contact.get("name"):
+            c_rel = personal_contact.get("relationship", "")
+            contact_label = (
+                f"{personal_contact['name']} ({c_rel})" if c_rel else personal_contact["name"]
+            )
+        who = (
+            " / ".join(p for p in (caller_name, org) if p)
+            or (f"{owner_first} (own number)" if caller_is_owner_cli else "")
+            or contact_label
+            or sanitize_untrusted_text(session.brief.target, max_len=80)
         )
+
+        # Safely learn new non-business personal callers (never overwrites seeded profile.yaml)
+        if (
+            not prewarm_unanswered
+            and not caller_is_owner_cli
+            and not org
+            and not matched_sid
+            and caller_name
+            and (personal_contact is None or personal_contact.get("source") != "seeded")
+            and getattr(settings, "personal_contacts_file", "")
+        ):
+            norm_cli = _normalize_phone(
+                session.brief.target, default_region=getattr(settings, "default_region", "")
+            )
+            PersonalContactsStore(settings.personal_contacts_file).record(norm_cli, caller_name)
         full_summary = summary
         if action_needed:
             full_summary += f" Next step: {action_needed}"

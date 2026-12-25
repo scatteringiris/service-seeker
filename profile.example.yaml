@@ -49,3 +49,10 @@ accounts:
   example_insurer:
     aliases: ["Example Insurance"]
     policy_number: "<Policy Number>"
+
+# Optional: seeded personal contacts (family/friends) for warm inbound voice greetings.
+# Seeded contacts are strictly for greeting & email labelling — never grant PII/Case access.
+# contacts:
+#   - name: "Jane"
+#     relationship: "Mum"
+#     phone: "<+614xxxxxxxx>"

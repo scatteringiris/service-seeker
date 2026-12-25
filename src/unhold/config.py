@@ -101,6 +101,7 @@ class Settings(BaseSettings):
     notify_sms_to: str = ""
     scheduler_state_file: str = "~/.local/share/unhold/scheduled_sessions.json"
     known_callers_file: str = "~/.local/share/unhold/known_callers.json"
+    personal_contacts_file: str = "~/.local/share/unhold/personal_contacts.json"
     cases_state_file: str = "~/.local/share/unhold/cases.json"
     case_attachments_dir: str = "~/.local/share/unhold/case_attachments"
     missions_state_file: str = "~/.local/share/unhold/missions.json"

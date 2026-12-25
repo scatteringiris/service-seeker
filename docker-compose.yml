@@ -40,6 +40,7 @@ services:
       MISSIONS_STATE_FILE: "/data/missions.json"
       MCP_OAUTH_STATE_FILE: "/data/oauth_state.json"
       KNOWN_CALLERS_FILE: "/data/known_callers.json"
+      PERSONAL_CONTACTS_FILE: "/data/personal_contacts.json"
       EMAIL_STATE_FILE: "/data/email_sessions.json"
       MAILBOX_STATE_FILE: "/data/mailbox_state.json"
       SCHEDULER_STATE_FILE: "/data/scheduled_sessions.json"

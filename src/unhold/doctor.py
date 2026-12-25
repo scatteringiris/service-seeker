@@ -85,10 +85,10 @@ def validate_profile_schema(profile_path: str) -> DoctorCheck:
             "Follow profile.example.yaml structure (identity:, guardrails:, accounts:).",
         )
 
-    known_top = {"identity", "guardrails", "accounts"}
+    known_top = {"identity", "guardrails", "accounts", "contacts"}
     unknown = sorted(set(data.keys()) - known_top)
     if unknown:
-        hint = "Use top-level keys: identity, guardrails, accounts (see profile.example.yaml)."
+        hint = "Use top-level keys: identity, guardrails, accounts, contacts (see profile.example.yaml)."
         if "owner" in unknown or "personal" in unknown:
             hint = (
                 "Rename top-level 'owner:'/'personal:' to 'identity:' (see profile.example.yaml)."
@@ -98,6 +98,15 @@ def validate_profile_schema(profile_path: str) -> DoctorCheck:
             "FAIL",
             f"Unknown top-level key(s) in {path}: {', '.join(unknown)}",
             hint,
+        )
+
+    contacts = data.get("contacts")
+    if contacts is not None and not isinstance(contacts, list):
+        return DoctorCheck(
+            "profile.yaml schema",
+            "FAIL",
+            f"'contacts' in {path} must be a YAML list, got {type(contacts).__name__}",
+            "Format contacts as a list of {name, relationship, phone} entries (see profile.example.yaml).",
         )
 
     accounts = data.get("accounts")

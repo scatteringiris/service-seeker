@@ -22,6 +22,7 @@ def _isolate_settings_and_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     monkeypatch.setenv("EMAIL_STATE_FILE", str(state_dir / "email_sessions.json"))
     monkeypatch.setenv("MAILBOX_STATE_FILE", str(state_dir / "mailbox_state.json"))
     monkeypatch.setenv("KNOWN_CALLERS_FILE", str(state_dir / "known_callers.json"))
+    monkeypatch.setenv("PERSONAL_CONTACTS_FILE", str(state_dir / "personal_contacts.json"))
     monkeypatch.setenv("MCP_OAUTH_STATE_FILE", str(state_dir / "oauth_state.json"))
     monkeypatch.setenv("RECORDINGS_DIR", str(state_dir / "recordings"))
     monkeypatch.setenv("GCAL_TOKEN_FILE", str(state_dir / "gcal_token.json"))
