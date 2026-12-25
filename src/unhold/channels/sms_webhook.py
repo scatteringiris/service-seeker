@@ -612,7 +612,15 @@ def create_sms_webhook_router(
         )
 
         safe_from = sanitize_untrusted_text(raw_from, max_len=60) or "Unknown sender"
-        who = org or safe_from
+        contact_label = ""
+        if not org:
+            from unhold.channels.voice.inbound import _lookup_personal_contact
+
+            pc = _lookup_personal_contact(raw_from, resolved_settings)
+            if pc and pc.get("name"):
+                c_rel = pc.get("relationship", "")
+                contact_label = f"{pc['name']} ({c_rel})" if c_rel else pc["name"]
+        who = org or contact_label or safe_from
         if matched_sid:
             if matched_sid.startswith("case_") and session_manager.case_store is not None:
                 from unhold.core.case_store import CaseEvent, CaseNotFoundError

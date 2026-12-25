@@ -125,6 +125,26 @@ def _sanitize_personal_contact_name(raw: str) -> str:
     return cleaned
 
 
+_SHARED_SERVICE_PHONE_PREFIXES: tuple[str, ...] = (
+    "+6113",
+    "+611800",
+    "+1800",
+    "+1888",
+    "+1877",
+    "+1866",
+    "+44800",
+)
+_SPAM_HANGUP_RE = re.compile(r"\b(?:robocall|spam|automated|telemarket\w*|scam)\b", re.IGNORECASE)
+
+
+def _is_spam_or_robocall_hangup(session: ManagedSession, summary: str = "") -> bool:
+    """Return True if the call was hung up as a robocall/spam/telemarketer."""
+    for act in session.status.actions:
+        if act.action_type == "inbound_hang_up" and _SPAM_HANGUP_RE.search(act.detail or ""):
+            return True
+    return bool(summary and _SPAM_HANGUP_RE.search(summary))
+
+
 class PersonalContactsStore:
     """Persistent JSON store for learned non-business caller names (greeting/labelling only)."""
 
@@ -164,6 +184,8 @@ class PersonalContactsStore:
             and 8 <= len(normalized_phone) <= 16
             and normalized_phone[1:].isdigit()
         ):
+            return False
+        if normalized_phone.startswith(_SHARED_SERVICE_PHONE_PREFIXES):
             return False
         name = _sanitize_personal_contact_name(raw_name)
         if not name:
@@ -322,27 +344,15 @@ def build_safe_active_tasks_summary(
     return [entry for _, entry in items[:max_items]]
 
 
-def build_inbound_receptionist_prompt(
+def _build_inbound_opening_greeting(
     *,
-    caller_number: str,
-    active_tasks: list[dict[str, str]] | None = None,
     owner_first_name: str,
     assistant_first_name: str,
     record_calls: bool = True,
-    timezone_name: str = "",
     caller_looks_like_owner: bool = False,
     known_personal_contact: dict[str, str] | None = None,
-) -> str:
-    """Build the system prompt for the assistant answering an inbound external phone call.
-
-    Note: `active_tasks` is intentionally NOT embedded in the live voice prompt so an untrusted
-    caller can never extract the list of organisations the owner has open tasks with. Task
-    matching happens strictly post-call in `summarize_and_triage_inbound_call`.
-    """
-    from unhold.channels.voice.prompts import format_local_datetime_for_prompt
-
-    _ = active_tasks  # retained for signature compatibility; matching is post-call only
-    local_dt_str = format_local_datetime_for_prompt(timezone_name)
+) -> tuple[str, str]:
+    """Return `(intro_name, owner_cli_note)` for inbound calls (shared by prompt & watchdog)."""
     recording_clause = " on a recorded line" if record_calls else ""
     if caller_looks_like_owner:
         intro_name = (
@@ -355,7 +365,9 @@ def build_inbound_receptionist_prompt(
             f"{owner_first_name}, but treat Caller ID as unauthenticated (CLI can be spoofed) — "
             f"still NEVER disclose sensitive PII, passwords, PINs, account details, or unverified task info."
         )
-    elif known_personal_contact and known_personal_contact.get("name"):
+        return intro_name, owner_cli_note
+
+    if known_personal_contact and known_personal_contact.get("name"):
         is_seeded = known_personal_contact.get("source") == "seeded"
         raw_name = str(known_personal_contact["name"])
         contact_name = (
@@ -417,14 +429,45 @@ def build_inbound_receptionist_prompt(
             f"Still treat Caller ID as unauthenticated (CLI can be spoofed) — "
             f"NEVER disclose sensitive PII, passwords, PINs, account details, or unverified business tasks."
         )
-    else:
-        intro_name = (
-            f"Hi, this is {assistant_first_name}, {owner_first_name}'s AI assistant"
-            f"{recording_clause}. How can I help?"
-            if assistant_first_name != "the assistant"
-            else f"Hi, this is {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
-        )
-        owner_cli_note = ""
+        return intro_name, owner_cli_note
+
+    intro_name = (
+        f"Hi, this is {assistant_first_name}, {owner_first_name}'s AI assistant"
+        f"{recording_clause}. How can I help?"
+        if assistant_first_name != "the assistant"
+        else f"Hi, this is {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
+    )
+    return intro_name, ""
+
+
+def build_inbound_receptionist_prompt(
+    *,
+    caller_number: str,
+    active_tasks: list[dict[str, str]] | None = None,
+    owner_first_name: str,
+    assistant_first_name: str,
+    record_calls: bool = True,
+    timezone_name: str = "",
+    caller_looks_like_owner: bool = False,
+    known_personal_contact: dict[str, str] | None = None,
+) -> str:
+    """Build the system prompt for the assistant answering an inbound external phone call.
+
+    Note: `active_tasks` is intentionally NOT embedded in the live voice prompt so an untrusted
+    caller can never extract the list of organisations the owner has open tasks with. Task
+    matching happens strictly post-call in `summarize_and_triage_inbound_call`.
+    """
+    from unhold.channels.voice.prompts import format_local_datetime_for_prompt
+
+    _ = active_tasks  # retained for signature compatibility; matching is post-call only
+    local_dt_str = format_local_datetime_for_prompt(timezone_name)
+    intro_name, owner_cli_note = _build_inbound_opening_greeting(
+        owner_first_name=owner_first_name,
+        assistant_first_name=assistant_first_name,
+        record_calls=record_calls,
+        caller_looks_like_owner=caller_looks_like_owner,
+        known_personal_contact=known_personal_contact,
+    )
 
     return f"""You are {assistant_first_name}, {owner_first_name}'s personal AI assistant answering an incoming phone call on their behalf.
 
@@ -1215,9 +1258,16 @@ async def run_inbound_voice_pipeline(
             await _wait_for_realtime_ready(realtime_llm, timeout=8.0)
             await asyncio.sleep(0.05)
             if session.status.state not in TERMINAL_STATES:
+                opening_greeting, _ = _build_inbound_opening_greeting(
+                    owner_first_name=owner_first,
+                    assistant_first_name=asst_first,
+                    record_calls=settings.record_calls,
+                    caller_looks_like_owner=caller_is_owner_cli,
+                    known_personal_contact=personal_contact,
+                )
                 await inject_realtime_prompt(
                     realtime_llm,
-                    "The incoming call just connected. Greet the caller warmly in 1 short sentence and ask how you can help.",
+                    f'The incoming call just connected. Greet the caller naturally using: "{opening_greeting}"',
                 )
                 logger.info(
                     f"[InboundVoice] Triggered opening greeting for session {session.status.session_id}"
@@ -1367,6 +1417,7 @@ async def run_inbound_voice_pipeline(
             and not org
             and not matched_sid
             and caller_name
+            and not _is_spam_or_robocall_hangup(session, summary)
             and (personal_contact is None or personal_contact.get("source") != "seeded")
             and getattr(settings, "personal_contacts_file", "")
         ):
