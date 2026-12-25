@@ -358,6 +358,7 @@ _SENSITIVE_FILENAMES: frozenset[str] = frozenset(
         "mailbox_state.json",
         "scheduled_sessions.json",
         "known_callers.json",
+        "personal_contacts.json",
         "cases.json",
         "missions.json",
         "oauth_state.json",
@@ -380,6 +381,7 @@ def _is_sensitive_attachment_path(
     resolved_path: Any,
     *,
     case_attachments_root: Any | None = None,
+    recordings_root: Any | None = None,
 ) -> str | None:
     """Return a reason string if a resolved Path points to a sensitive/secret location."""
     norm_str = str(resolved_path)
@@ -389,10 +391,16 @@ def _is_sensitive_attachment_path(
     in_case_attachments = bool(
         case_attachments_root is not None and resolved_path.is_relative_to(case_attachments_root)
     )
-    parts_lower = {part.lower() for part in resolved_path.parts}
-    dir_blocklist = (
-        _SENSITIVE_DIR_PARTS - {"unhold"} if in_case_attachments else _SENSITIVE_DIR_PARTS
+    in_recordings = bool(
+        recordings_root is not None and resolved_path.is_relative_to(recordings_root)
     )
+    parts_lower = {part.lower() for part in resolved_path.parts}
+    if in_recordings:
+        dir_blocklist = _SENSITIVE_DIR_PARTS - {"unhold", "recordings"}
+    elif in_case_attachments:
+        dir_blocklist = _SENSITIVE_DIR_PARTS - {"unhold"}
+    else:
+        dir_blocklist = _SENSITIVE_DIR_PARTS
     blocked_dir = parts_lower & dir_blocklist
     if blocked_dir:
         return f"sensitive directory ({next(iter(blocked_dir))})"

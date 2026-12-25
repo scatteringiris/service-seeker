@@ -463,7 +463,7 @@ async def test_promote_and_attach_unassociated_inbound_calls_post_hoc_e2e(tmp_pa
         assert dl_resp.status_code == 200
         assert dl_resp.content == b"RIFF"
 
-    # Non-recording files inside recordings_dir are refused
+    # Non-recording files and sensitive JSON state files inside recordings_dir are refused
     bad_file = rec_dir / "notes.txt"
     bad_file.write_text("not a recording", encoding="utf-8")
     with pytest.raises(ToolError, match="not allowed"):
@@ -471,6 +471,14 @@ async def test_promote_and_attach_unassociated_inbound_calls_post_hoc_e2e(tmp_pa
             mcp_dl,
             "get_case_attachment",
             {"path_or_filename": str(bad_file)},
+        )
+    sens_json = rec_dir / "oauth_state.json"
+    sens_json.write_text("{}", encoding="utf-8")
+    with pytest.raises(ToolError, match="sensitive file"):
+        await _call_tool(
+            mcp_dl,
+            "get_case_attachment",
+            {"path_or_filename": str(sens_json)},
         )
 
     # 6. Hybrid laptop->VPS fallback for remote recordings & attachments
@@ -610,6 +618,25 @@ async def test_mcp_personal_contacts_seed_confirm_and_delete_e2e(tmp_path: Path)
     assert by_phone_after["+61412000111"]["notes"] == "Updated via MCP"
     assert by_phone_after["+61499111222"]["source"] == "confirmed"
     assert by_phone_after["+61499111222"]["in_profile_yaml"] is False
+
+    assert (
+        store.mark_met("+61412000111", recent_summary="Old note", timezone_name="Australia/Sydney")
+        is True
+    )
+    res_clear = await _call_tool(
+        mcp,
+        "manage_personal_contact",
+        {
+            "action": "upsert",
+            "phone": "+61412000111",
+            "name": "Jane Smith",
+            "relationship": "mum",
+            "notes": "Updated via MCP",
+            "clear_history": True,
+        },
+    )
+    assert res_clear["contact"]["recent_calls"] == []
+    assert store.recent_calls_for("+61412000111") == []
 
     # 5. ToolError validation for invalid phone / empty name
     from mcp.server.mcpserver.exceptions import ToolError

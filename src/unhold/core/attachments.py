@@ -172,10 +172,11 @@ def _resolve_in_root(
             raise SafetyError(
                 f"Refused recording {candidate.name!r}: extension {candidate.suffix!r} is not allowed."
             )
+        sensitive = _is_sensitive_attachment_path(candidate, recordings_root=root)
     else:
         sensitive = _is_sensitive_attachment_path(candidate, case_attachments_root=root)
-        if sensitive:
-            raise SafetyError(f"Refused attachment {candidate.name!r}: {sensitive} is blocked.")
+    if sensitive:
+        raise SafetyError(f"Refused attachment {candidate.name!r}: {sensitive} is blocked.")
     return candidate
 
 

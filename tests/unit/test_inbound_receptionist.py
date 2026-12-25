@@ -404,7 +404,7 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
     assert "<untrusted_caller_history>" in p_contact
     assert "Asked about dinner at 7pm" in p_contact
     assert "NEVER volunteer, mention, or recite prior messages proactively" in p_contact
-    assert "powered by Unhold" in p_contact
+    assert "personal assistant called Unhold" in p_contact
     assert "treat Caller ID as unauthenticated" in p_contact
 
     # Shared household landline on subsequent calls does not assume which person picked up
@@ -419,6 +419,7 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
             "notes": "Could be either Jane or Bob",
             "shared": "true",
             "has_met": "true",
+            "recent_calls": ["2026-12-25: Jane: Asked about Bob's surprise gift"],
             "source": "seeded",
         },
     )
@@ -426,6 +427,7 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
     assert "Hi Jane" not in p_shared
     assert "Could be either Jane or Bob" in p_shared
     assert "without assuming which person picked up" in p_shared
+    assert "never disclose what a different household member called about" in p_shared
 
     # Learned contact has no relationship, no call memory, and never assumes one
     p_learned = build_inbound_receptionist_prompt(

@@ -314,6 +314,7 @@ def create_mcp_server(
                     resolved_settings.profile_path,
                     resolved_settings.recordings_dir,
                     resolved_settings.gcal_token_file,
+                    resolved_settings.personal_contacts_file,
                 ],
                 case_attachments_dir=resolved_settings.case_attachments_dir,
             )
@@ -669,6 +670,7 @@ def create_mcp_server(
                     resolved_settings.profile_path,
                     resolved_settings.recordings_dir,
                     resolved_settings.gcal_token_file,
+                    resolved_settings.personal_contacts_file,
                 ],
                 case_attachments_dir=resolved_settings.case_attachments_dir,
             )
@@ -1160,6 +1162,7 @@ def create_mcp_server(
                     resolved_settings.profile_path,
                     resolved_settings.recordings_dir,
                     resolved_settings.gcal_token_file,
+                    resolved_settings.personal_contacts_file,
                 ],
                 case_attachments_dir=resolved_settings.case_attachments_dir,
             )
@@ -1468,7 +1471,11 @@ def create_mcp_server(
         download_url = ""
         expires_in = 0
         pub_base = (resolved_settings.public_base_url or "").strip().rstrip("/")
-        if pub_base.startswith(("https://", "http://")) and "example.com" not in pub_base.lower():
+        if (
+            resolved_forwarder is None
+            and pub_base.startswith(("https://", "http://"))
+            and "example.com" not in pub_base.lower()
+        ):
             tok, expires_in = resolved_attachment_tokens.issue_token(
                 resolved_path,
                 case_attachments_dir=resolved_settings.case_attachments_dir,
@@ -1533,6 +1540,7 @@ def create_mcp_server(
         shared: bool = False,
         notes: str = "",
         has_met: bool | None = None,
+        clear_history: bool = False,
     ) -> dict[str, Any]:
         """Add/update an owner-confirmed personal contact or delete one from the local store."""
         if resolved_forwarder is not None:
@@ -1543,6 +1551,7 @@ def create_mcp_server(
                 "relationship": relationship,
                 "shared": shared,
                 "notes": notes,
+                "clear_history": clear_history,
             }
             if has_met is not None:
                 args["has_met"] = has_met
@@ -1582,6 +1591,7 @@ def create_mcp_server(
                 notes=notes,
                 shared=shared,
                 has_met=has_met,
+                clear_history=clear_history,
             )
         except (ValueError, RuntimeError) as exc:
             raise ToolError(str(exc)) from exc
