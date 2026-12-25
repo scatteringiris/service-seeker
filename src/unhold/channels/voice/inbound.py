@@ -149,9 +149,11 @@ class PersonalContactsStore:
         name = _sanitize_personal_contact_name(str(entry.get("name") or ""))
         if not name:
             return None
+        # Learned contacts NEVER carry a relationship — only the owner can confirm relationships.
         return {
             "name": name,
-            "relationship": str(entry.get("relationship") or "").strip()[:30],
+            "relationship": "",
+            "notes": "",
             "source": "learned",
         }
 
@@ -200,13 +202,15 @@ def _lookup_personal_contact(caller_number: str, settings: Settings) -> dict[str
             if not raw_phone or raw_phone.startswith("<"):
                 continue
             if _normalize_phone(raw_phone, default_region=region) == norm_caller:
-                name = _sanitize_personal_contact_name(str(item.get("name") or ""))
+                name = sanitize_untrusted_text(str(item.get("name") or ""), max_len=40)
                 if name:
                     return {
                         "name": name,
                         "relationship": sanitize_untrusted_text(
-                            str(item.get("relationship") or ""), max_len=30
+                            str(item.get("relationship") or ""), max_len=40
                         ),
+                        "notes": sanitize_untrusted_text(str(item.get("notes") or ""), max_len=140),
+                        "shared": "true" if item.get("shared") else "",
                         "source": "seeded",
                     }
     store_path = getattr(settings, "personal_contacts_file", "")
@@ -352,22 +356,66 @@ def build_inbound_receptionist_prompt(
             f"still NEVER disclose sensitive PII, passwords, PINs, account details, or unverified task info."
         )
     elif known_personal_contact and known_personal_contact.get("name"):
-        contact_name = _sanitize_personal_contact_name(str(known_personal_contact["name"]))
+        is_seeded = known_personal_contact.get("source") == "seeded"
+        raw_name = str(known_personal_contact["name"])
+        contact_name = (
+            sanitize_untrusted_text(raw_name, max_len=40)
+            if is_seeded
+            else _sanitize_personal_contact_name(raw_name)
+        )
         contact_first = contact_name.split()[0] if contact_name else ""
-        rel = sanitize_untrusted_text(
-            str(known_personal_contact.get("relationship") or ""), max_len=30
+        rel = (
+            sanitize_untrusted_text(
+                str(known_personal_contact.get("relationship") or ""), max_len=40
+            )
+            if is_seeded
+            else ""
         )
+        notes = (
+            sanitize_untrusted_text(str(known_personal_contact.get("notes") or ""), max_len=140)
+            if is_seeded
+            else ""
+        )
+        is_shared = bool(known_personal_contact.get("shared")) or any(
+            sep in contact_name.lower() for sep in (" or ", " & ", " and ", "/")
+        )
+        if is_shared:
+            intro_name = (
+                f"Hi there, it's {assistant_first_name}, {owner_first_name}'s AI assistant"
+                f"{recording_clause}. How can I help?"
+                if assistant_first_name != "the assistant"
+                else f"Hi there, it's {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
+            )
+        else:
+            intro_name = (
+                f"Hi {contact_first}, it's {assistant_first_name}, {owner_first_name}'s AI assistant"
+                f"{recording_clause}. How can I help?"
+                if (contact_first and assistant_first_name != "the assistant")
+                else f"Hi {contact_first}, it's {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
+            )
         rel_clause = f" ({rel})" if rel else ""
-        intro_name = (
-            f"Hi {contact_first}, it's {assistant_first_name}, {owner_first_name}'s AI assistant"
-            f"{recording_clause}. How can I help?"
-            if (contact_first and assistant_first_name != "the assistant")
-            else f"Hi {contact_first}, it's {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
-        )
+        notes_clause = f" Note: {notes}." if notes else ""
+        if is_seeded and rel:
+            warmth_guidance = (
+                f"greet them with genuine familiarity and warmth (like a trusted assistant who "
+                f"knows {owner_first_name}'s {rel} well)"
+                + (
+                    " without assuming which person picked up until they say"
+                    if is_shared
+                    else " by name"
+                )
+            )
+        else:
+            warmth_guidance = (
+                "greet them warmly by name (do not assume any specific relationship)"
+                if not is_shared
+                else "greet them warmly without assuming who picked up"
+            )
         owner_cli_note = (
-            f"\n- Caller ID matches personal contact {contact_name}{rel_clause}: address them "
-            f"warmly by name, but treat Caller ID as unauthenticated (CLI can be spoofed) — "
-            f"still NEVER disclose sensitive PII, passwords, PINs, account details, or unverified business tasks."
+            f"\n- Caller ID matches personal contact {contact_name}{rel_clause}:{notes_clause} "
+            f"{warmth_guidance}, and offer to pass a message straight on to {owner_first_name}. "
+            f"Still treat Caller ID as unauthenticated (CLI can be spoofed) — "
+            f"NEVER disclose sensitive PII, passwords, PINs, account details, or unverified business tasks."
         )
     else:
         intro_name = (
