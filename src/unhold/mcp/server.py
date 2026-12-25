@@ -1063,7 +1063,11 @@ def create_mcp_server(
             "Update a persistent Case: change status (e.g. waiting_on_provider / resolved), "
             "add an owner note (e.g. 'went to assessment centre'), merge new reference numbers "
             "or related company aliases (e.g. repairer name), set next_action, or pass "
-            "attach_session_id to link an unassociated inbound call or archived recording post-hoc."
+            "attach_session_id to link an unassociated inbound call or archived recording post-hoc. "
+            "When the owner shares appointment/booking availability preferences for a Case, store "
+            "the plain-English summary in `references={'availability': ...}` AND also create "
+            "matching `Available: <topic>` blocks via `create_calendar_event(..., invite_owner=False)` "
+            "so the owner can visually inspect/adjust them on their calendar."
         ),
     )
     async def update_case(
@@ -1335,8 +1339,11 @@ def create_mcp_server(
     @mcp.tool(
         name="create_calendar_event",
         description=(
-            "Create a booked appointment event on the assistant's shared Google Calendar "
-            "(and optionally invite the owner so it appears on phone and Mac immediately)."
+            "Create an event on the assistant's shared Google Calendar — either a confirmed "
+            "appointment (with `invite_owner=True` so it appears on phone and Mac immediately) "
+            "or an `Available: <topic>` availability window (with `invite_owner=False`) when "
+            "translating the owner's natural-language booking availability into visual blocks "
+            "that `get_calendar_availability(topic=...)` prioritizes on calls."
         ),
     )
     async def create_calendar_event(

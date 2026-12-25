@@ -25,6 +25,8 @@ Use the `unhold` MCP tools to handle customer service interactions autonomously 
    - Use `start_mission` (`mode="sequential"` or `"parallel_quotes"`) when contacting multiple providers or when you want hands-off cross-channel fallback with an explicit owner `GO` gate before any binding commitment.
    - Use `start_mission(mode="case_followup", case_id=...)` to put an existing multi-step Case (e.g., an insurance claim or dispute) on autopilot: after each session or inbound provider reply, Unhold dynamically chooses the next channel, counterparty, and business-hours schedule (via `SessionScheduler`), while pausing for owner `GO` approval before contacting any new third party or exceeding `allowed_decisions`.
    - When creating a Case or starting a `case_followup` mission, include `contact_hours` in `references` / `context_facts` if you already know the organisation's published extended or 24/7 phone hours (otherwise Unhold defaults to Mon–Fri 08:30–17:00 local time and caches hours discovered from IVRs or on-demand web lookups).
+   - **Booking & drop-off availability:** When the user gives natural-language availability for a Case (e.g. *"Tuesdays ideal, Wednesdays possible except the week of the 18th"*), save the plain-English summary in `update_case(..., references={"availability": ...})` **and** create matching `Available: <topic>` blocks via `create_calendar_event(..., invite_owner=False)` (if calendar is configured) so the user can visually verify and tweak them on their calendar.
+   - **Personal contacts:** Use `list_personal_contacts` and `manage_personal_contact` to seed family/friends or confirm relationships on auto-learned callers for warm inbound greetings.
 
 ## 2. Monitoring Sessions Without Stalling
 
