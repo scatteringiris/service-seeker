@@ -160,6 +160,60 @@ class PersonalContactsStore:
         except Exception:
             return {}
 
+    def _save(self, data: dict[str, dict[str, Any]]) -> bool:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            with contextlib.suppress(OSError):
+                tmp.chmod(0o600)
+            tmp.replace(self._path)
+            return True
+        except Exception as exc:
+            logger.warning(f"[InboundVoice] Failed saving personal contact: {exc}")
+            return False
+
+    def has_met(self, normalized_phone: str) -> bool:
+        """Return True if this caller has previously spoken with the assistant."""
+        if not normalized_phone:
+            return False
+        entry = self._load().get(normalized_phone)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("met") is True:
+            return True
+        try:
+            if int(entry.get("calls_count", 0)) >= 1:
+                return True
+        except (TypeError, ValueError):
+            pass
+        # Legacy learned entries without calls_count were created from a completed prior call
+        return bool(_sanitize_personal_contact_name(str(entry.get("name") or "")))
+
+    def mark_met(self, normalized_phone: str) -> bool:
+        """Record that a seeded contact has now spoken with the assistant at least once."""
+        if not (
+            normalized_phone
+            and normalized_phone.startswith("+")
+            and 8 <= len(normalized_phone) <= 16
+            and normalized_phone[1:].isdigit()
+        ):
+            return False
+        if normalized_phone.startswith(_SHARED_SERVICE_PHONE_PREFIXES):
+            return False
+        data = self._load()
+        prev = data.get(normalized_phone) if isinstance(data.get(normalized_phone), dict) else {}
+        try:
+            prev_count = int(prev.get("calls_count", 0))
+        except (TypeError, ValueError):
+            prev_count = 0
+        updated = dict(prev)
+        updated["met"] = True
+        updated["calls_count"] = prev_count + 1
+        updated["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+        data[normalized_phone] = updated
+        return self._save(data)
+
     def lookup(self, normalized_phone: str) -> dict[str, str] | None:
         if not normalized_phone:
             return None
@@ -174,6 +228,7 @@ class PersonalContactsStore:
             "name": name,
             "relationship": "",
             "notes": "",
+            "has_met": "true",
             "source": "learned",
         }
 
@@ -191,21 +246,18 @@ class PersonalContactsStore:
         if not name:
             return False
         data = self._load()
+        prev = data.get(normalized_phone) if isinstance(data.get(normalized_phone), dict) else {}
+        try:
+            prev_count = int(prev.get("calls_count", 0))
+        except (TypeError, ValueError):
+            prev_count = 0
         data[normalized_phone] = {
             "name": name,
+            "met": True,
+            "calls_count": prev_count + 1,
             "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            with contextlib.suppress(OSError):
-                tmp.chmod(0o600)
-            tmp.replace(self._path)
-            return True
-        except Exception as exc:
-            logger.warning(f"[InboundVoice] Failed saving personal contact: {exc}")
-            return False
+        return self._save(data)
 
 
 def _lookup_personal_contact(caller_number: str, settings: Settings) -> dict[str, str] | None:
@@ -226,6 +278,12 @@ def _lookup_personal_contact(caller_number: str, settings: Settings) -> dict[str
             if _normalize_phone(raw_phone, default_region=region) == norm_caller:
                 name = sanitize_untrusted_text(str(item.get("name") or ""), max_len=40)
                 if name:
+                    store_path = getattr(settings, "personal_contacts_file", "")
+                    met = (
+                        PersonalContactsStore(store_path).has_met(norm_caller)
+                        if store_path
+                        else False
+                    )
                     return {
                         "name": name,
                         "relationship": sanitize_untrusted_text(
@@ -233,6 +291,7 @@ def _lookup_personal_contact(caller_number: str, settings: Settings) -> dict[str
                         ),
                         "notes": sanitize_untrusted_text(str(item.get("notes") or ""), max_len=140),
                         "shared": "true" if item.get("shared") else "",
+                        "has_met": "true" if met else "",
                         "source": "seeded",
                     }
     store_path = getattr(settings, "personal_contacts_file", "")
@@ -391,37 +450,50 @@ def _build_inbound_opening_greeting(
         is_shared = bool(known_personal_contact.get("shared")) or any(
             sep in contact_name.lower() for sep in (" or ", " & ", " and ", "/")
         )
-        if is_shared:
+        has_met = bool(known_personal_contact.get("has_met")) or not is_seeded
+        if not has_met:
             intro_name = (
-                f"Hi there, it's {assistant_first_name}, {owner_first_name}'s AI assistant"
+                f"Hi, this is {assistant_first_name}, {owner_first_name}'s AI assistant"
                 f"{recording_clause}. How can I help?"
+                if assistant_first_name != "the assistant"
+                else f"Hi, this is {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
+            )
+        elif is_shared:
+            intro_name = (
+                f"Hi there, it's {assistant_first_name}{recording_clause}. How can I help?"
                 if assistant_first_name != "the assistant"
                 else f"Hi there, it's {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
             )
         else:
             intro_name = (
-                f"Hi {contact_first}, it's {assistant_first_name}, {owner_first_name}'s AI assistant"
-                f"{recording_clause}. How can I help?"
+                f"Hi {contact_first}, it's {assistant_first_name}{recording_clause}. How can I help?"
                 if (contact_first and assistant_first_name != "the assistant")
                 else f"Hi {contact_first}, it's {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
             )
         rel_clause = f" ({rel})" if rel else ""
         notes_clause = f" Note: {notes}." if notes else ""
+        if not has_met:
+            first_time_clause = (
+                "This is their first time speaking with you — open with your usual greeting "
+                "rather than addressing them by name upfront; once they say who they are, "
+            )
+        else:
+            first_time_clause = ""
         if is_seeded and rel:
             warmth_guidance = (
-                f"greet them with genuine familiarity and warmth (like a trusted assistant who "
-                f"knows {owner_first_name}'s {rel} well)"
+                f"{first_time_clause}greet them with genuine familiarity and warmth (like a trusted "
+                f"assistant who knows {owner_first_name}'s {rel} well)"
                 + (
                     " without assuming which person picked up until they say"
                     if is_shared
-                    else " by name"
+                    else (" by name" if has_met else "")
                 )
             )
         else:
             warmth_guidance = (
-                "greet them warmly by name (do not assume any specific relationship)"
+                f"{first_time_clause}greet them warmly by name (do not assume any specific relationship)"
                 if not is_shared
-                else "greet them warmly without assuming who picked up"
+                else f"{first_time_clause}greet them warmly without assuming who picked up"
             )
         owner_cli_note = (
             f"\n- Caller ID matches personal contact {contact_name}{rel_clause}:{notes_clause} "
@@ -1410,21 +1482,25 @@ async def run_inbound_voice_pipeline(
             or sanitize_untrusted_text(session.brief.target, max_len=80)
         )
 
-        # Safely learn new non-business personal callers (never overwrites seeded profile.yaml)
+        # Track met status for seeded contacts and safely learn new non-business personal callers
+        caller_spoke = any(
+            t.speaker != "agent" and t.text.strip() for t in session.status.transcript
+        )
         if (
             not prewarm_unanswered
+            and caller_spoke
             and not caller_is_owner_cli
-            and not org
-            and not matched_sid
-            and caller_name
             and not _is_spam_or_robocall_hangup(session, summary)
-            and (personal_contact is None or personal_contact.get("source") != "seeded")
             and getattr(settings, "personal_contacts_file", "")
         ):
             norm_cli = _normalize_phone(
                 session.brief.target, default_region=getattr(settings, "default_region", "")
             )
-            PersonalContactsStore(settings.personal_contacts_file).record(norm_cli, caller_name)
+            pc_store = PersonalContactsStore(settings.personal_contacts_file)
+            if personal_contact and personal_contact.get("source") == "seeded":
+                pc_store.mark_met(norm_cli)
+            elif not org and not matched_sid and caller_name:
+                pc_store.record(norm_cli, caller_name)
         full_summary = summary
         if action_needed:
             full_summary += f" Next step: {action_needed}"

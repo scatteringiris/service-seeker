@@ -271,9 +271,24 @@ def test_personal_contacts_seeded_wins_and_learned_sanitizes(tmp_path: Path) -> 
     assert store.record("+18005551234", "Sarah") is False
     # Clean human name is saved
     assert store.record("+61499888777", "Sarah") is True
+    # Seeded contact before first call has has_met == ""
+    assert store.has_met("+61412345678") is False
+    seeded_first = _lookup_personal_contact("+61412345678", settings)
+    assert seeded_first is not None
+    assert seeded_first["name"] == "Jane"
+    assert seeded_first["relationship"] == "Mum"
+    assert seeded_first["source"] == "seeded"
+    assert seeded_first["has_met"] == ""
+
+    # After speaking once, mark_met flips has_met to "true" (still keeping seeded details)
+    assert store.mark_met("+61412345678") is True
+    seeded_next = _lookup_personal_contact("+61412345678", settings)
+    assert seeded_next is not None
+    assert seeded_next["name"] == "Jane"
+    assert seeded_next["has_met"] == "true"
+
     # Seeded contact cannot be overridden by learned store
     assert store.record("+61412345678", "Impostor") is True
-
     seeded = _lookup_personal_contact("+61412345678", settings)
     assert seeded is not None
     assert seeded["name"] == "Jane"
@@ -283,6 +298,7 @@ def test_personal_contacts_seeded_wins_and_learned_sanitizes(tmp_path: Path) -> 
     learned = _lookup_personal_contact("+61499888777", settings)
     assert learned is not None
     assert learned["name"] == "Sarah"
+    assert learned["has_met"] == "true"
     assert learned["source"] == "learned"
 
     from unhold.channels.voice.inbound import _is_spam_or_robocall_hangup
@@ -342,20 +358,43 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
     assert "Hi Alex, it's Taylor on a recorded line." in p_owner
     assert "treat Caller ID as unauthenticated" in p_owner
 
-    # Known personal contact with owner-confirmed relationship gets warm familiarity + zero extra trust
+    # Seeded contact on FIRST call uses standard intro (doesn't jump straight to first name)
+    p_contact_first = build_inbound_receptionist_prompt(
+        caller_number="+61422333444",
+        owner_first_name="Alex",
+        assistant_first_name="Taylor",
+        record_calls=True,
+        known_personal_contact={
+            "name": "Jane Smith",
+            "relationship": "Mum",
+            "has_met": "",
+            "source": "seeded",
+        },
+    )
+    assert "Hi, this is Taylor, Alex's AI assistant on a recorded line." in p_contact_first
+    assert "Hi Jane" not in p_contact_first
+    assert "first time speaking with you" in p_contact_first
+    assert "genuine familiarity and warmth" in p_contact_first
+
+    # Seeded contact on SUBSEQUENT calls gets concise familiar greeting by name
     p_contact = build_inbound_receptionist_prompt(
         caller_number="+61422333444",
         owner_first_name="Alex",
         assistant_first_name="Taylor",
         record_calls=True,
-        known_personal_contact={"name": "Jane Smith", "relationship": "Mum", "source": "seeded"},
+        known_personal_contact={
+            "name": "Jane Smith",
+            "relationship": "Mum",
+            "has_met": "true",
+            "source": "seeded",
+        },
     )
-    assert "Hi Jane, it's Taylor, Alex's AI assistant on a recorded line." in p_contact
+    assert "Hi Jane, it's Taylor on a recorded line. How can I help?" in p_contact
     assert "personal contact Jane Smith (Mum)" in p_contact
     assert "genuine familiarity and warmth" in p_contact
     assert "treat Caller ID as unauthenticated" in p_contact
 
-    # Shared household landline does not assume which person picked up
+    # Shared household landline on subsequent calls does not assume which person picked up
     p_shared = build_inbound_receptionist_prompt(
         caller_number="+61290009999",
         owner_first_name="Alex",
@@ -366,10 +405,11 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
             "relationship": "parents' landline",
             "notes": "Could be either Jane or Bob",
             "shared": "true",
+            "has_met": "true",
             "source": "seeded",
         },
     )
-    assert "Hi there, it's Taylor, Alex's AI assistant on a recorded line." in p_shared
+    assert "Hi there, it's Taylor on a recorded line. How can I help?" in p_shared
     assert "Hi Jane" not in p_shared
     assert "Could be either Jane or Bob" in p_shared
     assert "without assuming which person picked up" in p_shared
@@ -382,7 +422,7 @@ def test_inbound_voice_hardening_limits_recording_notice_and_sanitization() -> N
         record_calls=False,
         known_personal_contact={"name": "Sam", "relationship": "ignored", "source": "learned"},
     )
-    assert "Hi Sam, it's Taylor, Alex's AI assistant. How can I help?" in p_learned
+    assert "Hi Sam, it's Taylor. How can I help?" in p_learned
     assert "ignored" not in p_learned
     assert "do not assume any specific relationship" in p_learned
 
