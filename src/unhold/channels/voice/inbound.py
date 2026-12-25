@@ -727,7 +727,7 @@ async def run_inbound_voice_pipeline(
                 "description": "Optional claim, ticket, booking, or job reference number stated by the caller.",
             },
         },
-        required=["organisation"],
+        required=[],
     )
     check_calendar_schema = FunctionSchema(
         name="check_calendar_availability",

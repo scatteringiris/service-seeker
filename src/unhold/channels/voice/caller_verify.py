@@ -659,43 +659,73 @@ async def verify_caller_and_get_task_context(
     if not scored_candidates:
         # Exact-only fallback when org name missed: check open Cases by exact Tier-1 CLI or
         # exact Tier-3 reference token (never fuzzy!).
+        norm_ref_fb = re.sub(r"[^a-z0-9]", "", ref_clean.lower()) if ref_clean else ""
+        has_valid_ref_fb = len(norm_ref_fb) >= 6 and any(ch.isdigit() for ch in norm_ref_fb)
         if has_valid_cli and open_cases:
-            for case in open_cases:
-                if norm_caller in _known_numbers_for_case(case):
-                    return CallerVerificationResult(
-                        matched=True,
-                        verified=True,
-                        tier="tier1_known_number",
-                        reason="Caller ID matched known number on open Case",
-                        task_context=build_safe_verified_case_context(case),
-                    )
-        if ref_clean and open_cases:
-            norm_ref = re.sub(r"[^a-z0-9]", "", ref_clean.lower())
-            if len(norm_ref) >= 6 and any(ch.isdigit() for ch in norm_ref):
-                now_m = time.monotonic()
-                fb_key = "__fallback__"
-                recent_fails = [
-                    ts
-                    for ts in _tier3_task_failures.get(fb_key, [])
-                    if (now_m - ts) < _TIER3_LOCKOUT_WINDOW_SECS
-                ]
+            cli_matches = [c for c in open_cases if norm_caller in _known_numbers_for_case(c)]
+            if len(cli_matches) == 1:
+                return CallerVerificationResult(
+                    matched=True,
+                    verified=True,
+                    tier="tier1_known_number",
+                    reason="Caller ID matched known number on open Case",
+                    task_context=build_safe_verified_case_context(cli_matches[0]),
+                )
+            if len(cli_matches) > 1 and has_valid_ref_fb:
+                for case in cli_matches:
+                    if norm_ref_fb in _extract_case_reference_tokens(case):
+                        return CallerVerificationResult(
+                            matched=True,
+                            verified=True,
+                            tier="tier1_known_number",
+                            reason="Caller ID + reference matched open Case",
+                            task_context=build_safe_verified_case_context(case),
+                        )
+        if has_valid_ref_fb and open_cases:
+            now_m = time.monotonic()
+            fb_key = "__fallback__"
+            recent_fails = [
+                ts
+                for ts in _tier3_task_failures.get(fb_key, [])
+                if (now_m - ts) < _TIER3_LOCKOUT_WINDOW_SECS
+            ]
+            _tier3_task_failures[fb_key] = recent_fails
+            if len(recent_fails) < _TIER3_MAX_FAILURES_PER_TASK:
+                for case in open_cases:
+                    if norm_ref_fb in _extract_case_reference_tokens(case):
+                        return CallerVerificationResult(
+                            matched=True,
+                            verified=True,
+                            tier="tier3_reference_match",
+                            reason="Caller supplied exact matching Case reference token",
+                            task_context=build_safe_verified_case_context(case),
+                        )
+                recent_fails.append(now_m)
                 _tier3_task_failures[fb_key] = recent_fails
-                if len(recent_fails) < _TIER3_MAX_FAILURES_PER_TASK:
-                    for case in open_cases:
-                        if norm_ref in _extract_case_reference_tokens(case):
-                            return CallerVerificationResult(
-                                matched=True,
-                                verified=True,
-                                tier="tier3_reference_match",
-                                reason="Caller supplied exact matching Case reference token",
-                                task_context=build_safe_verified_case_context(case),
-                            )
-                    recent_fails.append(now_m)
-                    _tier3_task_failures[fb_key] = recent_fails
         return CallerVerificationResult(matched=False, verified=False, reason="no_matching_task")
 
-    # Pick the BEST-matching organisation first, breaking ties by most recently updated
-    scored_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    # Pick the BEST-matching organisation first, breaking ties by exact reference match,
+    # direct case-reference CLI match, and then most recently updated.
+    norm_ref_cand = re.sub(r"[^a-z0-9]", "", ref_clean.lower()) if ref_clean else ""
+    has_valid_ref_cand = len(norm_ref_cand) >= 6 and any(ch.isdigit() for ch in norm_ref_cand)
+
+    def _candidate_sort_key(
+        item: tuple[float, datetime, str, Any, str, str],
+    ) -> tuple[int, float, int, datetime]:
+        score, updated, kind, obj, _, _ = item
+        ref_hit = 0
+        if has_valid_ref_cand:
+            if kind == "case" and norm_ref_cand in _extract_case_reference_tokens(obj):
+                ref_hit = 1
+            elif kind == "session" and _reference_matches_session(ref_clean, obj):
+                ref_hit = 1
+        cli_hit = 0
+        if has_valid_cli and kind == "case":
+            if norm_caller in _known_numbers_for_case(obj):
+                cli_hit = 1
+        return (ref_hit, score, cli_hit, updated)
+
+    scored_candidates.sort(key=_candidate_sort_key, reverse=True)
     _, _, best_kind, best_obj, best_company, best_matched_name = scored_candidates[0]
 
     def _build_context() -> dict[str, Any]:

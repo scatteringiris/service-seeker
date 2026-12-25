@@ -26,3 +26,7 @@ def _isolate_settings_and_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     monkeypatch.setenv("RECORDINGS_DIR", str(state_dir / "recordings"))
     monkeypatch.setenv("GCAL_TOKEN_FILE", str(state_dir / "gcal_token.json"))
     monkeypatch.setenv("WEBCHAT_USER_DATA_DIR", "")
+    from unhold.channels.voice import caller_verify
+
+    caller_verify._global_verify_timestamps.clear()
+    caller_verify._tier3_task_failures.clear()

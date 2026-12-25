@@ -600,6 +600,40 @@ async def test_inbound_tier1_verifies_case_reference_phone_and_exposes_next_acti
     assert ref_fb.verified is True
     assert ref_fb.tier == "tier3_reference_match"
 
+    # Multi-case disambiguation: a newer Vero Case must NOT shadow an older Vero Case when
+    # exact reference_number matches the older Case, and ambiguous CLI fallback must not guess!
+    newer_case = case_store.create_case(
+        company_name="Vero Insurance",
+        title="Home Storm Claim (H001111111)",
+        overall_goal="Fix roof tiles",
+        references={
+            "claim_number": "H001111111",
+            "shared_phone": "(02) 7258 4077",
+        },
+    )
+    assert newer_case.case_id
+    disambig = await verify_caller_and_get_task_context(
+        caller_number="+61290009999",
+        organisation="Vero Insurance",
+        reference_number="K003475082",
+        session_manager=mgr,
+        settings=settings,
+        web_verify_fn=_should_not_run,
+    )
+    assert disambig.verified is True
+    assert disambig.task_context is not None
+    assert "K003475082" in disambig.task_context["title"]
+
+    # Ambiguous CLI fallback across two open Cases sharing a phone number refuses to guess
+    ambig_cli = await verify_caller_and_get_task_context(
+        caller_number="+61272584077",
+        organisation="some unknown caller",
+        session_manager=mgr,
+        settings=settings,
+        web_verify_fn=_should_not_run,
+    )
+    assert ambig_cli.verified is False
+
 
 @pytest.mark.asyncio
 async def test_inbound_tier2_queries_matched_alias_first_and_calendar_helper_strips_titles(
