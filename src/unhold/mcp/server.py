@@ -1451,4 +1451,94 @@ def create_mcp_server(
                 result["content_base64"] = base64.b64encode(raw_bytes).decode("ascii")
         return result
 
+    @mcp.tool(
+        name="list_personal_contacts",
+        description=(
+            "List personal contacts used for warm inbound call greetings and SMS/email labelling, "
+            "merging seeded `profile.yaml` contacts, owner-confirmed MCP contacts, and "
+            "auto-learned non-business callers (including whether they have spoken with the "
+            "assistant yet)."
+        ),
+    )
+    async def list_personal_contacts() -> dict[str, Any]:
+        """Return all seeded, owner-confirmed, and auto-learned personal contacts."""
+        if resolved_forwarder is not None:
+            forwarded = await resolved_forwarder.call_tool("list_personal_contacts", {})
+            return forwarded if isinstance(forwarded, dict) else {"contacts": forwarded}
+        from unhold.channels.voice.inbound import list_personal_contacts_merged
+
+        contacts = list_personal_contacts_merged(resolved_settings)
+        return {"contacts": contacts, "count": len(contacts)}
+
+    @mcp.tool(
+        name="manage_personal_contact",
+        description=(
+            "Seed or update an owner-confirmed personal contact (name, phone, relationship, "
+            "shared household flag, notes) or delete a learned/confirmed entry. Confirmed "
+            "relationships enable warm, familiar greetings after the first call while NEVER "
+            "granting extra PII or business Case trust."
+        ),
+    )
+    async def manage_personal_contact(
+        action: Literal["upsert", "delete"],
+        phone: str,
+        name: str = "",
+        relationship: str = "",
+        shared: bool = False,
+        notes: str = "",
+        has_met: bool | None = None,
+    ) -> dict[str, Any]:
+        """Add/update an owner-confirmed personal contact or delete one from the local store."""
+        if resolved_forwarder is not None:
+            args: dict[str, Any] = {
+                "action": action,
+                "phone": phone,
+                "name": name,
+                "relationship": relationship,
+                "shared": shared,
+                "notes": notes,
+            }
+            if has_met is not None:
+                args["has_met"] = has_met
+            forwarded = await resolved_forwarder.call_tool("manage_personal_contact", args)
+            return forwarded if isinstance(forwarded, dict) else {"result": forwarded}
+
+        from unhold.channels.sms_webhook import normalize_phone_number
+        from unhold.channels.voice.inbound import PersonalContactsStore
+
+        region = getattr(resolved_settings, "default_region", "") or ""
+        norm_phone = normalize_phone_number(phone, default_region=region)
+        if not norm_phone:
+            raise ToolError(f"Could not normalize phone number: {phone!r}")
+        store_path = getattr(resolved_settings, "personal_contacts_file", "")
+        if not store_path:
+            raise ToolError("PERSONAL_CONTACTS_FILE is not configured.")
+        store = PersonalContactsStore(store_path)
+
+        if action == "delete":
+            removed = store.delete(norm_phone)
+            return {
+                "deleted": removed,
+                "phone": norm_phone,
+                "note": (
+                    "Removed from personal_contacts.json. If this number is also listed in "
+                    "profile.yaml, remove it there too to stop it from appearing."
+                    if removed
+                    else "No entry found in personal_contacts.json for this number."
+                ),
+            }
+
+        try:
+            saved = store.upsert_confirmed(
+                norm_phone,
+                name=name,
+                relationship=relationship,
+                notes=notes,
+                shared=shared,
+                has_met=has_met,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise ToolError(str(exc)) from exc
+        return {"saved": True, "contact": saved}
+
     return mcp

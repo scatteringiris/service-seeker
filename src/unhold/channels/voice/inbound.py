@@ -220,6 +220,26 @@ class PersonalContactsStore:
         entry = self._load().get(normalized_phone)
         if not isinstance(entry, dict):
             return None
+        if entry.get("confirmed") is True:
+            name = sanitize_untrusted_text(str(entry.get("name") or ""), max_len=40)
+            if not name:
+                return None
+            met = bool(entry.get("met") is True)
+            if not met:
+                try:
+                    met = int(entry.get("calls_count", 0)) >= 1
+                except (TypeError, ValueError):
+                    met = False
+            return {
+                "name": name,
+                "relationship": sanitize_untrusted_text(
+                    str(entry.get("relationship") or ""), max_len=40
+                ),
+                "notes": sanitize_untrusted_text(str(entry.get("notes") or ""), max_len=140),
+                "shared": "true" if entry.get("shared") else "",
+                "has_met": "true" if met else "",
+                "source": "confirmed",
+            }
         name = _sanitize_personal_contact_name(str(entry.get("name") or ""))
         if not name:
             return None
@@ -228,6 +248,7 @@ class PersonalContactsStore:
             "name": name,
             "relationship": "",
             "notes": "",
+            "shared": "",
             "has_met": "true",
             "source": "learned",
         }
@@ -247,25 +268,105 @@ class PersonalContactsStore:
             return False
         data = self._load()
         prev = data.get(normalized_phone) if isinstance(data.get(normalized_phone), dict) else {}
+        # Auto-learning NEVER overwrites an owner-confirmed contact
+        if prev.get("confirmed") is True:
+            return self.mark_met(normalized_phone)
         try:
             prev_count = int(prev.get("calls_count", 0))
         except (TypeError, ValueError):
             prev_count = 0
         data[normalized_phone] = {
             "name": name,
+            "confirmed": False,
             "met": True,
             "calls_count": prev_count + 1,
             "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
         return self._save(data)
 
+    def upsert_confirmed(
+        self,
+        normalized_phone: str,
+        *,
+        name: str,
+        relationship: str = "",
+        notes: str = "",
+        shared: bool = False,
+        has_met: bool | None = None,
+    ) -> dict[str, Any]:
+        """Create or update an owner-confirmed personal contact (via authenticated MCP)."""
+        if not (
+            normalized_phone
+            and normalized_phone.startswith("+")
+            and 8 <= len(normalized_phone) <= 16
+            and normalized_phone[1:].isdigit()
+        ):
+            raise ValueError(f"Invalid E.164 phone number: {normalized_phone!r}")
+        clean_name = sanitize_untrusted_text(name, max_len=40)
+        if not clean_name:
+            raise ValueError("Contact name is required.")
+        clean_rel = sanitize_untrusted_text(relationship, max_len=40)
+        clean_notes = sanitize_untrusted_text(notes, max_len=140)
+        data = self._load()
+        prev = data.get(normalized_phone) if isinstance(data.get(normalized_phone), dict) else {}
+        try:
+            prev_count = int(prev.get("calls_count", 0))
+        except (TypeError, ValueError):
+            prev_count = 0
+        if has_met is None:
+            met = bool(prev.get("met") is True or prev_count >= 1)
+            if not met and prev and _sanitize_personal_contact_name(str(prev.get("name") or "")):
+                met = True
+        else:
+            met = bool(has_met)
+        entry: dict[str, Any] = {
+            "name": clean_name,
+            "relationship": clean_rel,
+            "notes": clean_notes,
+            "shared": bool(shared),
+            "confirmed": True,
+            "met": met,
+            "calls_count": max(prev_count, 1) if met else 0,
+            "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        data[normalized_phone] = entry
+        if not self._save(data):
+            raise RuntimeError("Failed to save personal_contacts.json")
+        return {"phone": normalized_phone, **entry}
+
+    def delete(self, normalized_phone: str) -> bool:
+        """Delete a contact entry from personal_contacts.json. Returns True if removed."""
+        if not normalized_phone:
+            return False
+        data = self._load()
+        if normalized_phone not in data:
+            return False
+        del data[normalized_phone]
+        return self._save(data)
+
+    def list_entries(self) -> dict[str, dict[str, Any]]:
+        """Return all persisted entries keyed by normalized E.164 phone."""
+        return self._load()
+
 
 def _lookup_personal_contact(caller_number: str, settings: Settings) -> dict[str, str] | None:
-    """Look up a non-business personal contact (seeded profile.yaml wins over learned store)."""
+    """Look up a non-business personal contact.
+
+    Precedence:
+    1. Owner-confirmed MCP contact (`confirmed: true` in `personal_contacts.json`)
+    2. Seeded `profile.yaml` `contacts:` entry
+    3. Auto-learned non-business caller (`confirmed: false`, never carries a relationship)
+    """
     region = getattr(settings, "default_region", "") or ""
     norm_caller = _normalize_phone(caller_number, default_region=region)
     if not norm_caller:
         return None
+    store_path = getattr(settings, "personal_contacts_file", "")
+    store = PersonalContactsStore(store_path) if store_path else None
+    store_hit = store.lookup(norm_caller) if store is not None else None
+    if store_hit and store_hit.get("source") == "confirmed":
+        return store_hit
+
     profile = load_profile(settings.profile_path)
     contacts = profile.get("contacts") if isinstance(profile, dict) else None
     if isinstance(contacts, list):
@@ -278,12 +379,7 @@ def _lookup_personal_contact(caller_number: str, settings: Settings) -> dict[str
             if _normalize_phone(raw_phone, default_region=region) == norm_caller:
                 name = sanitize_untrusted_text(str(item.get("name") or ""), max_len=40)
                 if name:
-                    store_path = getattr(settings, "personal_contacts_file", "")
-                    met = (
-                        PersonalContactsStore(store_path).has_met(norm_caller)
-                        if store_path
-                        else False
-                    )
+                    met = store.has_met(norm_caller) if store is not None else False
                     return {
                         "name": name,
                         "relationship": sanitize_untrusted_text(
@@ -294,10 +390,103 @@ def _lookup_personal_contact(caller_number: str, settings: Settings) -> dict[str
                         "has_met": "true" if met else "",
                         "source": "seeded",
                     }
+    return store_hit
+
+
+def list_personal_contacts_merged(settings: Settings) -> list[dict[str, Any]]:
+    """Return merged personal contacts from `profile.yaml` and `personal_contacts.json`."""
+    region = getattr(settings, "default_region", "") or ""
     store_path = getattr(settings, "personal_contacts_file", "")
-    if store_path:
-        return PersonalContactsStore(store_path).lookup(norm_caller)
-    return None
+    store = PersonalContactsStore(store_path) if store_path else None
+    store_entries = store.list_entries() if store is not None else {}
+
+    merged: dict[str, dict[str, Any]] = {}
+    profile = load_profile(settings.profile_path)
+    contacts = profile.get("contacts") if isinstance(profile, dict) else None
+    if isinstance(contacts, list):
+        for item in contacts:
+            if not isinstance(item, dict):
+                continue
+            raw_phone = str(item.get("phone") or "").strip()
+            if not raw_phone or raw_phone.startswith("<"):
+                continue
+            norm = _normalize_phone(raw_phone, default_region=region)
+            if not norm:
+                continue
+            name = sanitize_untrusted_text(str(item.get("name") or ""), max_len=40)
+            if not name:
+                continue
+            st_entry = store_entries.get(norm) if isinstance(store_entries.get(norm), dict) else {}
+            try:
+                calls_count = int(st_entry.get("calls_count", 0))
+            except (TypeError, ValueError):
+                calls_count = 0
+            met = bool(store.has_met(norm)) if store is not None else False
+            merged[norm] = {
+                "phone": norm,
+                "name": name,
+                "relationship": sanitize_untrusted_text(
+                    str(item.get("relationship") or ""), max_len=40
+                ),
+                "notes": sanitize_untrusted_text(str(item.get("notes") or ""), max_len=140),
+                "shared": bool(item.get("shared")),
+                "has_met": met,
+                "calls_count": calls_count,
+                "source": "seeded",
+                "in_profile_yaml": True,
+            }
+
+    for norm, entry in store_entries.items():
+        if not isinstance(entry, dict):
+            continue
+        is_confirmed = entry.get("confirmed") is True
+        if is_confirmed:
+            name = sanitize_untrusted_text(str(entry.get("name") or ""), max_len=40)
+            if not name:
+                continue
+            try:
+                calls_count = int(entry.get("calls_count", 0))
+            except (TypeError, ValueError):
+                calls_count = 0
+            met = bool(entry.get("met") is True or calls_count >= 1)
+            merged[norm] = {
+                "phone": norm,
+                "name": name,
+                "relationship": sanitize_untrusted_text(
+                    str(entry.get("relationship") or ""), max_len=40
+                ),
+                "notes": sanitize_untrusted_text(str(entry.get("notes") or ""), max_len=140),
+                "shared": bool(entry.get("shared")),
+                "has_met": met,
+                "calls_count": calls_count,
+                "source": "confirmed",
+                "in_profile_yaml": norm in merged,
+            }
+        elif norm not in merged:
+            name = _sanitize_personal_contact_name(str(entry.get("name") or ""))
+            if not name:
+                continue
+            try:
+                calls_count = int(entry.get("calls_count", 1))
+            except (TypeError, ValueError):
+                calls_count = 1
+            merged[norm] = {
+                "phone": norm,
+                "name": name,
+                "relationship": "",
+                "notes": "",
+                "shared": False,
+                "has_met": True,
+                "calls_count": max(calls_count, 1),
+                "source": "learned",
+                "in_profile_yaml": False,
+            }
+
+    order = {"confirmed": 0, "seeded": 1, "learned": 2}
+    return sorted(
+        merged.values(),
+        key=lambda c: (order.get(str(c.get("source")), 9), str(c.get("name", "")).lower()),
+    )
 
 
 def _is_owner_phone(caller_number: str, settings: Settings) -> bool:
@@ -427,7 +616,7 @@ def _build_inbound_opening_greeting(
         return intro_name, owner_cli_note
 
     if known_personal_contact and known_personal_contact.get("name"):
-        is_seeded = known_personal_contact.get("source") == "seeded"
+        is_seeded = known_personal_contact.get("source") in ("seeded", "confirmed")
         raw_name = str(known_personal_contact["name"])
         contact_name = (
             sanitize_untrusted_text(raw_name, max_len=40)
@@ -1497,7 +1686,7 @@ async def run_inbound_voice_pipeline(
                 session.brief.target, default_region=getattr(settings, "default_region", "")
             )
             pc_store = PersonalContactsStore(settings.personal_contacts_file)
-            if personal_contact and personal_contact.get("source") == "seeded":
+            if personal_contact and personal_contact.get("source") in ("seeded", "confirmed"):
                 pc_store.mark_met(norm_cli)
             elif not org and not matched_sid and caller_name:
                 pc_store.record(norm_cli, caller_name)

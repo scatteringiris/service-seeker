@@ -435,3 +435,88 @@ async def test_promote_and_attach_unassociated_inbound_calls_post_hoc_e2e(tmp_pa
     by_sid_after = {item["session_id"]: item for item in listed_after}
     assert by_sid_after["inb111111111"]["linked_case_ids"] == [cid]
     assert by_sid_after["inb222222222"]["linked_case_ids"] == [cid]
+
+
+@pytest.mark.asyncio
+async def test_mcp_personal_contacts_seed_confirm_and_delete_e2e(tmp_path: Path) -> None:
+    """MCP tools can list, seed, confirm relationships on learned callers, and delete contacts."""
+    from unhold.channels.voice.inbound import PersonalContactsStore, _lookup_personal_contact
+
+    prof = tmp_path / "profile.yaml"
+    prof.write_text(
+        "identity:\n  full_name: Alex Test\ncontacts:\n"
+        "  - name: Jane\n    relationship: mum\n    phone: '+61412000111'\n",
+        encoding="utf-8",
+    )
+    settings = make_e2e_settings(
+        tmp_path,
+        profile_path=str(prof),
+        personal_contacts_file=str(tmp_path / "personal_contacts.json"),
+        gcal_timezone="Australia/Sydney",
+    )
+    store = PersonalContactsStore(settings.personal_contacts_file)
+    # Simulate a previously learned caller (name only, no relationship)
+    assert store.record("+61499111222", "Sam") is True
+
+    sm = SessionManager(settings=settings)
+    mcp = create_mcp_server(session_manager=sm, settings=settings)
+
+    # 1. list_personal_contacts returns both seeded and learned contacts
+    listed = await _call_tool(mcp, "list_personal_contacts", {})
+    assert listed["count"] == 2
+    by_phone = {c["phone"]: c for c in listed["contacts"]}
+    assert by_phone["+61412000111"]["source"] == "seeded"
+    assert by_phone["+61412000111"]["has_met"] is False
+    assert by_phone["+61499111222"]["source"] == "learned"
+    assert by_phone["+61499111222"]["relationship"] == ""
+    assert by_phone["+61499111222"]["has_met"] is True
+
+    # 2. Owner confirms Sam's relationship via MCP (preserves has_met=True)
+    res_confirm = await _call_tool(
+        mcp,
+        "manage_personal_contact",
+        {
+            "action": "upsert",
+            "phone": "0499 111 222",
+            "name": "Sam Taylor",
+            "relationship": "cousin",
+        },
+    )
+    assert res_confirm["saved"] is True
+    assert res_confirm["contact"]["confirmed"] is True
+    assert res_confirm["contact"]["met"] is True
+    sam_lookup = _lookup_personal_contact("+61499111222", settings)
+    assert sam_lookup is not None
+    assert sam_lookup["source"] == "confirmed"
+    assert sam_lookup["relationship"] == "cousin"
+    assert sam_lookup["has_met"] == "true"
+
+    # Auto-learning CANNOT overwrite an owner-confirmed contact
+    assert store.record("+61499111222", "Impostor") is True
+    sam_after = _lookup_personal_contact("+61499111222", settings)
+    assert sam_after is not None
+    assert sam_after["name"] == "Sam Taylor"
+    assert sam_after["relationship"] == "cousin"
+
+    # 3. Seed a brand-new contact via MCP (has_met starts False so first call uses standard intro)
+    res_new = await _call_tool(
+        mcp,
+        "manage_personal_contact",
+        {
+            "action": "upsert",
+            "phone": "0400 222 333",
+            "name": "Dave",
+            "relationship": "mate",
+        },
+    )
+    assert res_new["saved"] is True
+    assert res_new["contact"]["met"] is False
+
+    # 4. Delete contact via MCP
+    res_del = await _call_tool(
+        mcp,
+        "manage_personal_contact",
+        {"action": "delete", "phone": "+61400222333"},
+    )
+    assert res_del["deleted"] is True
+    assert _lookup_personal_contact("+61400222333", settings) is None
