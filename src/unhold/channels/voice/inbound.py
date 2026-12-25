@@ -1153,7 +1153,7 @@ def _validate_inbound_twilio_signature(
     settings: Settings,
     route_suffix: str,
 ) -> bool:
-    auth_token = (settings.twilio_auth_token or "").strip()
+    auth_token = (settings.twilio_voice_auth_token or settings.twilio_auth_token or "").strip()
     if not auth_token:
         return bool(settings.allow_unauthenticated_webhooks)
 

@@ -562,28 +562,18 @@ async def dial_owner_via_twilio(
     timeout_secs: int = 25,
 ) -> str:
     """Place an outbound Twilio call to the owner's mobile with whisper + Press-1 screen."""
-    from twilio.rest import Client as TwilioClient
+    from unhold.channels.voice.driver import (
+        create_twilio_voice_client,
+        resolve_twilio_voice_credentials,
+    )
 
     if not settings.twilio_account_sid or not settings.twilio_phone_number:
         raise RuntimeError("Twilio credentials and TWILIO_PHONE_NUMBER are required to dial owner.")
 
-    if settings.twilio_api_key_sid and settings.twilio_api_key_secret:
-        client = TwilioClient(
-            settings.twilio_api_key_sid,
-            settings.twilio_api_key_secret,
-            settings.twilio_account_sid,
-            region=settings.twilio_region or None,
-            edge=settings.twilio_edge or None,
-        )
-    elif settings.twilio_auth_token:
-        client = TwilioClient(
-            settings.twilio_account_sid,
-            settings.twilio_auth_token,
-            region=settings.twilio_region or None,
-            edge=settings.twilio_edge or None,
-        )
-    else:
+    vc = resolve_twilio_voice_credentials(settings)
+    if not ((vc["api_key_sid"] and vc["api_key_secret"]) or vc["auth_token"]):
         raise RuntimeError("No Twilio auth token or API key configured.")
+    client = create_twilio_voice_client(settings)
 
     pub_base = settings.public_base_url.rstrip("/")
     twiml_url = f"{pub_base}/twilio/owner-conference-twiml/{session_id}?token={conference_token}"
@@ -608,25 +598,15 @@ async def hangup_twilio_call(*, settings: Settings, call_sid: str) -> None:
     """Actively terminate a Twilio call leg (e.g. owner conference leg on timeout or rep hangup)."""
     if not call_sid or call_sid.startswith("CA_OWNER_SYNTHETIC") or not settings.twilio_account_sid:
         return
-    from twilio.rest import Client as TwilioClient
+    from unhold.channels.voice.driver import (
+        create_twilio_voice_client,
+        resolve_twilio_voice_credentials,
+    )
 
-    if settings.twilio_api_key_sid and settings.twilio_api_key_secret:
-        client = TwilioClient(
-            settings.twilio_api_key_sid,
-            settings.twilio_api_key_secret,
-            settings.twilio_account_sid,
-            region=settings.twilio_region or None,
-            edge=settings.twilio_edge or None,
-        )
-    elif settings.twilio_auth_token:
-        client = TwilioClient(
-            settings.twilio_account_sid,
-            settings.twilio_auth_token,
-            region=settings.twilio_region or None,
-            edge=settings.twilio_edge or None,
-        )
-    else:
+    vc = resolve_twilio_voice_credentials(settings)
+    if not ((vc["api_key_sid"] and vc["api_key_secret"]) or vc["auth_token"]):
         return
+    client = create_twilio_voice_client(settings)
 
     def _end() -> None:
         client.calls(call_sid).update(status="completed")

@@ -914,3 +914,44 @@ async def test_inbound_pipeline_failure_alert_sends_sms_and_rate_limits() -> Non
     assert sent2 is False
     assert notifier.send_sms.await_count == 1
     _inbound_failure_alert_last_mono.clear()
+
+
+def test_split_twilio_voice_and_sms_regional_credentials() -> None:
+    """Voice can target `au1` + `sydney` with a regional API key while SMS stays in `us1`."""
+    from unhold.channels.voice.driver import (
+        create_twilio_client,
+        create_twilio_voice_client,
+        resolve_twilio_voice_credentials,
+    )
+    from unhold.channels.voice.pipeline import _build_twilio_serializer
+
+    settings = Settings(
+        twilio_account_sid="AC_TEST_ACCOUNT_SID",
+        twilio_auth_token="us1_auth_token",
+        twilio_api_key_sid="SK_US1_KEY",
+        twilio_api_key_secret="us1_secret",
+        twilio_region="us1",
+        twilio_edge="sydney",
+        twilio_voice_region="au1",
+        twilio_voice_edge="sydney",
+        twilio_voice_api_key_sid="SK_AU1_KEY",
+        twilio_voice_api_key_secret="au1_secret",
+    )
+    vc = resolve_twilio_voice_credentials(settings)
+    assert vc["region"] == "au1"
+    assert vc["edge"] == "sydney"
+    assert vc["api_key_sid"] == "SK_AU1_KEY"
+
+    c_sms = create_twilio_client(settings)
+    c_voice = create_twilio_voice_client(settings)
+    assert c_sms.get_hostname("https://api.twilio.com") == "https://api.sydney.us1.twilio.com"
+    assert c_voice.get_hostname("https://api.twilio.com") == "https://api.sydney.au1.twilio.com"
+
+    ser = _build_twilio_serializer(
+        stream_sid="MZ_TEST",
+        call_sid="CA" + "a" * 32,
+        settings=settings,
+    )
+    assert ser._region == "au1"
+    assert ser._edge == "sydney"
+    assert ser._api_key_sid == "SK_AU1_KEY"

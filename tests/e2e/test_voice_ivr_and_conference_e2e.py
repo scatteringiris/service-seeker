@@ -316,7 +316,9 @@ async def test_twilio_play_digits_ws_disconnect_reconnect_preserves_call_and_rec
     classifier1 = _StubClassifierOpenAI(_solve)
     ws1 = InProcessWebSocketPair()
 
-    with patch("unhold.channels.voice.pipeline.create_twilio_client", return_value=fake_twilio):
+    with patch(
+        "unhold.channels.voice.pipeline.create_twilio_voice_client", return_value=fake_twilio
+    ):
         t1 = asyncio.create_task(
             run_voice_pipeline(
                 ws1.server,

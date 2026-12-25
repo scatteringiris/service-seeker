@@ -22,6 +22,12 @@ class Settings(BaseSettings):
     twilio_phone_number: str = ""
     twilio_region: str = "us1"
     twilio_edge: str = ""
+    # Optional Voice-only regional overrides (e.g. Voice in `au1`/`ie1` while SMS stays in `us1`):
+    twilio_voice_region: str = ""
+    twilio_voice_edge: str = ""
+    twilio_voice_auth_token: str = ""
+    twilio_voice_api_key_sid: str = ""
+    twilio_voice_api_key_secret: str = ""
 
     openai_api_key: str = ""
     openai_realtime_model: str = "gpt-live-1.2"

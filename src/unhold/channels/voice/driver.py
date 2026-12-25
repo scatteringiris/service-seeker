@@ -35,8 +35,27 @@ from unhold.core.session_manager import ManagedSession
 _VALID_DTMF_CHARS = frozenset("0123456789*#wW")
 
 
+def resolve_twilio_voice_credentials(settings: Settings) -> dict[str, str]:
+    """Return effective Voice region, edge, API key, and auth token (falling back to global TWILIO_*)."""
+    region = (settings.twilio_voice_region or settings.twilio_region or "").strip()
+    edge = (settings.twilio_voice_edge or settings.twilio_edge or "").strip()
+    api_key_sid = (settings.twilio_voice_api_key_sid or "").strip()
+    api_key_secret = (settings.twilio_voice_api_key_secret or "").strip()
+    if not (api_key_sid and api_key_secret) and not settings.twilio_voice_region:
+        api_key_sid = (settings.twilio_api_key_sid or "").strip()
+        api_key_secret = (settings.twilio_api_key_secret or "").strip()
+    auth_token = (settings.twilio_voice_auth_token or settings.twilio_auth_token or "").strip()
+    return {
+        "region": region,
+        "edge": edge,
+        "api_key_sid": api_key_sid,
+        "api_key_secret": api_key_secret,
+        "auth_token": auth_token,
+    }
+
+
 def create_twilio_client(settings: Settings) -> TwilioClient:
-    """Instantiate a Twilio REST Client using either API Key or Auth Token credentials."""
+    """Instantiate a Twilio REST Client (global/SMS region) using API Key or Auth Token."""
     region = settings.twilio_region or None
     edge = settings.twilio_edge or None
 
@@ -52,6 +71,29 @@ def create_twilio_client(settings: Settings) -> TwilioClient:
     return TwilioClient(
         username=settings.twilio_account_sid,
         password=settings.twilio_auth_token,
+        region=region,
+        edge=edge,
+    )
+
+
+def create_twilio_voice_client(settings: Settings) -> TwilioClient:
+    """Instantiate a Twilio REST Client scoped to the Voice region (e.g. `au1` + `sydney`)."""
+    vc = resolve_twilio_voice_credentials(settings)
+    region = vc["region"] or None
+    edge = vc["edge"] or None
+
+    if vc["api_key_sid"] and vc["api_key_secret"]:
+        return TwilioClient(
+            username=vc["api_key_sid"],
+            password=vc["api_key_secret"],
+            account_sid=settings.twilio_account_sid,
+            region=region,
+            edge=edge,
+        )
+
+    return TwilioClient(
+        username=settings.twilio_account_sid,
+        password=vc["auth_token"],
         region=region,
         edge=edge,
     )
@@ -238,7 +280,7 @@ class VoiceChannelDriver(ChannelDriver):
     def _get_twilio_client(self) -> TwilioClient:
         if self._twilio_client is not None:
             return self._twilio_client
-        return create_twilio_client(self._settings)
+        return create_twilio_voice_client(self._settings)
 
     def _build_wss_stream_url(self, session_id: str) -> str:
         base = self._settings.public_base_url.rstrip("/")

@@ -88,7 +88,10 @@ from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import (
 )
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
-from unhold.channels.voice.driver import create_twilio_client
+from unhold.channels.voice.driver import (
+    create_twilio_voice_client,
+    resolve_twilio_voice_credentials,
+)
 from unhold.channels.voice.hold_gate import (
     HoldAndIVRTurnStopStrategy,
     HoldVerdict,
@@ -873,16 +876,17 @@ def _build_twilio_serializer(
     call_sid: str,
     settings: Settings,
 ) -> TwilioFrameSerializer:
-    """Build a TwilioFrameSerializer with credentials and regional edge settings."""
-    has_api_key = bool(settings.twilio_api_key_sid and settings.twilio_api_key_secret)
-    has_auth_token = bool(settings.twilio_auth_token)
+    """Build a TwilioFrameSerializer with Voice-region credentials and regional edge settings."""
+    vc = resolve_twilio_voice_credentials(settings)
+    has_api_key = bool(vc["api_key_sid"] and vc["api_key_secret"])
+    has_auth_token = bool(vc["auth_token"])
     has_account = bool(settings.twilio_account_sid)
     is_real_twilio_call = bool(call_sid and _REAL_TWILIO_CALL_SID_RE.match(call_sid))
     can_auto_hangup = bool(is_real_twilio_call and has_account and (has_api_key or has_auth_token))
 
     params = TwilioFrameSerializer.InputParams(auto_hang_up=can_auto_hangup)
-    region = settings.twilio_region or None
-    edge = settings.twilio_edge or None
+    region = vc["region"] or None
+    edge = vc["edge"] or None
     if not (region and edge):
         region = None
         edge = None
@@ -892,8 +896,8 @@ def _build_twilio_serializer(
             stream_sid=stream_sid,
             call_sid=call_sid or None,
             account_sid=settings.twilio_account_sid or None,
-            api_key_sid=settings.twilio_api_key_sid,
-            api_key_secret=settings.twilio_api_key_secret,
+            api_key_sid=vc["api_key_sid"],
+            api_key_secret=vc["api_key_secret"],
             region=region,
             edge=edge,
             params=params,
@@ -903,7 +907,7 @@ def _build_twilio_serializer(
         stream_sid=stream_sid,
         call_sid=call_sid or None,
         account_sid=settings.twilio_account_sid or None,
-        auth_token=settings.twilio_auth_token or None,
+        auth_token=vc["auth_token"] or None,
         region=region,
         edge=edge,
         params=params,
@@ -1997,7 +2001,7 @@ async def run_voice_pipeline(
                 session.driver_context["twiml_dtmf_reconnect_until"] = time.monotonic() + 12.0
                 if recorder is not None:
                     session.driver_context["twiml_dtmf_recorder"] = recorder
-                client = create_twilio_client(settings)
+                client = create_twilio_voice_client(settings)
                 await asyncio.to_thread(lambda: client.calls(call_sid).update(twiml=twiml))
             except Exception as exc:
                 twiml_reconnect_initiated_by_this_ws = False
