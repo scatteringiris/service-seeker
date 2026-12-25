@@ -16,11 +16,12 @@ Use the `unhold` MCP tools to handle customer service interactions autonomously 
 
 1. **Always honour the user's explicit channel choice** (*"call..."* → `voice`, *"email..."* → `email`, *"chat with..."* → `webchat`, *"check my portal..."* → `portal`).
 2. **Otherwise prefer faster, lower-cost self-service channels first:**
-   - `portal` → self-service lookups, account balances, tracking, and PDF bill/statement downloads.
+   - `portal` → self-service lookups, account balances, tracking, and PDF bill/statement downloads. *(Skip `portal` for passkey/WebAuthn-only logins such as myGov — remote Linux/noVNC Chromium cannot complete device passkeys; use another channel or ask the user directly.)*
    - `webchat` / `webform` / `sms` → interactive enquiries, quote requests, and bookings.
    - `email` → formal disputes, attachments, or written paper trails.
    - `voice` → fallback when digital channels are unavailable or phone-only handling is required.
 3. **Single provider vs. multi-provider vs. ongoing Case Autopilot:**
+   - **Check `list_cases` first** before calling `create_case` or starting a follow-up session, so related calls/emails/chats attach to the existing Case instead of splitting context.
    - Use `start_service_session` for a single provider on a chosen channel (passing `case_id` to carry context across follow-ups; pass `one_shot=True` for trivial stateless lookups).
    - Use `start_mission` (`mode="sequential"` or `"parallel_quotes"`) when contacting multiple providers or when you want hands-off cross-channel fallback with an explicit owner `GO` gate before any binding commitment.
    - Use `start_mission(mode="case_followup", case_id=...)` to put an existing multi-step Case (e.g., an insurance claim or dispute) on autopilot: after each session or inbound provider reply, Unhold dynamically chooses the next channel, counterparty, and business-hours schedule (via `SessionScheduler`), while pausing for owner `GO` approval before contacting any new third party or exceeding `allowed_decisions`.
@@ -39,6 +40,5 @@ Use the `unhold` MCP tools to handle customer service interactions autonomously 
 
 ## 3. Safety & Privacy Defaults
 
-- Never ask the user to paste passwords or payment card numbers into chat — rely on Unhold's zero-LLM 2FA, noVNC handoff, and private payment conference (`private_payment=True`).
-- Strongly advise against signing into internet banking or brokerage portals inside Unhold.
-- Confirm clear decision boundaries (`allowed_decisions` vs. `must_ask_user_for`) before starting any session that could spend money, change a plan, or cancel a service.
+- Never ask for passwords or card numbers in chat — use zero-LLM 2FA, noVNC handoff, or `private_payment=True`; advise against signing into internet banking/brokerage portals inside Unhold.
+- Confirm clear decision boundaries (`allowed_decisions` vs. `must_ask_user_for`) before any action that spends money, changes a plan, or cancels a service.
