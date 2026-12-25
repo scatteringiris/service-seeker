@@ -1403,9 +1403,10 @@ def create_mcp_server(
     @mcp.tool(
         name="get_case_attachment",
         description=(
-            "Retrieve a saved case or portal attachment (PDF, receipt, invoice, etc.) for remote "
-            "MCP clients: returns extracted text (when available), a 15-minute signed HTTPS "
-            "download link, and optionally base64 bytes (for files <= 2 MB)."
+            "Retrieve a saved case/portal attachment (PDF, receipt, invoice) OR a voice call "
+            "recording (`.wav` / `.json` from `recordings_dir`) for remote MCP clients: returns "
+            "extracted text (when available), a 15-minute signed HTTPS download link, and "
+            "optionally base64 bytes (for files <= 2 MB)."
         ),
     )
     async def get_case_attachment(
@@ -1413,14 +1414,16 @@ def create_mcp_server(
         include_text: bool = True,
         include_base64: bool = False,
     ) -> dict[str, Any]:
-        """Inspect and/or generate a short-lived HTTPS download link for a saved case attachment."""
+        """Inspect and/or generate a short-lived HTTPS download link for an attachment or call recording."""
         import base64
         import mimetypes
         from urllib.parse import quote
 
         try:
             resolved_path = resolve_safe_case_attachment(
-                path_or_filename, resolved_settings.case_attachments_dir
+                path_or_filename,
+                resolved_settings.case_attachments_dir,
+                recordings_dir=resolved_settings.recordings_dir,
             )
         except SafetyError as exc:
             raise ToolError(str(exc)) from exc
@@ -1434,6 +1437,7 @@ def create_mcp_server(
             tok, expires_in = resolved_attachment_tokens.issue_token(
                 resolved_path,
                 case_attachments_dir=resolved_settings.case_attachments_dir,
+                recordings_dir=resolved_settings.recordings_dir,
             )
             download_url = f"{pub_base}/attachments/{tok}/{quote(resolved_path.name)}"
 

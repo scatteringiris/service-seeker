@@ -301,10 +301,11 @@ def create_app(
 
     @app.get("/attachments/{token}/{filename}")
     async def download_case_attachment(token: str, filename: str) -> FileResponse:
-        """Serve a case/portal attachment using a short-lived unguessable download token."""
+        """Serve a case/portal attachment or call recording using a short-lived signed token."""
         resolved = attachment_token_store.resolve_token(
             token,
             case_attachments_dir=resolved_settings.case_attachments_dir,
+            recordings_dir=resolved_settings.recordings_dir,
         )
         if resolved is None or resolved.name != filename:
             raise HTTPException(status_code=404, detail="Attachment link expired or not found.")

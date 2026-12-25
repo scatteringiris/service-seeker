@@ -23,6 +23,7 @@ from typing import Any
 from unhold.core.safety import SafetyError, _is_sensitive_attachment_path
 
 _TEXT_EXTENSIONS = frozenset({".txt", ".csv", ".json", ".md", ".html", ".htm", ".xml", ".eml"})
+_RECORDING_EXTENSIONS = frozenset({".wav", ".mp3", ".ogg", ".m4a", ".json"})
 _DEFAULT_TOKEN_TTL_SECS = 900.0  # 15 minutes
 _MAX_ACTIVE_TOKENS = 200
 
@@ -49,16 +50,27 @@ class AttachmentTokenStore:
         file_path: Path,
         *,
         case_attachments_dir: str = "",
+        recordings_dir: str = "",
         ttl_secs: float = _DEFAULT_TOKEN_TTL_SECS,
     ) -> tuple[str, int]:
         """Issue a signed URL-safe download token valid for `ttl_secs` seconds."""
         ttl_int = int(max(30.0, float(ttl_secs)))
         exp = int(time.time()) + ttl_int
         resolved = file_path.resolve()
+        rel = ""
         if (case_attachments_dir or "").strip():
             root = Path(case_attachments_dir).expanduser().resolve()
-            rel = str(resolved.relative_to(root))
-        else:
+            if resolved.is_relative_to(root):
+                rel = str(resolved.relative_to(root))
+        if not rel and (recordings_dir or "").strip():
+            rec_root = Path(recordings_dir).expanduser().resolve()
+            if resolved.is_relative_to(rec_root):
+                rel = f"rec/{resolved.relative_to(rec_root)}"
+        if not rel:
+            if (case_attachments_dir or "").strip() or (recordings_dir or "").strip():
+                raise SafetyError(
+                    f"Refused token for {resolved.name!r}: outside allowed attachment/recording dirs."
+                )
             rel = str(resolved)
         payload = f"{exp}:{rel}".encode()
         payload_b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
@@ -66,8 +78,14 @@ class AttachmentTokenStore:
         sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
         return f"{payload_b64}.{sig_b64}", ttl_int
 
-    def resolve_token(self, token: str, *, case_attachments_dir: str) -> Path | None:
-        """Verify HMAC signature & expiry and resolve back to a path inside `case_attachments_dir`."""
+    def resolve_token(
+        self,
+        token: str,
+        *,
+        case_attachments_dir: str,
+        recordings_dir: str = "",
+    ) -> Path | None:
+        """Verify HMAC signature & expiry and resolve inside `case_attachments_dir` or `recordings_dir`."""
         cleaned = (token or "").strip()
         if not cleaned or "." not in cleaned:
             return None
@@ -88,6 +106,13 @@ class AttachmentTokenStore:
         if exp <= int(time.time()):
             return None
         try:
+            if rel_path.startswith("rec/"):
+                return _resolve_in_root(
+                    rel_path[4:],
+                    recordings_dir,
+                    allowed_extensions=_RECORDING_EXTENSIONS,
+                    dir_label="recordings_dir",
+                )
             return resolve_safe_case_attachment(rel_path, case_attachments_dir)
         except SafetyError:
             return None
@@ -106,15 +131,17 @@ def fence_untrusted_attachment_text(text: str) -> str:
     return f"<untrusted_attachment_text>\n{safe}\n</untrusted_attachment_text>"
 
 
-def resolve_safe_case_attachment(path_or_name: str, case_attachments_dir: str) -> Path:
-    """Resolve `path_or_name` strictly inside `case_attachments_dir`, failing closed on escapes."""
-    root_raw = (case_attachments_dir or "").strip()
-    if not root_raw:
-        raise SafetyError("case_attachments_dir is not configured.")
-    root = Path(root_raw).expanduser().resolve()
-    raw = (path_or_name or "").strip()
-    if not raw or "\x00" in raw:
-        raise SafetyError("Attachment path or filename is required.")
+def _resolve_in_root(
+    raw: str,
+    root_raw: str,
+    *,
+    allowed_extensions: frozenset[str] | None = None,
+    dir_label: str = "case_attachments_dir",
+) -> Path:
+    root_str = (root_raw or "").strip()
+    if not root_str:
+        raise SafetyError(f"{dir_label} is not configured.")
+    root = Path(root_str).expanduser().resolve()
 
     candidate: Path | None = None
     p = Path(raw).expanduser()
@@ -127,7 +154,6 @@ def resolve_safe_case_attachment(path_or_name: str, case_attachments_dir: str) -
         if direct.is_relative_to(root) and direct.is_file():
             candidate = direct
         elif "/" not in raw and "\\" not in raw:
-            # Allow basename lookup across subdirectories (e.g. `portal/` or `<case_id>/`)
             if root.exists():
                 for match in sorted(root.rglob(raw)):
                     resolved_match = match.resolve()
@@ -136,16 +162,58 @@ def resolve_safe_case_attachment(path_or_name: str, case_attachments_dir: str) -
                         break
 
     if candidate is None or not candidate.is_relative_to(root):
-        raise SafetyError(
-            f"Refused attachment {raw!r}: path must reside inside case_attachments_dir."
-        )
+        raise SafetyError(f"Refused attachment {raw!r}: path must reside inside {dir_label}.")
     if not candidate.exists() or not candidate.is_file():
         raise SafetyError(f"Attachment not found: {raw!r}")
-
-    sensitive = _is_sensitive_attachment_path(candidate, case_attachments_root=root)
-    if sensitive:
-        raise SafetyError(f"Refused attachment {candidate.name!r}: {sensitive} is blocked.")
+    if allowed_extensions is not None:
+        if candidate.name.startswith("."):
+            raise SafetyError(f"Refused hidden recording {candidate.name!r}.")
+        if candidate.suffix.lower() not in allowed_extensions:
+            raise SafetyError(
+                f"Refused recording {candidate.name!r}: extension {candidate.suffix!r} is not allowed."
+            )
+    else:
+        sensitive = _is_sensitive_attachment_path(candidate, case_attachments_root=root)
+        if sensitive:
+            raise SafetyError(f"Refused attachment {candidate.name!r}: {sensitive} is blocked.")
     return candidate
+
+
+def resolve_safe_case_attachment(
+    path_or_name: str,
+    case_attachments_dir: str,
+    *,
+    recordings_dir: str = "",
+) -> Path:
+    """Resolve `path_or_name` inside `case_attachments_dir` (or audio/JSON inside `recordings_dir`)."""
+    raw = (path_or_name or "").strip()
+    if not raw or "\x00" in raw:
+        raise SafetyError("Attachment path or filename is required.")
+    first_err: SafetyError | None = None
+    if (case_attachments_dir or "").strip():
+        try:
+            return _resolve_in_root(raw, case_attachments_dir, dir_label="case_attachments_dir")
+        except SafetyError as exc:
+            first_err = exc
+    if (recordings_dir or "").strip():
+        try:
+            return _resolve_in_root(
+                raw,
+                recordings_dir,
+                allowed_extensions=_RECORDING_EXTENSIONS,
+                dir_label="recordings_dir",
+            )
+        except SafetyError as exc:
+            if first_err is None:
+                raise
+            # If the caller explicitly passed a path inside recordings_dir, surface that error
+            p = Path(raw).expanduser()
+            rec_root = Path(recordings_dir).expanduser().resolve()
+            if p.is_absolute() and p.resolve().is_relative_to(rec_root):
+                raise exc from None
+    if first_err is not None:
+        raise first_err
+    raise SafetyError("case_attachments_dir is not configured.")
 
 
 def list_safe_case_attachments(

@@ -436,6 +436,43 @@ async def test_promote_and_attach_unassociated_inbound_calls_post_hoc_e2e(tmp_pa
     assert by_sid_after["inb111111111"]["linked_case_ids"] == [cid]
     assert by_sid_after["inb222222222"]["linked_case_ids"] == [cid]
 
+    # 5. Remote MCP client can fetch a 15-minute signed HTTPS download link for the WAV recording
+    from urllib.parse import urlparse
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    dl_settings = make_e2e_settings(
+        tmp_path,
+        recordings_dir=str(rec_dir),
+        public_base_url="https://assistant.test",
+        mcp_bearer_token="e2e-rec-download-token",
+        allow_unauthenticated_http=True,
+        allow_unauthenticated_webhooks=True,
+    )
+    app_dl = create_app(settings=dl_settings)
+    mcp_dl = create_mcp_server(session_manager=sm, settings=dl_settings)
+    wav_info = await _call_tool(
+        mcp_dl,
+        "get_case_attachment",
+        {"path_or_filename": str(wav1), "include_text": False},
+    )
+    assert wav_info["filename"] == wav1.name
+    assert wav_info["download_url"].startswith("https://assistant.test/attachments/")
+    with TestClient(app_dl) as dl_client:
+        dl_resp = dl_client.get(urlparse(wav_info["download_url"]).path)
+        assert dl_resp.status_code == 200
+        assert dl_resp.content == b"RIFF"
+
+    # Non-recording files inside recordings_dir are refused
+    bad_file = rec_dir / "notes.txt"
+    bad_file.write_text("not a recording", encoding="utf-8")
+    with pytest.raises(ToolError, match="not allowed"):
+        await _call_tool(
+            mcp_dl,
+            "get_case_attachment",
+            {"path_or_filename": str(bad_file)},
+        )
+
 
 @pytest.mark.asyncio
 async def test_mcp_personal_contacts_seed_confirm_and_delete_e2e(tmp_path: Path) -> None:
