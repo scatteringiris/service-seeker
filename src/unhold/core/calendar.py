@@ -932,3 +932,116 @@ class GoogleCalendarClient:
             "location": body["location"],
             "html_link": str(created.get("htmlLink") or ""),
         }
+
+    @staticmethod
+    def _validate_event_id(event_id: str) -> str:
+        clean_id = (event_id or "").strip()
+        if (
+            not clean_id
+            or len(clean_id) > 256
+            or "/" in clean_id
+            or "\\" in clean_id
+            or ".." in clean_id
+            or any(ch.isspace() for ch in clean_id)
+        ):
+            raise ValueError(f"Invalid Google Calendar event_id: {event_id!r}")
+        return clean_id
+
+    async def update_event(
+        self,
+        event_id: str,
+        *,
+        summary: str | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+        description: str | None = None,
+        location: str | None = None,
+        calendar_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Patch an existing event on the assistant's Google Calendar."""
+        clean_id = self._validate_event_id(event_id)
+        tz_name = self._settings.gcal_timezone or "UTC"
+        tz = ZoneInfo(tz_name)
+
+        body: dict[str, Any] = {}
+        if summary is not None:
+            body["summary"] = _clean_text(summary, max_len=180)
+        if description is not None:
+            body["description"] = _clean_text(description, max_len=1500, single_line=False)
+        if location is not None:
+            body["location"] = _clean_text(location, max_len=240)
+
+        if start_iso is not None or end_iso is not None:
+            if not (start_iso and end_iso):
+                raise ValueError(
+                    "Both start_iso and end_iso must be provided when rescheduling an event."
+                )
+            st = _parse_iso_dt(start_iso, tz)
+            en = _parse_iso_dt(end_iso, tz)
+            if st is None or en is None or en <= st:
+                raise ValueError(
+                    f"Invalid event start/end timestamps: start={start_iso!r}, end={end_iso!r}"
+                )
+            body["start"] = {"dateTime": st.isoformat(), "timeZone": tz_name}
+            body["end"] = {"dateTime": en.isoformat(), "timeZone": tz_name}
+
+        if not body:
+            raise ValueError(
+                "At least one field (summary, start_iso+end_iso, description, location) "
+                "must be provided to update an event."
+            )
+
+        cal_id = quote(
+            (calendar_id or self._settings.gcal_calendar_id or "primary").strip(), safe=""
+        )
+        ev_id = quote(clean_id, safe="")
+        async with self._http() as client:
+            token = await self._get_access_token(client)
+            resp = await client.patch(
+                f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_id}/events/{ev_id}",
+                headers={"Authorization": f"Bearer {token}"},
+                json=body,
+            )
+            resp.raise_for_status()
+            updated = resp.json()
+
+        start_obj = updated.get("start") or {}
+        end_obj = updated.get("end") or {}
+        logger.info(
+            f"[GCal] Updated event {updated.get('id') or clean_id!r}: {updated.get('summary')!r}"
+        )
+        return {
+            "id": str(updated.get("id") or clean_id),
+            "summary": str(updated.get("summary") or body.get("summary") or ""),
+            "start": str(start_obj.get("dateTime") or start_obj.get("date") or ""),
+            "end": str(end_obj.get("dateTime") or end_obj.get("date") or ""),
+            "location": str(updated.get("location") or ""),
+            "html_link": str(updated.get("htmlLink") or ""),
+            "updated": True,
+        }
+
+    async def delete_event(
+        self,
+        event_id: str,
+        *,
+        calendar_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Delete an event from the assistant's Google Calendar."""
+        clean_id = self._validate_event_id(event_id)
+        cal_id = quote(
+            (calendar_id or self._settings.gcal_calendar_id or "primary").strip(), safe=""
+        )
+        ev_id = quote(clean_id, safe="")
+        async with self._http() as client:
+            token = await self._get_access_token(client)
+            resp = await client.delete(
+                f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_id}/events/{ev_id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            if resp.status_code in (404, 410):
+                logger.info(f"[GCal] Event {clean_id!r} already absent ({resp.status_code})")
+                return {"id": clean_id, "deleted": False, "reason": "not_found"}
+            resp.raise_for_status()
+
+        logger.info(f"[GCal] Deleted event {clean_id!r}")
+        return {"id": clean_id, "deleted": True}

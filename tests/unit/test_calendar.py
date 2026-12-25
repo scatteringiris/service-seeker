@@ -389,3 +389,80 @@ def test_caldav_and_google_url_guards_and_ics_duration() -> None:
     assert datetime.fromisoformat(events[0]["end"]) - datetime.fromisoformat(
         events[0]["start"]
     ) == timedelta(hours=3, minutes=30)
+
+
+@pytest.mark.asyncio
+async def test_google_calendar_update_and_delete_event() -> None:
+    """Verify PATCH update_event and DELETE delete_event (including 404/410 & validation)."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from unhold.config import Settings
+    from unhold.core.calendar import GoogleCalendarClient
+
+    settings = Settings(
+        gcal_timezone="Australia/Sydney",
+        gcal_calendar_id="assistant@example.com",
+    )
+    gcal = GoogleCalendarClient(settings)
+    gcal._get_access_token = AsyncMock(return_value="fake-token")  # type: ignore[method-assign]
+
+    requests_seen: list[tuple[str, str, dict | None]] = []
+
+    class _FakeHTTP:
+        async def patch(self, url: str, *, headers: dict, json: dict) -> httpx.Response:
+            assert headers["Authorization"] == "Bearer fake-token"
+            requests_seen.append(("PATCH", url, json))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "evt_123",
+                    "summary": json.get("summary", "Updated"),
+                    "start": json.get("start", {"dateTime": "2027-01-12T08:00:00+11:00"}),
+                    "end": json.get("end", {"dateTime": "2027-01-12T16:00:00+11:00"}),
+                    "location": json.get("location", ""),
+                    "htmlLink": "https://www.google.com/calendar/event?eid=abc",
+                },
+                request=httpx.Request("PATCH", url),
+            )
+
+        async def delete(self, url: str, *, headers: dict) -> httpx.Response:
+            assert headers["Authorization"] == "Bearer fake-token"
+            requests_seen.append(("DELETE", url, None))
+            status = 410 if url.endswith("/evt_gone") else 204
+            return httpx.Response(status, request=httpx.Request("DELETE", url))
+
+    @asynccontextmanager
+    async def _fake_http():
+        yield _FakeHTTP()
+
+    gcal._http = _fake_http  # type: ignore[method-assign]
+
+    # Validation errors
+    with pytest.raises(ValueError, match="Invalid Google Calendar event_id"):
+        await gcal.delete_event("../bad")
+    with pytest.raises(ValueError, match="At least one field"):
+        await gcal.update_event("evt_123")
+    with pytest.raises(ValueError, match="Both start_iso and end_iso"):
+        await gcal.update_event("evt_123", start_iso="2027-01-12T08:00:00+11:00")
+
+    # Happy-path PATCH
+    updated = await gcal.update_event(
+        "evt_123",
+        summary="Available: Car drop-off",
+        start_iso="2027-01-12T08:00:00+11:00",
+        end_iso="2027-01-12T16:00:00+11:00",
+    )
+    assert updated["updated"] is True
+    assert updated["id"] == "evt_123"
+    assert updated["summary"] == "Available: Car drop-off"
+    assert requests_seen[0][0] == "PATCH"
+    assert requests_seen[0][1].endswith("/calendars/assistant%40example.com/events/evt_123")
+
+    # Happy-path DELETE (204) and already-deleted (410)
+    deleted = await gcal.delete_event("evt_123")
+    assert deleted == {"id": "evt_123", "deleted": True}
+    gone = await gcal.delete_event("evt_gone")
+    assert gone == {"id": "evt_gone", "deleted": False, "reason": "not_found"}

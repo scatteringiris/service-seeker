@@ -1379,6 +1379,73 @@ def create_mcp_server(
         except Exception as exc:
             raise ToolError(f"Failed creating Google Calendar event: {exc}") from exc
 
+    @mcp.tool(
+        name="update_calendar_event",
+        description=(
+            "Update an existing event or `Available: <topic>` block on the assistant's shared "
+            "Google Calendar by `event_id` (from `list_calendar_events` or `create_calendar_event`). "
+            "Never modifies read-only personal/iCloud calendars."
+        ),
+    )
+    async def update_calendar_event(
+        event_id: str,
+        summary: str | None = None,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+        description: str | None = None,
+        location: str | None = None,
+    ) -> dict[str, Any]:
+        """Patch an existing Google Calendar event on the assistant's calendar."""
+        if resolved_forwarder is not None and not gcal_client.is_configured:
+            args: dict[str, Any] = {"event_id": event_id}
+            if summary is not None:
+                args["summary"] = summary
+            if start_iso is not None:
+                args["start_iso"] = start_iso
+            if end_iso is not None:
+                args["end_iso"] = end_iso
+            if description is not None:
+                args["description"] = description
+            if location is not None:
+                args["location"] = location
+            forwarded = await resolved_forwarder.call_tool("update_calendar_event", args)
+            return forwarded if isinstance(forwarded, dict) else {"result": forwarded}
+        try:
+            return await gcal_client.update_event(
+                event_id,
+                summary=summary,
+                start_iso=start_iso,
+                end_iso=end_iso,
+                description=description,
+                location=location,
+            )
+        except (CalendarNotConfiguredError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            raise ToolError(f"Failed updating Google Calendar event: {exc}") from exc
+
+    @mcp.tool(
+        name="delete_calendar_event",
+        description=(
+            "Delete an event or stale `Available: <topic>` block from the assistant's shared "
+            "Google Calendar by `event_id` (from `list_calendar_events` or `create_calendar_event`). "
+            "Never modifies read-only personal/iCloud calendars."
+        ),
+    )
+    async def delete_calendar_event(event_id: str) -> dict[str, Any]:
+        """Delete an event from the assistant's Google Calendar."""
+        if resolved_forwarder is not None and not gcal_client.is_configured:
+            forwarded = await resolved_forwarder.call_tool(
+                "delete_calendar_event", {"event_id": event_id}
+            )
+            return forwarded if isinstance(forwarded, dict) else {"result": forwarded}
+        try:
+            return await gcal_client.delete_event(event_id)
+        except (CalendarNotConfiguredError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+        except Exception as exc:
+            raise ToolError(f"Failed deleting Google Calendar event: {exc}") from exc
+
     resolved_attachment_tokens = attachment_token_store or AttachmentTokenStore(
         secret=resolved_settings.mcp_oauth_passphrase or resolved_settings.mcp_bearer_token,
     )

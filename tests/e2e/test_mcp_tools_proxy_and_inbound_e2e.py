@@ -128,6 +128,16 @@ async def test_all_seven_mcp_tools_and_signed_attachment_download_e2e(
     fake_gcal.create_event = AsyncMock(
         return_value={"id": "evt_new", "summary": "Solar inspection", "status": "confirmed"}
     )
+    fake_gcal.update_event = AsyncMock(
+        return_value={
+            "id": "evt_new",
+            "summary": "Available: Solar inspection",
+            "start": "2026-12-30T11:00:00+11:00",
+            "end": "2026-12-30T12:00:00+11:00",
+            "updated": True,
+        }
+    )
+    fake_gcal.delete_event = AsyncMock(return_value={"id": "evt_new", "deleted": True})
     monkeypatch.setattr("unhold.mcp.server.GoogleCalendarClient", lambda _s: fake_gcal)
 
     mcp = create_mcp_server(
@@ -167,6 +177,22 @@ async def test_all_seven_mcp_tools_and_signed_attachment_download_e2e(
         },
     )
     assert created["id"] == "evt_new"
+    updated_evt = await _call_tool(
+        mcp,
+        "update_calendar_event",
+        {
+            "event_id": "evt_new",
+            "summary": "Available: Solar inspection",
+            "start_iso": "2026-12-30T11:00:00+11:00",
+            "end_iso": "2026-12-30T12:00:00+11:00",
+        },
+    )
+    assert updated_evt["updated"] is True
+    assert updated_evt["summary"] == "Available: Solar inspection"
+    fake_gcal.update_event.assert_awaited_once()
+    deleted_evt = await _call_tool(mcp, "delete_calendar_event", {"event_id": "evt_new"})
+    assert deleted_evt == {"id": "evt_new", "deleted": True}
+    fake_gcal.delete_event.assert_awaited_once_with("evt_new")
 
     # 7. get_case_attachment + real HTTP GET /attachments/{token}/{filename}
     att_info = await _call_tool(
