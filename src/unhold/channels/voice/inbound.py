@@ -1176,6 +1176,8 @@ async def run_inbound_voice_pipeline(
     session_manager: SessionManager,
     notifier: UserNotifier | None = None,
     urgent_sms_timestamps: dict[str, list[float]] | None = None,
+    realtime_llm_override: Any = None,
+    triage_openai_override: Any = None,
 ) -> None:
     """Run an inbound receptionist OpenAI Realtime pipeline over Twilio Media Streams."""
     from pipecat.adapters.schemas.function_schema import FunctionSchema
@@ -1307,8 +1309,10 @@ async def run_inbound_voice_pipeline(
 
     inbound_model = settings.openai_realtime_model
     is_live_mode = inbound_model.strip().lower().startswith("gpt-live")
-    realtime_llm: OpenAILiveLLMService | OpenAIRealtimeLLMService
-    if is_live_mode:
+    realtime_llm: Any
+    if realtime_llm_override is not None:
+        realtime_llm = realtime_llm_override
+    elif is_live_mode:
         realtime_llm = OpenAILiveLLMService(
             api_key=settings.openai_api_key,
             settings=OpenAILiveLLMService.Settings(
@@ -1656,15 +1660,27 @@ async def run_inbound_voice_pipeline(
             "callback_info": session.brief.target,
             "action_needed": "",
         }
-        if not prewarm_unanswered and settings.openai_api_key and session.status.transcript:
+        if (
+            not prewarm_unanswered
+            and (triage_openai_override is not None or settings.openai_api_key)
+            and session.status.transcript
+        ):
             try:
-                async with AsyncOpenAI(api_key=settings.openai_api_key, timeout=10.0) as client:
+                if triage_openai_override is not None:
                     triage = await summarize_and_triage_inbound_call(
                         session,
                         active_tasks,
-                        openai_client=client,
+                        openai_client=triage_openai_override,
                         model=settings.email_model,
                     )
+                else:
+                    async with AsyncOpenAI(api_key=settings.openai_api_key, timeout=10.0) as client:
+                        triage = await summarize_and_triage_inbound_call(
+                            session,
+                            active_tasks,
+                            openai_client=client,
+                            model=settings.email_model,
+                        )
             except Exception as exc:
                 logger.warning(f"[InboundVoice] Post-call triage failed: {exc}")
 
@@ -1688,12 +1704,24 @@ async def run_inbound_voice_pipeline(
             contact_label = (
                 f"{personal_contact['name']} ({c_rel})" if c_rel else personal_contact["name"]
             )
-        who = (
-            " / ".join(p for p in (caller_name, org) if p)
-            or (f"{owner_first} (own number)" if caller_is_owner_cli else "")
-            or contact_label
-            or sanitize_untrusted_text(session.brief.target, max_len=80)
-        )
+        if (
+            not org
+            and contact_label
+            and personal_contact
+            and personal_contact.get("source")
+            in (
+                "seeded",
+                "confirmed",
+            )
+        ):
+            who = contact_label
+        else:
+            who = (
+                " / ".join(p for p in (caller_name, org) if p)
+                or (f"{owner_first} (own number)" if caller_is_owner_cli else "")
+                or contact_label
+                or sanitize_untrusted_text(session.brief.target, max_len=80)
+            )
 
         # Track met status for seeded contacts and safely learn new non-business personal callers
         caller_spoke = any(

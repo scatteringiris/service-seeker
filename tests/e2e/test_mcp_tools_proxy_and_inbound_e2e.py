@@ -530,7 +530,44 @@ async def test_mcp_personal_contacts_seed_confirm_and_delete_e2e(tmp_path: Path)
     assert res_edit["contact"]["calls_count"] == 0
     assert store.has_met("+61400222333") is False
 
-    # 4. Delete contact via MCP
+    # 4. Override seeded profile.yaml contact via MCP and verify list_personal_contacts merged view
+    res_override = await _call_tool(
+        mcp,
+        "manage_personal_contact",
+        {
+            "action": "upsert",
+            "phone": "+61412000111",
+            "name": "Jane Smith",
+            "relationship": "mum",
+            "notes": "Updated via MCP",
+        },
+    )
+    assert res_override["saved"] is True
+    listed_after = await _call_tool(mcp, "list_personal_contacts", {})
+    by_phone_after = {c["phone"]: c for c in listed_after["contacts"]}
+    assert by_phone_after["+61412000111"]["source"] == "confirmed"
+    assert by_phone_after["+61412000111"]["in_profile_yaml"] is True
+    assert by_phone_after["+61412000111"]["notes"] == "Updated via MCP"
+    assert by_phone_after["+61499111222"]["source"] == "confirmed"
+    assert by_phone_after["+61499111222"]["in_profile_yaml"] is False
+
+    # 5. ToolError validation for invalid phone / empty name
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    with pytest.raises(ToolError, match="Invalid E.164 phone number"):
+        await _call_tool(
+            mcp,
+            "manage_personal_contact",
+            {"action": "upsert", "phone": "not-a-phone", "name": "Nobody"},
+        )
+    with pytest.raises(ToolError, match="Contact name is required"):
+        await _call_tool(
+            mcp,
+            "manage_personal_contact",
+            {"action": "upsert", "phone": "+61400222333", "name": ""},
+        )
+
+    # 6. Delete contact via MCP
     res_del = await _call_tool(
         mcp,
         "manage_personal_contact",
@@ -538,3 +575,424 @@ async def test_mcp_personal_contacts_seed_confirm_and_delete_e2e(tmp_path: Path)
     )
     assert res_del["deleted"] is True
     assert _lookup_personal_contact("+61400222333", settings) is None
+
+    # 7. Hybrid forwarder pass-through for both personal contact tools
+    fake_forwarder = AsyncMock()
+    fake_forwarder.call_tool = AsyncMock(
+        side_effect=[
+            {"contacts": [{"phone": "+61412000111", "name": "Jane"}], "count": 1},
+            {"saved": True, "contact": {"phone": "+61400222333", "name": "Dave"}},
+        ]
+    )
+    mcp_fwd = create_mcp_server(
+        session_manager=sm, settings=settings, remote_forwarder=fake_forwarder
+    )
+    fwd_list = await _call_tool(mcp_fwd, "list_personal_contacts", {})
+    assert fwd_list["count"] == 1
+    fwd_upsert = await _call_tool(
+        mcp_fwd,
+        "manage_personal_contact",
+        {
+            "action": "upsert",
+            "phone": "+61400222333",
+            "name": "Dave",
+            "relationship": "mate",
+            "has_met": False,
+        },
+    )
+    assert fwd_upsert["saved"] is True
+    assert fake_forwarder.call_tool.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_external_sms_labels_seeded_personal_contact_e2e(tmp_path: Path) -> None:
+    """Inbound SMS from a seeded personal contact labels the owner notification with name & relationship."""
+    from unittest.mock import MagicMock
+
+    from unhold.channels.sms_webhook import create_sms_webhook_router
+    from unhold.core.notifier import UserNotifier
+
+    prof = tmp_path / "profile.yaml"
+    prof.write_text(
+        "identity:\n  full_name: Alex Test\ncontacts:\n"
+        "  - name: Jane\n    relationship: mum\n    phone: '+61412000111'\n",
+        encoding="utf-8",
+    )
+    settings = make_e2e_settings(
+        tmp_path,
+        profile_path=str(prof),
+        personal_contacts_file=str(tmp_path / "personal_contacts.json"),
+        gcal_timezone="Australia/Sydney",
+        notify_sms_to="+61400999888",
+        twilio_account_sid="",
+        twilio_auth_token="",
+        twilio_phone_number="",
+        allow_unauthenticated_webhooks=True,
+    )
+    sm = SessionManager(settings=settings)
+    notifier = MagicMock(spec=UserNotifier)
+    notifier.send_email = AsyncMock(return_value=True)
+    notifier.send_sms = AsyncMock(return_value=True)
+
+    async def _fake_triager(
+        _from_raw: str, _body: str, _tasks: list[dict[str, str]], _settings: Any
+    ) -> dict[str, Any]:
+        return {
+            "organisation": "",
+            "matched_session_id": "",
+            "urgency": "normal",
+            "is_one_way_or_spam": False,
+            "should_reply": False,
+            "reply_text": "",
+            "summary": "Asking if you are coming for dinner tonight.",
+        }
+
+    app = FastAPI()
+    app.include_router(
+        create_sms_webhook_router(
+            session_manager=sm,
+            settings=settings,
+            notifier=notifier,
+            triage_external_sms_fn=_fake_triager,
+        )
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/twilio/sms",
+            data={
+                "From": "+61412000111",
+                "Body": "Are you coming for dinner tonight?",
+                "MessageSid": "SM_PERSONAL_1",
+            },
+        )
+        assert resp.status_code == 200
+        await asyncio.sleep(0.15)
+
+    assert notifier.send_email.await_count == 1
+    call_kwargs = notifier.send_email.await_args.kwargs
+    call_args = notifier.send_email.await_args.args
+    combined = " ".join([*(str(a) for a in call_args), *(str(v) for v in call_kwargs.values())])
+    assert "Jane (mum)" in combined
+
+
+@pytest.mark.asyncio
+async def test_real_run_inbound_voice_pipeline_greetings_tools_and_learning_e2e(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drives the REAL `run_inbound_voice_pipeline()` through greetings, tools, mark_met, and learning."""
+    import contextlib
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from pipecat.frames.frames import EndFrame, Frame, TranscriptionFrame
+    from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+    from pipecat.services.llm_service import FunctionCallParams
+
+    from unhold.channels.voice.inbound import (
+        PersonalContactsStore,
+        _lookup_personal_contact,
+        run_inbound_voice_pipeline,
+    )
+    from unhold.channels.voice.sip_bridge import InProcessWebSocketPair
+    from unhold.core.notifier import UserNotifier
+    from unhold.core.session_manager import ManagedSession
+
+    class _StubInboundRealtimeLLM(FrameProcessor):
+        def __init__(self) -> None:
+            super().__init__()
+            self._is_openai_live = False
+            self._websocket = object()  # satisfies _wait_for_realtime_ready immediately
+            self._api_session_ready = True
+            self.registered_tools: dict[str, Any] = {}
+            self.injected_events: list[Any] = []
+            self.greeting_seen = asyncio.Event()
+
+        def register_function(self, name: str, handler: Any) -> None:
+            self.registered_tools[name] = handler
+
+        async def send_client_event(self, event: Any) -> None:
+            self.injected_events.append(event)
+            self.greeting_seen.set()
+
+        async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+            await super().process_frame(frame, direction)
+            await self.push_frame(frame, direction)
+
+    def _make_triage_stub(payload: dict[str, Any]) -> Any:
+        async def _create(**_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+            )
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+
+    prof = tmp_path / "profile.yaml"
+    prof.write_text(
+        "identity:\n  full_name: Alex Test\n  preferred_name: Alex\n"
+        "contacts:\n  - name: Jane\n    relationship: mum\n    phone: '+61412000111'\n",
+        encoding="utf-8",
+    )
+    settings = make_e2e_settings(
+        tmp_path,
+        profile_path=str(prof),
+        personal_contacts_file=str(tmp_path / "personal_contacts.json"),
+        openai_api_key="sk-test-fake",
+        openai_realtime_model="gpt-realtime-2.1",
+        assistant_name="Taylor",
+        record_calls=True,
+        gcal_timezone="Australia/Sydney",
+    )
+    case_store = CaseStore(settings.cases_state_file)
+    case = case_store.create_case(
+        company_name="Acme Smash Repairs",
+        title="Bumper repair booking",
+        overall_goal="Book drop-off",
+        references={"repairer_phone": "+61290007777"},
+    )
+    sm = SessionManager(settings=settings, case_store=case_store)
+    store = PersonalContactsStore(settings.personal_contacts_file)
+
+    async def _run_call(
+        caller_phone: str,
+        *,
+        utterances: list[str],
+        triage_payload: dict[str, Any],
+        extra_fn: Any = None,
+    ) -> tuple[_StubInboundRealtimeLLM, MagicMock]:
+        sess = ManagedSession(
+            brief=CaseBrief(
+                channel=ChannelType.VOICE,
+                target=caller_phone,
+                company_name=f"Inbound Call ({caller_phone})",
+                routing_goal="Inbound",
+                resolution_goal="Handle inbound call",
+            )
+        )
+        sm._sessions[sess.status.session_id] = sess
+        stream_sid = f"MZ_{sess.status.session_id[:6]}"
+        ws_pair = InProcessWebSocketPair()
+        llm = _StubInboundRealtimeLLM()
+        notifier = MagicMock(spec=UserNotifier)
+        notifier.send_email = AsyncMock(return_value=True)
+        notifier.send_sms = AsyncMock(return_value=True)
+        triage_stub = _make_triage_stub(triage_payload)
+
+        pipe_task = asyncio.create_task(
+            run_inbound_voice_pipeline(
+                websocket=ws_pair.server,
+                session=sess,
+                settings=settings,
+                stream_sid=stream_sid,
+                call_sid="CA_INB_E2E",
+                session_manager=sm,
+                notifier=notifier,
+                realtime_llm_override=llm,
+                triage_openai_override=triage_stub,
+            )
+        )
+        try:
+            await ws_pair.client.send(
+                json.dumps(
+                    {
+                        "event": "start",
+                        "streamSid": stream_sid,
+                        "start": {"callSid": "CA_INB_E2E", "streamSid": stream_sid},
+                    }
+                )
+            )
+            await asyncio.wait_for(llm.greeting_seen.wait(), timeout=5.0)
+            for text in utterances:
+                await llm.push_frame(
+                    TranscriptionFrame(text=text, user_id="remote", timestamp=""),
+                    FrameDirection.UPSTREAM,
+                )
+            await asyncio.sleep(0.05)
+            if extra_fn is not None:
+                await extra_fn(llm, sess)
+        finally:
+            await ws_pair.client.close()
+            ptask = sess.driver_context.get("pipeline_task")
+            if ptask is not None:
+                await ptask.queue_frame(EndFrame())
+            try:
+                await asyncio.wait_for(pipe_task, timeout=10.0)
+            except BaseException:
+                pipe_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await pipe_task
+        return llm, notifier
+
+    def _greeting_texts(llm: _StubInboundRealtimeLLM) -> str:
+        parts: list[str] = []
+        for ev in llm.injected_events:
+            item = getattr(ev, "item", None)
+            for c in getattr(item, "content", None) or []:
+                txt = getattr(c, "text", None)
+                if txt:
+                    parts.append(str(txt))
+        return " ".join(parts)
+
+    # 1a. Seeded contact silent hangup (0 caller turns) -> standard intro, stays unmet
+    llm_silent, _ = await _run_call(
+        "+61412000111",
+        utterances=[],
+        triage_payload={"caller_name": "", "organisation": "", "summary": "Silent hangup"},
+    )
+    assert "Hi, this is Taylor, Alex's AI assistant on a recorded line." in _greeting_texts(
+        llm_silent
+    )
+    assert store.has_met("+61412000111") is False
+
+    # 1b. Seeded contact speaks -> standard intro on 1st call, flips met=True, email labels "Jane (mum)"
+    llm_first, notif_first = await _run_call(
+        "+61412000111",
+        utterances=["Hi Taylor, it's Jane, just checking in on Alex."],
+        triage_payload={
+            "caller_name": "Jane",
+            "organisation": "",
+            "matched_session_id": "",
+            "urgency": "normal",
+            "summary": "Jane called to check in.",
+            "callback_info": "+61412000111",
+            "action_needed": "",
+        },
+    )
+    assert "Hi, this is Taylor, Alex's AI assistant on a recorded line." in _greeting_texts(
+        llm_first
+    )
+    assert store.has_met("+61412000111") is True
+    assert notif_first.send_email.await_count == 1
+    first_email_text = " ".join(
+        [
+            *(str(a) for a in notif_first.send_email.await_args.args),
+            *(str(v) for v in notif_first.send_email.await_args.kwargs.values()),
+        ]
+    )
+    assert "Jane (mum)" in first_email_text
+
+    # 2. Seeded contact repeat call -> concise familiar greeting by name!
+    llm_repeat, _ = await _run_call(
+        "+61412000111",
+        utterances=["Just forgot to mention dinner is at 7."],
+        triage_payload={
+            "caller_name": "Jane",
+            "organisation": "",
+            "summary": "Dinner is at 7.",
+        },
+    )
+    assert "Hi Jane, it's Taylor on a recorded line. How can I help?" in _greeting_texts(llm_repeat)
+
+    # 3. Unknown personal caller -> learned cleanly with no relationship
+    await _run_call(
+        "+61499555666",
+        utterances=["Hi, it's Sarah, tell Alex I'll drop the books off tomorrow."],
+        triage_payload={
+            "caller_name": "Sarah",
+            "organisation": "",
+            "summary": "Sarah dropping books off tomorrow.",
+        },
+    )
+    learned = _lookup_personal_contact("+61499555666", settings)
+    assert learned is not None
+    assert learned["name"] == "Sarah"
+    assert learned["relationship"] == ""
+    assert learned["source"] == "learned"
+
+    # 4. Robocall ended via live `hang_up` handler -> NOT learned!
+    async def _trigger_robocall_hangup(llm: _StubInboundRealtimeLLM, _sess: Any) -> None:
+        results: list[Any] = []
+
+        async def _cb(res: Any) -> None:
+            results.append(res)
+
+        await llm.registered_tools["hang_up"](
+            FunctionCallParams(
+                function_name="hang_up",
+                tool_call_id="tc_1",
+                arguments={"reason": "Automated/robocall message"},
+                llm=llm,
+                context=None,
+                result_callback=_cb,
+                pipeline_worker=None,
+            )
+        )
+        assert results and results[0]["status"] == "hanging_up"
+
+    await _run_call(
+        "+61488777111",
+        utterances=["Hi this is Chloe calling about solar rebates."],
+        triage_payload={
+            "caller_name": "Chloe",
+            "organisation": "",
+            "summary": "Solar rebate cold call.",
+        },
+        extra_fn=_trigger_robocall_hangup,
+    )
+    assert _lookup_personal_contact("+61488777111", settings) is None
+
+    # 5. Live tool handlers: check_calendar_availability blocked pre-verify, allowed post-verify
+    from unhold.core.calendar import GoogleCalendarClient
+
+    monkeypatch.setattr(
+        GoogleCalendarClient,
+        "get_availability",
+        AsyncMock(return_value={"source": "gcal", "availability_summary": "Free Tue 9am-5pm"}),
+    )
+
+    async def _exercise_verify_and_calendar(llm: _StubInboundRealtimeLLM, _sess: Any) -> None:
+        pre_cal: list[Any] = []
+        await llm.registered_tools["check_calendar_availability"](
+            FunctionCallParams(
+                function_name="check_calendar_availability",
+                tool_call_id="tc_cal_pre",
+                arguments={"days_ahead": 7},
+                llm=llm,
+                context=None,
+                result_callback=AsyncMock(side_effect=lambda r: pre_cal.append(r)),
+                pipeline_worker=None,
+            )
+        )
+        assert pre_cal[0]["allowed"] is False
+
+        v_out: list[Any] = []
+        await llm.registered_tools["lookup_task_context"](
+            FunctionCallParams(
+                function_name="lookup_task_context",
+                tool_call_id="tc_v",
+                arguments={"organisation": "Acme Smash Repairs"},
+                llm=llm,
+                context=None,
+                result_callback=AsyncMock(side_effect=lambda r: v_out.append(r)),
+                pipeline_worker=None,
+            )
+        )
+        assert v_out[0]["verified"] is True
+        assert v_out[0]["task_context"]["case_id"] == case.case_id
+
+        post_cal: list[Any] = []
+        await llm.registered_tools["check_calendar_availability"](
+            FunctionCallParams(
+                function_name="check_calendar_availability",
+                tool_call_id="tc_cal_post",
+                arguments={"days_ahead": 7},
+                llm=llm,
+                context=None,
+                result_callback=AsyncMock(side_effect=lambda r: post_cal.append(r)),
+                pipeline_worker=None,
+            )
+        )
+        assert post_cal[0]["source"] == "gcal"
+        assert "Free Tue" in post_cal[0]["availability_summary"]
+
+    await _run_call(
+        "+61290007777",
+        utterances=["Hi, calling from Acme Smash Repairs about the bumper booking."],
+        triage_payload={
+            "caller_name": "Mike",
+            "organisation": "Acme Smash Repairs",
+            "matched_session_id": case.case_id,
+            "summary": "Checked availability for bumper drop-off.",
+        },
+        extra_fn=_exercise_verify_and_calendar,
+    )
