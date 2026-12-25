@@ -473,6 +473,29 @@ async def test_promote_and_attach_unassociated_inbound_calls_post_hoc_e2e(tmp_pa
             {"path_or_filename": str(bad_file)},
         )
 
+    # 6. Hybrid laptop->VPS fallback for remote recordings & attachments
+    remote_fwd = AsyncMock()
+    remote_fwd.call_tool = AsyncMock(
+        side_effect=[
+            [{"filename": "remote_bill.pdf", "path": "/data/case_attachments/remote_bill.pdf"}],
+            {
+                "filename": "remote_call.wav",
+                "download_url": "https://vps.example/attachments/tok123/remote_call.wav",
+            },
+        ]
+    )
+    mcp_hybrid = create_mcp_server(
+        session_manager=sm, settings=dl_settings, remote_forwarder=remote_fwd
+    )
+    hybrid_list = await _call_tool(mcp_hybrid, "list_case_attachments", {})
+    assert any(item["filename"] == "remote_bill.pdf" for item in hybrid_list)
+    hybrid_rec = await _call_tool(
+        mcp_hybrid,
+        "get_case_attachment",
+        {"path_or_filename": "remote_call.wav", "include_text": False},
+    )
+    assert hybrid_rec["download_url"].endswith("/remote_call.wav")
+
 
 @pytest.mark.asyncio
 async def test_mcp_personal_contacts_seed_confirm_and_delete_e2e(tmp_path: Path) -> None:

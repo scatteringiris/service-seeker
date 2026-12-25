@@ -1393,12 +1393,33 @@ def create_mcp_server(
         limit: int = 30,
     ) -> list[dict[str, Any]]:
         """List saved attachments under `case_attachments_dir` (newest first)."""
-        return list_safe_case_attachments(
+        local_items = list_safe_case_attachments(
             resolved_settings.case_attachments_dir,
             case_id=case_id,
             session_id=session_id,
             limit=limit,
         )
+        if resolved_forwarder is None:
+            return local_items
+        try:
+            remote_raw = await resolved_forwarder.call_tool(
+                "list_case_attachments",
+                {"case_id": case_id, "session_id": session_id, "limit": limit},
+            )
+            remote_items = remote_raw if isinstance(remote_raw, list) else []
+        except Exception as exc:
+            logger.debug(f"[MCP] Remote list_case_attachments merge skipped: {exc}")
+            remote_items = []
+        seen = {str(item.get("path") or item.get("filename") or "") for item in local_items}
+        merged = list(local_items)
+        for item in remote_items:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("path") or item.get("filename") or "")
+            if key and key not in seen:
+                seen.add(key)
+                merged.append(item)
+        return merged[:limit]
 
     @mcp.tool(
         name="get_case_attachment",
@@ -1426,6 +1447,20 @@ def create_mcp_server(
                 recordings_dir=resolved_settings.recordings_dir,
             )
         except SafetyError as exc:
+            if resolved_forwarder is not None:
+                try:
+                    forwarded = await resolved_forwarder.call_tool(
+                        "get_case_attachment",
+                        {
+                            "path_or_filename": path_or_filename,
+                            "include_text": include_text,
+                            "include_base64": include_base64,
+                        },
+                    )
+                    if isinstance(forwarded, dict):
+                        return forwarded
+                except Exception as fwd_exc:
+                    raise ToolError(f"{exc} (remote fallback also failed: {fwd_exc})") from exc
             raise ToolError(str(exc)) from exc
 
         st = resolved_path.stat()
