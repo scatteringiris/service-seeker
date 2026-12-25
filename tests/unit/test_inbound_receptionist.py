@@ -955,3 +955,33 @@ def test_split_twilio_voice_and_sms_regional_credentials() -> None:
     assert ser._region == "au1"
     assert ser._edge == "sydney"
     assert ser._api_key_sid == "SK_AU1_KEY"
+
+    # Auto-default edge for au1/ie1 when edge is left blank, and no cross-region us1 token leak
+    from unhold.channels.voice.driver import has_twilio_voice_credentials
+
+    s_au_auto = Settings(
+        twilio_account_sid="AC_TEST_ACCOUNT_SID",
+        twilio_auth_token="us1_token_should_not_leak",
+        twilio_region="us1",
+        twilio_voice_region="au1",
+        twilio_voice_api_key_sid="SK_AU1_ONLY",
+        twilio_voice_api_key_secret="au1_secret_only",
+    )
+    vc_auto = resolve_twilio_voice_credentials(s_au_auto)
+    assert vc_auto["region"] == "au1"
+    assert vc_auto["edge"] == "sydney"
+    assert vc_auto["auth_token"] == ""  # does NOT leak us1 auth_token across regions
+    assert has_twilio_voice_credentials(s_au_auto) is True
+    assert (
+        create_twilio_voice_client(s_au_auto).get_hostname("https://api.twilio.com")
+        == "https://api.sydney.au1.twilio.com"
+    )
+
+    s_ie_auto = Settings(
+        twilio_account_sid="AC_TEST_ACCOUNT_SID",
+        twilio_voice_region="ie1",
+        twilio_voice_auth_token="ie1_token",
+    )
+    vc_ie = resolve_twilio_voice_credentials(s_ie_auto)
+    assert vc_ie["edge"] == "dublin"
+    assert has_twilio_voice_credentials(s_ie_auto) is True

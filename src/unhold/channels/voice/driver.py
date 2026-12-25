@@ -35,16 +35,42 @@ from unhold.core.session_manager import ManagedSession
 _VALID_DTMF_CHARS = frozenset("0123456789*#wW")
 
 
+_DEFAULT_TWILIO_REGION_EDGES: dict[str, str] = {
+    "au1": "sydney",
+    "ie1": "dublin",
+}
+
+
+def _default_edge_for_region(region: str, edge: str) -> str:
+    """Return `edge` or the required regional default edge for non-`us1` Twilio regions."""
+    cleaned_edge = (edge or "").strip()
+    if cleaned_edge:
+        return cleaned_edge
+    return _DEFAULT_TWILIO_REGION_EDGES.get((region or "").strip().lower(), "")
+
+
 def resolve_twilio_voice_credentials(settings: Settings) -> dict[str, str]:
     """Return effective Voice region, edge, API key, and auth token (falling back to global TWILIO_*)."""
-    region = (settings.twilio_voice_region or settings.twilio_region or "").strip()
-    edge = (settings.twilio_voice_edge or settings.twilio_edge or "").strip()
+    global_region = (settings.twilio_region or "us1").strip()
+    explicit_voice_region = (settings.twilio_voice_region or "").strip()
+    region = explicit_voice_region or global_region
+    cross_region = bool(
+        explicit_voice_region and explicit_voice_region.lower() != global_region.lower()
+    )
+    raw_edge = (
+        settings.twilio_voice_edge or ("" if cross_region else settings.twilio_edge) or ""
+    ).strip()
+    edge = _default_edge_for_region(region, raw_edge)
+
     api_key_sid = (settings.twilio_voice_api_key_sid or "").strip()
     api_key_secret = (settings.twilio_voice_api_key_secret or "").strip()
-    if not (api_key_sid and api_key_secret) and not settings.twilio_voice_region:
+    if not (api_key_sid and api_key_secret) and not cross_region:
         api_key_sid = (settings.twilio_api_key_sid or "").strip()
         api_key_secret = (settings.twilio_api_key_secret or "").strip()
-    auth_token = (settings.twilio_voice_auth_token or settings.twilio_auth_token or "").strip()
+
+    auth_token = (settings.twilio_voice_auth_token or "").strip()
+    if not auth_token and not cross_region:
+        auth_token = (settings.twilio_auth_token or "").strip()
     return {
         "region": region,
         "edge": edge,
@@ -54,10 +80,18 @@ def resolve_twilio_voice_credentials(settings: Settings) -> dict[str, str]:
     }
 
 
+def has_twilio_voice_credentials(settings: Settings) -> bool:
+    """Return True if Twilio Account SID + Voice-scoped API key or auth token are configured."""
+    if not (settings.twilio_account_sid or "").strip():
+        return False
+    vc = resolve_twilio_voice_credentials(settings)
+    return bool((vc["api_key_sid"] and vc["api_key_secret"]) or vc["auth_token"])
+
+
 def create_twilio_client(settings: Settings) -> TwilioClient:
     """Instantiate a Twilio REST Client (global/SMS region) using API Key or Auth Token."""
-    region = settings.twilio_region or None
-    edge = settings.twilio_edge or None
+    region = (settings.twilio_region or "").strip() or None
+    edge = _default_edge_for_region(region or "", settings.twilio_edge or "") or None
 
     if settings.twilio_api_key_sid and settings.twilio_api_key_secret:
         return TwilioClient(
@@ -538,16 +572,7 @@ class VoiceChannelDriver(ChannelDriver):
                 call_sid = (
                     session.status.provider_sid or session.driver_context.get("call_sid") or ""
                 )
-                has_twilio_creds = bool(
-                    self._settings.twilio_account_sid
-                    and (
-                        self._settings.twilio_auth_token
-                        or (
-                            self._settings.twilio_api_key_sid
-                            and self._settings.twilio_api_key_secret
-                        )
-                    )
-                )
+                has_twilio_creds = has_twilio_voice_credentials(self._settings)
                 local_sip_call = session.driver_context.get("local_sip_call")
                 if call_sid.startswith("SIP_") and local_sip_call is not None:
                     await local_sip_call.send_dtmf(cleaned)
@@ -684,13 +709,7 @@ class VoiceChannelDriver(ChannelDriver):
                 pass
             return
 
-        has_twilio_creds = bool(
-            self._settings.twilio_account_sid
-            and (
-                self._settings.twilio_auth_token
-                or (self._settings.twilio_api_key_sid and self._settings.twilio_api_key_secret)
-            )
-        )
+        has_twilio_creds = has_twilio_voice_credentials(self._settings)
         if call_sid and (self._twilio_client is not None or has_twilio_creds):
             client = self._get_twilio_client()
 

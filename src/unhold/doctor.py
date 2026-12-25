@@ -374,9 +374,16 @@ async def _check_sip(settings: Settings) -> DoctorCheck:
 
 
 async def _check_twilio(settings: Settings) -> DoctorCheck:
-    has_api_key = bool(settings.twilio_api_key_sid and settings.twilio_api_key_secret)
-    has_auth_token = bool(settings.twilio_auth_token)
-    if not (settings.twilio_account_sid and (has_auth_token or has_api_key)):
+    from unhold.channels.voice.driver import (
+        has_twilio_voice_credentials,
+        resolve_twilio_voice_credentials,
+    )
+
+    has_global_api_key = bool(settings.twilio_api_key_sid and settings.twilio_api_key_secret)
+    has_global_auth = bool(settings.twilio_auth_token)
+    has_global_creds = bool(settings.twilio_account_sid and (has_global_auth or has_global_api_key))
+    has_voice_creds = has_twilio_voice_credentials(settings)
+    if not (has_global_creds or has_voice_creds):
         return DoctorCheck("Twilio webhooks", "SKIP", "Not configured")
     if not settings.twilio_phone_number:
         return DoctorCheck(
@@ -385,42 +392,106 @@ async def _check_twilio(settings: Settings) -> DoctorCheck:
             "TWILIO_PHONE_NUMBER is not set",
             "Set TWILIO_PHONE_NUMBER in .env.",
         )
+
+    vc = resolve_twilio_voice_credentials(settings)
+    global_region = (settings.twilio_region or "us1").strip().lower()
+    voice_region = (vc["region"] or global_region).strip().lower()
+    split_voice_region = voice_region != global_region
+
+    if split_voice_region and not (settings.twilio_voice_auth_token or "").strip():
+        return DoctorCheck(
+            "Twilio webhooks",
+            "WARN",
+            f"TWILIO_VOICE_REGION={voice_region!r} is set without TWILIO_VOICE_AUTH_TOKEN",
+            f"Set TWILIO_VOICE_AUTH_TOKEN to your {voice_region.upper()} Regional Auth Token so inbound voice X-Twilio-Signature checks pass.",
+        )
+
+    def _api_base(region: str, edge: str) -> str:
+        if region and region != "us1" and edge:
+            return f"https://api.{edge}.{region}.twilio.com"
+        if region and edge:
+            return f"https://api.{edge}.{region}.twilio.com"
+        return "https://api.twilio.com"
+
     try:
-        url = (
-            f"https://api.twilio.com/2010-04-01/Accounts/"
-            f"{settings.twilio_account_sid}/IncomingPhoneNumbers.json"
-        )
-        twilio_auth = (
-            (settings.twilio_api_key_sid, settings.twilio_api_key_secret)
-            if has_api_key and not has_auth_token
-            else (settings.twilio_account_sid, settings.twilio_auth_token)
-        )
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(
-                url,
-                auth=twilio_auth,
-                params={"PhoneNumber": settings.twilio_phone_number},
-            )
-            r.raise_for_status()
-            nums = r.json().get("incoming_phone_numbers") or []
-        if not nums:
-            return DoctorCheck(
-                "Twilio webhooks",
-                "WARN",
-                f"Number {settings.twilio_phone_number} not found in Twilio account",
-            )
-        num = nums[0]
         base = settings.public_base_url.rstrip("/")
         exp_voice = f"{base}/twilio/voice-inbound"
         exp_sms = f"{base}/twilio/sms"
-        got_voice = str(num.get("voice_url") or "")
-        got_sms = str(num.get("sms_url") or "")
-        mismatches = []
-        if "example.com" not in base:
-            if got_voice != exp_voice:
-                mismatches.append(f"voice_url={got_voice!r} (expected {exp_voice!r})")
-            if got_sms != exp_sms:
-                mismatches.append(f"sms_url={got_sms!r} (expected {exp_sms!r})")
+        mismatches: list[str] = []
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            if has_global_creds:
+                sms_host = _api_base(global_region, (settings.twilio_edge or "").strip())
+                sms_url = (
+                    f"{sms_host}/2010-04-01/Accounts/"
+                    f"{settings.twilio_account_sid}/IncomingPhoneNumbers.json"
+                )
+                sms_auth = (
+                    (settings.twilio_api_key_sid, settings.twilio_api_key_secret)
+                    if has_global_api_key and not has_global_auth
+                    else (settings.twilio_account_sid, settings.twilio_auth_token)
+                )
+                r = await client.get(
+                    sms_url,
+                    auth=sms_auth,
+                    params={"PhoneNumber": settings.twilio_phone_number},
+                )
+                r.raise_for_status()
+                nums = r.json().get("incoming_phone_numbers") or []
+                if not nums:
+                    return DoctorCheck(
+                        "Twilio webhooks",
+                        "WARN",
+                        f"Number {settings.twilio_phone_number} not found in Twilio ({global_region}) account",
+                    )
+                num = nums[0]
+                if "example.com" not in base:
+                    got_sms = str(num.get("sms_url") or "")
+                    if got_sms != exp_sms:
+                        mismatches.append(f"sms_url={got_sms!r} (expected {exp_sms!r})")
+                    if not split_voice_region:
+                        got_voice = str(num.get("voice_url") or "")
+                        if got_voice != exp_voice:
+                            mismatches.append(f"voice_url={got_voice!r} (expected {exp_voice!r})")
+
+            if split_voice_region or not has_global_creds:
+                if not has_voice_creds:
+                    return DoctorCheck(
+                        "Twilio webhooks",
+                        "FAIL",
+                        f"No valid {voice_region.upper()} Voice credentials configured",
+                        "Set TWILIO_VOICE_API_KEY_SID/SECRET (or TWILIO_VOICE_AUTH_TOKEN) in .env.",
+                    )
+                v_host = _api_base(voice_region, vc["edge"])
+                v_url = (
+                    f"{v_host}/2010-04-01/Accounts/"
+                    f"{settings.twilio_account_sid}/IncomingPhoneNumbers.json"
+                )
+                v_auth = (
+                    (vc["api_key_sid"], vc["api_key_secret"])
+                    if (vc["api_key_sid"] and vc["api_key_secret"])
+                    else (settings.twilio_account_sid, vc["auth_token"])
+                )
+                vr = await client.get(
+                    v_url,
+                    auth=v_auth,
+                    params={"PhoneNumber": settings.twilio_phone_number},
+                )
+                vr.raise_for_status()
+                v_nums = vr.json().get("incoming_phone_numbers") or []
+                if not v_nums:
+                    return DoctorCheck(
+                        "Twilio webhooks",
+                        "WARN",
+                        f"Number {settings.twilio_phone_number} not found in Twilio ({voice_region}) region",
+                    )
+                if "example.com" not in base:
+                    got_voice = str(v_nums[0].get("voice_url") or "")
+                    if got_voice != exp_voice:
+                        mismatches.append(
+                            f"{voice_region} voice_url={got_voice!r} (expected {exp_voice!r})"
+                        )
+
         if mismatches:
             return DoctorCheck(
                 "Twilio webhooks",
@@ -428,10 +499,15 @@ async def _check_twilio(settings: Settings) -> DoctorCheck:
                 "Webhook URL mismatch: " + "; ".join(mismatches),
                 "Update Voice/SMS webhook URLs in Twilio Console to match PUBLIC_BASE_URL.",
             )
+        region_note = (
+            f" (Voice: {voice_region}/{vc['edge']}, SMS: {global_region})"
+            if split_voice_region
+            else ""
+        )
         return DoctorCheck(
             "Twilio webhooks",
             "PASS",
-            f"{settings.twilio_phone_number} Voice & SMS URLs match PUBLIC_BASE_URL",
+            f"{settings.twilio_phone_number} Voice & SMS URLs match PUBLIC_BASE_URL{region_note}",
         )
     except Exception as exc:
         return DoctorCheck("Twilio webhooks", "FAIL", f"{type(exc).__name__}: {exc}")

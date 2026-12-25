@@ -90,6 +90,7 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from unhold.channels.voice.driver import (
     create_twilio_voice_client,
+    has_twilio_voice_credentials,
     resolve_twilio_voice_credentials,
 )
 from unhold.channels.voice.hold_gate import (
@@ -1947,13 +1948,7 @@ async def run_voice_pipeline(
             await sip_bridge_hub.send_dtmf(session.brief.session_id, cleaned)
             return "sip_rfc2833", None
 
-        has_twilio_creds = bool(
-            settings.twilio_account_sid
-            and (
-                settings.twilio_auth_token
-                or (settings.twilio_api_key_sid and settings.twilio_api_key_secret)
-            )
-        )
+        has_twilio_creds = has_twilio_voice_credentials(settings)
         use_twilio_rfc2833 = bool(_REAL_TWILIO_CALL_SID_RE.match(call_sid) and has_twilio_creds)
 
         if not use_twilio_rfc2833:

@@ -13,7 +13,6 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
-from twilio.rest import Client
 
 from unhold.channels.base import ChannelDriver
 from unhold.config import Settings, get_settings
@@ -95,21 +94,15 @@ class SmsChannelDriver(ChannelDriver):
         return sanitize_written_text(" ".join(parts))[:450]
 
     def _send_twilio_sms_sync(self, to_e164: str, body: str) -> str:
+        from unhold.channels.voice.driver import create_twilio_client
+
         if not self._settings.twilio_phone_number:
             raise RuntimeError("TWILIO_PHONE_NUMBER is not configured for outbound SMS.")
-        if self._settings.twilio_api_key_sid and self._settings.twilio_api_key_secret:
-            client = Client(
-                self._settings.twilio_api_key_sid,
-                self._settings.twilio_api_key_secret,
-                self._settings.twilio_account_sid,
-            )
-        elif self._settings.twilio_account_sid and self._settings.twilio_auth_token:
-            client = Client(
-                self._settings.twilio_account_sid,
-                self._settings.twilio_auth_token,
-            )
-        else:
+        has_key = bool(self._settings.twilio_api_key_sid and self._settings.twilio_api_key_secret)
+        has_token = bool(self._settings.twilio_auth_token)
+        if not (self._settings.twilio_account_sid and (has_key or has_token)):
             raise RuntimeError("Twilio credentials are not configured for outbound SMS.")
+        client = create_twilio_client(self._settings)
         msg = client.messages.create(
             to=to_e164,
             from_=self._settings.twilio_phone_number,
