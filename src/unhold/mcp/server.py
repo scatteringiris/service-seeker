@@ -1454,10 +1454,10 @@ def create_mcp_server(
     @mcp.tool(
         name="list_personal_contacts",
         description=(
-            "List personal contacts used for warm inbound call greetings and SMS/email labelling, "
-            "merging seeded `profile.yaml` contacts, owner-confirmed MCP contacts, and "
-            "auto-learned non-business callers (including whether they have spoken with the "
-            "assistant yet)."
+            "List personal contacts used for warm inbound call greetings and call/SMS "
+            "notification labelling, merging seeded `profile.yaml` contacts, owner-confirmed "
+            "MCP contacts, and auto-learned non-business callers (including whether they have "
+            "spoken with the assistant yet)."
         ),
     )
     async def list_personal_contacts() -> dict[str, Any]:

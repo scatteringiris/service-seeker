@@ -511,6 +511,24 @@ async def test_mcp_personal_contacts_seed_confirm_and_delete_e2e(tmp_path: Path)
     )
     assert res_new["saved"] is True
     assert res_new["contact"]["met"] is False
+    assert store.has_met("+61400222333") is False
+
+    # Editing an unmet MCP-seeded contact without passing has_met must keep met=False
+    res_edit = await _call_tool(
+        mcp,
+        "manage_personal_contact",
+        {
+            "action": "upsert",
+            "phone": "0400 222 333",
+            "name": "Dave",
+            "relationship": "mate",
+            "notes": "Lives in Wollongong",
+        },
+    )
+    assert res_edit["saved"] is True
+    assert res_edit["contact"]["met"] is False
+    assert res_edit["contact"]["calls_count"] == 0
+    assert store.has_met("+61400222333") is False
 
     # 4. Delete contact via MCP
     res_del = await _call_tool(

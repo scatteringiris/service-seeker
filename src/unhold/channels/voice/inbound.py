@@ -16,8 +16,10 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -132,9 +134,17 @@ _SHARED_SERVICE_PHONE_PREFIXES: tuple[str, ...] = (
     "+1888",
     "+1877",
     "+1866",
+    "+1855",
+    "+1844",
+    "+1833",
     "+44800",
+    "+44808",
+    "+443",
+    "+64800",
+    "+64508",
 )
 _SPAM_HANGUP_RE = re.compile(r"\b(?:robocall|spam|automated|telemarket\w*|scam)\b", re.IGNORECASE)
+_PERSONAL_CONTACTS_LOCK = threading.Lock()
 
 
 def _is_spam_or_robocall_hangup(session: ManagedSession, summary: str = "") -> bool:
@@ -162,12 +172,15 @@ class PersonalContactsStore:
 
     def _save(self, data: dict[str, dict[str, Any]]) -> bool:
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            with contextlib.suppress(OSError):
-                tmp.chmod(0o600)
-            tmp.replace(self._path)
+            with _PERSONAL_CONTACTS_LOCK:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._path.with_name(
+                    f"{self._path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
+                tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                with contextlib.suppress(OSError):
+                    tmp.chmod(0o600)
+                tmp.replace(self._path)
             return True
         except Exception as exc:
             logger.warning(f"[InboundVoice] Failed saving personal contact: {exc}")
@@ -180,14 +193,14 @@ class PersonalContactsStore:
         entry = self._load().get(normalized_phone)
         if not isinstance(entry, dict):
             return False
-        if entry.get("met") is True:
-            return True
+        if "met" in entry:
+            return bool(entry["met"])
         try:
             if int(entry.get("calls_count", 0)) >= 1:
                 return True
         except (TypeError, ValueError):
             pass
-        # Legacy learned entries without calls_count were created from a completed prior call
+        # Legacy learned entries without explicit `met` were created from a completed prior call
         return bool(_sanitize_personal_contact_name(str(entry.get("name") or "")))
 
     def mark_met(self, normalized_phone: str) -> bool:
@@ -314,9 +327,12 @@ class PersonalContactsStore:
         except (TypeError, ValueError):
             prev_count = 0
         if has_met is None:
-            met = bool(prev.get("met") is True or prev_count >= 1)
-            if not met and prev and _sanitize_personal_contact_name(str(prev.get("name") or "")):
-                met = True
+            if "met" in prev:
+                met = bool(prev["met"]) or prev_count >= 1
+            else:
+                met = prev_count >= 1 or bool(
+                    prev and _sanitize_personal_contact_name(str(prev.get("name") or ""))
+                )
         else:
             met = bool(has_met)
         entry: dict[str, Any] = {
@@ -623,7 +639,15 @@ def _build_inbound_opening_greeting(
             if is_seeded
             else _sanitize_personal_contact_name(raw_name)
         )
-        contact_first = contact_name.split()[0] if contact_name else ""
+        if not contact_name:
+            intro_name = (
+                f"Hi, this is {assistant_first_name}, {owner_first_name}'s AI assistant"
+                f"{recording_clause}. How can I help?"
+                if assistant_first_name != "the assistant"
+                else f"Hi, this is {owner_first_name}'s AI assistant{recording_clause}. How can I help?"
+            )
+            return intro_name, ""
+        contact_first = contact_name.split()[0]
         rel = (
             sanitize_untrusted_text(
                 str(known_personal_contact.get("relationship") or ""), max_len=40
