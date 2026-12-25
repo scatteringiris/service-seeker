@@ -922,6 +922,7 @@ async def test_real_run_inbound_voice_pipeline_greetings_tools_and_learning_e2e(
         llm_first
     )
     assert store.has_met("+61412000111") is True
+    assert any("check in" in line for line in store.recent_calls_for("+61412000111"))
     assert notif_first.send_email.await_count == 1
     first_email_text = " ".join(
         [
